@@ -148,8 +148,9 @@ class BeamSkinStudioApp(QMainWindow):
         except Exception as e:
             print(f"[WARN] Could not import OnlineTab: {e}")
             traceback.print_exc()
-            _online_cls    = OnlineUnavailableTab
-            _online_kwargs = {"error": _short_reason(e)}
+            _online_cls    = None
+            _online_kwargs = {}
+            self.topbar.set_online_available(False)
 
         tab_classes = {
             "generator":    (GeneratorTab,   {"preview_manager": self.preview_manager,
@@ -161,8 +162,9 @@ class BeamSkinStudioApp(QMainWindow):
                                                "refresh_vehicle_list_callback": self._refresh_vehicle_list}),
             "settings":     (SettingsTab,    {"notification_callback": self.show_notification}),
             "about":        (AboutTab,       {}),
-            "online_tab":   (_online_cls,    _online_kwargs),
         }
+        if _online_cls is not None:
+            tab_classes["online_tab"] = (_online_cls, _online_kwargs)
 
         for name, (cls, kwargs) in tab_classes.items():
             try:
@@ -173,10 +175,16 @@ class BeamSkinStudioApp(QMainWindow):
                 except Exception as e:
                     print(f"[ERROR] Could not create tab '{name}': {first_exc!r}")
                     traceback.print_exc()
+                    if name == "online_tab":
+                        self.topbar.set_online_available(False)
+                        continue
                     tab = OnlineUnavailableTab(self, error=_short_reason(first_exc))
             except Exception as e:
                 print(f"[ERROR] Could not create tab '{name}': {e}")
                 traceback.print_exc()
+                if name == "online_tab":
+                    self.topbar.set_online_available(False)
+                    continue
                 tab = OnlineUnavailableTab(self, error=_short_reason(e))
 
             self.tabs[name] = tab

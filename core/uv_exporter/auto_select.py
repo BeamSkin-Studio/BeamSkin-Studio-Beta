@@ -124,7 +124,7 @@ _VARIANT_SUFFIX_TOKENS = {
 
 _EXCLUDED_NAME_PARTS = ("light", "glass", "window", "windshield", "windscreen")
 
-_EXTRA_EXTERIOR_PARTS = ("quarterpanel", "quaterpanel")
+_EXTRA_EXTERIOR_PARTS = ("quarterpanel", "quaterpanel", "coupeback")
 _EXTRA_EXTERIOR_TOKENS = {
     "wall", "walls", "cabin", "cabindoor", "cabdoor", "door", "doors", "box",
     "cabinet", "cabinets",

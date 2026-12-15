@@ -1,0 +1,95 @@
+{
+  "starlander_main.skin_body.SKINNAME": {
+    "name": "starlander_main.skin_body.SKINNAME",
+    "mapTo": "starlander_main.skin_body.SKINNAME",
+    "class": "Material",
+    "Stages": [
+      {
+        "ambientOcclusionMap": "/vehicles/starlander/starlander_main_ao.data.png",
+        "baseColorMap": "vehicles/starlander/SKINNAME/starlander_skin_SKINNAME.dds",
+        "clearCoatFactor": 1,
+        "clearCoatMap": "/vehicles/starlander/starlander_main_cc.data.png",
+        "colorPaletteMap": "/vehicles/common/nullcolormaskR.color.png",
+        "detailNormalMap": "/vehicles/common/orange_peel_n.normal.png",
+        "detailNormalMapStrength": 0.15,
+        "detailScale": [
+          128,
+          64
+        ],
+        "diffuseMapUseUV": 1,
+        "metallicFactor": 1,
+        "normalDetailMapUseUV": 1,
+        "normalMap": "/vehicles/starlander/starlander_main_nm.normal.png",
+        "paletteBaseColor": false
+      },
+      {
+        "ambientOcclusionMap": "/vehicles/starlander/starlander_main_ao.data.png",
+        "baseColorFactor": [
+          0.0721220002,
+          0.0721220002,
+          0.0721220002,
+          1
+        ],
+        "clearCoatFactor": 1,
+        "detailScale": [
+          100,
+          100
+        ],
+        "metallicFactor": 0.13,
+        "opacityMap": "/vehicles/starlander/starlander_main_o.data.png",
+        "roughnessFactor": 0.562
+      }
+    ],
+    "activeLayers": 2,
+    "dynamicCubemap": true,
+    "translucentBlendOp": "None",
+    "version": 1.5
+  },
+  "starlander_secondary.skin_body.SKINNAME": {
+    "name": "starlander_secondary.skin_body.SKINNAME",
+    "mapTo": "starlander_secondary.skin_body.SKINNAME",
+    "class": "Material",
+    "Stages": [
+      {
+        "ambientOcclusionMap": "/vehicles/starlander/starlander_secondary_ao.data.png",
+        "baseColorMap": "vehicles/starlander/SKINNAME/starlander_skin_SKINNAME.dds",
+        "clearCoatRoughnessFactor": 0.185,
+        "colorPaletteMap": "/vehicles/common/nullcolormaskR.color.png",
+        "diffuseMapUseUV": 1,
+        "metallicFactor": 1,
+        "normalMap": "/vehicles/starlander/starlander_secondary_nm.normal.png",
+        "paletteBaseColor": false,
+        "paletteClearCoat": false,
+        "paletteClearCoatRoughness": false
+      },
+      {
+        "ambientOcclusionMap": "/vehicles/starlander/starlander_secondary_ao.data.png",
+        "baseColorMap": "/vehicles/starlander/starlander_secondary_b.color.png",
+        "metallicFactor": 1,
+        "metallicMap": "/vehicles/starlander/starlander_secondary_m.data.png",
+        "normalMap": "/vehicles/starlander/starlander_secondary_nm.normal.png",
+        "opacityMap": "/vehicles/starlander/starlander_secondary_o.data.png",
+        "roughnessMap": "/vehicles/starlander/starlander_secondary_r.data.png"
+      },
+      {
+        "baseColorFactor": [
+          0.347048998,
+          0.297010005,
+          0.215856001,
+          1
+        ],
+        "detailNormalMap": "/vehicles/common/generic_mat_tex/tiled_plain_noise/tile_plain_noise_small_nm.normal.png",
+        "detailNormalMapStrength": 2,
+        "detailScale": [
+          70,
+          70
+        ],
+        "metallicFactor": 1,
+        "opacityMap": "/vehicles/starlander/starlander_secondary_mask_dirt.data.png"
+      }
+    ],
+    "activeLayers": 3,
+    "dynamicCubemap": true,
+    "version": 1.5
+  }
+}

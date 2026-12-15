@@ -305,6 +305,7 @@ class Topbar(QFrame):
         self.logo_pixmap  = logo_pixmap
         self.menu_buttons: Dict[str, NavPill] = {}
         self._active_view = "generator"
+        self._online_available = True
 
         self.setFixedHeight(60)
         self.setStyleSheet(f"""
@@ -348,8 +349,9 @@ class Topbar(QFrame):
             (t("menu.add_vehicles"), "add_vehicles"),
             (t("menu.settings"),     "settings"),
             (t("menu.about"),        "about"),
-            (t("menu.online"),       "online_tab"),
         ]
+        if self._online_available:
+            items.append((t("menu.online"), "online_tab"))
         for label, name in items:
             btn = NavPill(label, name, self)
             btn.clicked.connect(lambda checked=False, n=name: self.view_changed.emit(n))
@@ -388,6 +390,12 @@ class Topbar(QFrame):
         for name, btn in self.menu_buttons.items():
             btn.set_active(name == view_name)
         self.generate_button.setVisible(view_name == "generator")
+
+    def set_online_available(self, available: bool):
+        if self._online_available == available:
+            return
+        self._online_available = available
+        self.refresh_ui()
 
     def refresh_ui(self, logo_pixmap: Optional[QPixmap] = None):
         if logo_pixmap:

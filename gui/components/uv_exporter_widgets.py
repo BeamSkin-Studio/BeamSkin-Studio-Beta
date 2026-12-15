@@ -1,10 +1,11 @@
 
 from __future__ import annotations
 
-from PySide6.QtCore import QSize, Qt, Signal
+from PySide6.QtCore import QTimer, QSize, Qt, Signal
 from PySide6.QtGui import QColor, QPainter, QPixmap
 from PySide6.QtWidgets import (
     QColorDialog,
+    QAbstractScrollArea,
     QHBoxLayout,
     QLabel,
     QLineEdit,
@@ -31,6 +32,61 @@ except ImportError:
 
 def _t(key: str, default: str, **kw) -> str:
     return t(key, default=default, **kw)
+
+
+class CheckableListWidget(QListWidget):
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self._pressed_item = None
+        self._pressed_state = None
+        self._press_scroll_positions = []
+
+    def mousePressEvent(self, event):
+        self._pressed_item = self.itemAt(event.position().toPoint())
+        self._pressed_state = (
+            self._pressed_item.checkState() if self._pressed_item is not None else None
+        )
+        self._press_scroll_positions = self._capture_scroll_positions()
+        super().mousePressEvent(event)
+
+    def mouseReleaseEvent(self, event):
+        pressed_item = self._pressed_item
+        pressed_state = self._pressed_state
+        scroll_positions = self._press_scroll_positions
+        release_item = self.itemAt(event.position().toPoint())
+        super().mouseReleaseEvent(event)
+
+        if (
+            event.button() == Qt.LeftButton
+            and pressed_item is not None
+            and release_item == pressed_item
+            and pressed_item.checkState() == pressed_state
+        ):
+            pressed_item.setCheckState(
+                Qt.Unchecked if pressed_state == Qt.Checked else Qt.Checked
+            )
+
+        self._pressed_item = None
+        self._pressed_state = None
+        if scroll_positions:
+            QTimer.singleShot(
+                0, lambda: self._restore_scroll_positions(scroll_positions)
+            )
+
+    def _capture_scroll_positions(self):
+        positions = []
+        widget = self
+        while widget is not None:
+            if isinstance(widget, QAbstractScrollArea):
+                scrollbar = widget.verticalScrollBar()
+                positions.append((scrollbar, scrollbar.value()))
+            widget = widget.parentWidget()
+        return positions
+
+    @staticmethod
+    def _restore_scroll_positions(positions):
+        for scrollbar, value in positions:
+            scrollbar.setValue(value)
 
 
 class ColorPickerButton(QPushButton):
@@ -105,7 +161,7 @@ class GroupListWidget(QWidget):
         self.search_box.textChanged.connect(self._apply_filter)
         layout.addWidget(self.search_box)
 
-        self.list_widget = QListWidget()
+        self.list_widget = CheckableListWidget()
         self.list_widget.setMinimumHeight(180)
         layout.addWidget(self.list_widget, 1)
 

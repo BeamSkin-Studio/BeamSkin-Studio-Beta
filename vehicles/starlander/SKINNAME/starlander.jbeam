@@ -1,0 +1,29 @@
+{
+  "starlander_skin_SKINNAME": {
+    "information": {
+      "authors": "author",
+      "name": "SKIN NAME",
+      "value": 200
+    },
+    "slotType": [
+      "skin_starlander_pickup2",
+      "skin_starlander_pickup2_6x6",
+      "skin_starlander_pickup2_stubby",
+      "skin_starlander_pickup2_stubby_6x6",
+      "skin_starlander_pickup4",
+      "skin_starlander_pickup4_6x6",
+      "skin_starlander_coupe",
+      "skin_starlander_coupe_stubby",
+      "skin_starlander_suv",
+      "skin_starlander_suv_6x6",
+      "skin_starlander_suv_stubby",
+      "skin_starlander_suv_stubby_6x6",
+      "skin_starlander_limo_pickup",
+      "skin_starlander_limo_suv",
+      "skin_starlander_limo_pickup_6x6",
+      "skin_starlander_limo_suv_6x6"
+    ],
+    "skinType": "skin_body",
+    "globalSkin": "SKINNAME"
+  }
+}

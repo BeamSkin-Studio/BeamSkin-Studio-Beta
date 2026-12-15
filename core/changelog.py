@@ -27,6 +27,20 @@ def separator() -> Entry:
 CHANGELOGS = [
 
     {
+        "version": "0.10.1.Beta",
+        "date": "15-12-2026",
+        "entries": [
+            title("⚙️ Improvements"),
+            subtitle("UV Exporter"),
+            item("Made some small improvements"),
+            separator(),
+            title("Added Cars"),
+            subtitle("Hirochi Starlander"),
+        ]
+    },
+
+
+    {
         "version": "0.10.0.Beta",
         "date": "25-10-2026",
         "entries": [

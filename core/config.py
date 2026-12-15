@@ -34,6 +34,7 @@ VEHICLE_IDS = {
     "roamer": "Gavril Roamer",
     "rockbouncer": "SP Rockbasher",
     "sbr": "Hirochi SBR4",
+    "starlander": "Hirochi Starlander",
     "scintilla": "Civetta Scintilla",
     "sunburst2": "Hirochi Sunburst",
     "us_semi": "Gavril T Series",
