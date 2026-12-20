@@ -161,6 +161,13 @@ call :install_if_missing "requests"        "requests"        "requests - HTTP"
 call :install_if_missing "win32api"        "pywin32"         "pywin32 - Windows APIs"
 call :install_if_missing "imageio"         "imageio"         "imageio - extended DDS/texture support"
 call :install_if_missing "deep_translator" "deep-translator" "deep-translator - changelog translation"
+call :install_if_missing "numpy"           "numpy"           "numpy - 3D preview and UV Exporter"
+
+:: Optional: the app still runs without these (3D preview falls back to OpenGL,
+:: mods with only compiled meshes are skipped in the preview)
+call :install_optional "import wgpu; assert wgpu.__version__.startswith('0.32.')" "wgpu>=0.32,<0.33" "wgpu - game-accurate 3D preview renderer"
+call :install_optional "import msgpack" "msgpack>=1.0" "msgpack - compiled mod meshes"
+call :install_optional "import zstandard" "zstandard>=0.21" "zstandard - compressed mod meshes"
 
 :: imageio plugin for DDS variants (BC7 / DX10 etc.)
 echo   Checking imageio-ffmpeg (DDS plugin)...
@@ -175,7 +182,7 @@ goto :after_helpers
     %PY% -c "import %~1" >nul 2>&1
     if !errorlevel! neq 0 (
         echo   Not found - installing %~2...
-        %PY% -m pip install %~2 --quiet
+        %PY% -m pip install "%~2" --quiet
         if !errorlevel! neq 0 (
             echo [ERROR] Failed to install %~2!
             call :manual_fallback
@@ -187,11 +194,28 @@ goto :after_helpers
     )
     exit /b 0
 
+:install_optional
+    set "_label=%~3"
+    echo   Checking !_label!...
+    %PY% -c "%~1" >nul 2>&1
+    if !errorlevel! neq 0 (
+        echo   Not found or wrong version - installing...
+        %PY% -m pip install "%~2" --quiet
+        if !errorlevel! neq 0 (
+            echo   [WARNING] Could not install !_label! - BeamSkin Studio still runs without it.
+        ) else (
+            echo   [OK] !_label! installed.
+        )
+    ) else (
+        echo   [OK] !_label! already present - skipping.
+    )
+    exit /b 0
+
 :after_helpers
 
 :: ── [6/7] Verify all core imports ───────────────────────────────────────────
 echo [6/7] Verifying installation...
-%PY% -c "import PySide6; import PIL; import requests; import win32api; import imageio; import deep_translator; print('[OK] All core dependencies verified')"
+%PY% -c "import PySide6; import PIL; import requests; import win32api; import imageio; import deep_translator; import numpy; print('[OK] All core dependencies verified')"
 if %errorlevel% neq 0 (
     call :manual_fallback
     exit /b 1

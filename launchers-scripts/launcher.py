@@ -40,11 +40,20 @@ _REQUIRED = [
     ("PySide6",   "PySide6"),
     ("Pillow",    "PIL"),
     ("requests",  "requests"),
+    ("numpy",     "numpy"),
 ]
 
 _OPTIONAL = [
     ("wgpu",      "wgpu"),
+    ("msgpack",   "msgpack"),
+    ("zstandard", "zstandard"),
 ]
+_PIP_SPECS = {
+    "numpy":     "numpy>=1.24",
+    "wgpu":      "wgpu>=0.32,<0.33",
+    "msgpack":   "msgpack>=1.0",
+    "zstandard": "zstandard>=0.21",
+}
 _ALL_PACKAGES = _REQUIRED + _OPTIONAL
 _OPTIONAL_NAMES = {p for p, _ in _OPTIONAL}
 
@@ -91,7 +100,7 @@ class _InstallWorker(QThread):
                                            step / total)
                 result = subprocess.run(
                     [sys.executable, "-m", "pip", "install",
-                     "--upgrade", pkg_name, "--quiet"],
+                     "--upgrade", _PIP_SPECS.get(pkg_name, pkg_name), "--quiet"],
                     capture_output=True,
                     creationflags=(subprocess.CREATE_NO_WINDOW
                                    if sys.platform == "win32" else 0),

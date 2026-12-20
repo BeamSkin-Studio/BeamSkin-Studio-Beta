@@ -39,6 +39,10 @@ class PreviewMaterial:
     clearcoat: float = 0.0
     clearcoat_roughness: float = 0.0
     retroreflectivity: float = 0.0
+    alpha_test: bool = False
+    alpha_ref: float = 0.5
+    translucent: bool = False
+    decal: bool = False
 
     @property
     def has_detail(self) -> bool:
@@ -452,7 +456,10 @@ def skin_target_materials_for_dae(vfs, vpath: str) -> frozenset[str] | None:
 
 
 SURFACE_VIEW_CAP = 1024
-_SURFACE_MAP_KEYS = ("baseColorMap", "normalMap", "roughnessMap", "metallicMap", "ambientOcclusionMap")
+_SURFACE_MAP_KEYS = (
+    "baseColorMap", "opacityMap", "normalMap", "roughnessMap", "metallicMap",
+    "ambientOcclusionMap",
+)
 _TEXTURE_EXTS = (".dds", ".png", ".jpg", ".jpeg", ".tga", ".bmp")
 _FILE_CACHE: dict[tuple, dict] = {}
 
@@ -532,6 +539,7 @@ def _resolve_surface_stage(vfs, base_dir: str, stage: dict) -> Optional[dict]:
     out = {k: v for k, v in stage.items() if k not in _SURFACE_MAP_KEYS and k != "diffuseMap"}
     sources = {
         "baseColorMap": stage.get("baseColorMap") or stage.get("diffuseMap"),
+        "opacityMap": stage.get("opacityMap"),
         "normalMap": stage.get("normalMap"),
         "roughnessMap": stage.get("roughnessMap"),
         "metallicMap": stage.get("metallicMap"),
@@ -633,11 +641,12 @@ def build_material_defs(vfs, carid: str, dae_vpaths, needed) -> dict[str, dict]:
     variants: dict[str, dict[str, tuple]] = {}
 
     def rank(n: str, key: str, definition: dict) -> tuple:
-        own = 0 if n in (key.casefold(), str(definition.get("name") or "").casefold()) else 1
-        return own, 0 if "black" in key.casefold() else 1
+        map_to = definition.get("mapTo")
+        by_map = 0 if (not isinstance(map_to, str) or not map_to or map_to.casefold() == n) else 1
+        return by_map, 0 if "black" in key.casefold() else 1
 
     for tier in tiers:
-        if wanted <= exact.keys():
+        if all(n in exact and exact[n][3][0] == 0 for n in wanted):
             break
         tier_exact: dict[str, tuple] = {}
         for vpath in tier():
@@ -651,11 +660,18 @@ def build_material_defs(vfs, carid: str, dae_vpaths, needed) -> dict[str, dict]:
                     n.casefold() for n in (key, definition.get("name"), definition.get("mapTo"))
                     if isinstance(n, str) and n
                 }
-                if any(".skin." in n for n in names):
+                if any(".skin." in n for n in names) and not (names & wanted):
                     continue
                 stage = _surface_stage(definition["Stages"])
                 if stage is None:
                     continue
+                stage = dict(stage)
+                for flag in (
+                    "alphaTest", "alphaRef", "translucent", "translucentBlendOp",
+                    "doubleSided", "decal",
+                ):
+                    if flag not in stage and flag in definition:
+                        stage[flag] = definition[flag]
                 paint_map = _paint_opacity_value(definition["Stages"])
                 layers = (_overlay_layers(definition["Stages"], stage)
                           if any(_paint_stage(st) for st in definition["Stages"]) else [])
@@ -671,15 +687,16 @@ def build_material_defs(vfs, carid: str, dae_vpaths, needed) -> dict[str, dict]:
                     stage = dict(stage)
                     stage.update(extra_keys)
                 for n in names:
-                    entry = (vpath, key, stage, rank(n, key, definition))
+                    entry = (vpath, key, stage, rank(n, key, definition), definition)
                     if n in wanted:
-                        if n not in exact and (n not in tier_exact or entry[3] <= tier_exact[n][3]):
+                        if ((n not in exact or entry[3][0] < exact[n][3][0])
+                                and (n not in tier_exact or entry[3] <= tier_exact[n][3])):
                             tier_exact[n] = entry
                     else:
                         for i, ch in enumerate(n):
                             if ch == "." and n[:i] in wanted:
                                 variants.setdefault(n[:i], {})[n] = (
-                                    vpath, key, stage, (1, rank(n, key, definition)[1], len(n)))
+                                    vpath, key, stage, (1, rank(n, key, definition)[1], len(n)), definition)
         exact.update(tier_exact)
 
     out: dict[str, dict] = {}
@@ -689,10 +706,10 @@ def build_material_defs(vfs, carid: str, dae_vpaths, needed) -> dict[str, dict]:
             entry = min(variants[n].values(), key=lambda e: e[3])
         if entry is None:
             continue
-        vpath, key, stage, _rank = entry
+        vpath, key, stage, _rank, definition = entry
         resolved = _resolve_surface_stage(vfs, posixpath.dirname(vpath), stage)
-        if resolved is not None:
-            out[n] = {"name": key, "file": vpath, "stage": resolved}
+        if resolved is not None or isinstance(definition.get("Stages"), list):
+            out[n] = {"name": key, "file": vpath, "stage": resolved, "definition": definition}
     return out
 
 
@@ -735,6 +752,7 @@ def build_surface_material(stage: dict,
             layers.append((layer, mask_img))
 
     base = get("baseColorMap")
+    opacity = get("opacityMap")
     normal = get("normalMap")
     rough_img = get("roughnessMap")
     metal_img = get("metallicMap")
@@ -752,7 +770,20 @@ def build_surface_material(stage: dict,
     else:
         arr = np.full((4, 4, 4), 255, dtype=np.uint8)
         w, h = (reference.width(), reference.height()) if reference is not None else (4, 4)
-    arr[:, :, 3] = 255
+    opacity_values = None
+    if opacity is not None:
+        opacity_values = _channel_r(opacity, arr.shape[1], arr.shape[0])
+        coverage = opacity_values.astype(np.float32) / 255.0
+        arr[:, :, 3] = np.clip(
+            arr[:, :, 3].astype(np.float32) * coverage, 0, 255
+        ).astype(np.uint8)
+    opacity_factor = _number(stage, "opacityFactor", 1.0)
+    if opacity_factor > 0.0 and opacity_factor < 1.0 and (
+        bool(stage.get("translucent")) or bool(stage.get("alphaTest"))
+    ):
+        arr[:, :, 3] = np.clip(
+            arr[:, :, 3].astype(np.float32) * opacity_factor, 0, 255
+        ).astype(np.uint8)
 
     tint = np.array(_color_factor(stage), dtype=np.float32)
     if np.any(np.abs(tint - 1.0) > 1e-3):
@@ -787,6 +818,20 @@ def build_surface_material(stage: dict,
         ao = _channel_r(ao_img, arr.shape[1], arr.shape[0]).astype(np.float32) / 255.0
         arr[:, :, :3] = (arr[:, :, :3].astype(np.float32) * (0.4 + 0.6 * ao[:, :, None])).astype(np.uint8)
 
+    alpha_test = bool(stage.get("alphaTest", False))
+    translucent = bool(stage.get("translucent", False))
+    if not alpha_test and not translucent and opacity_values is not None:
+        has_transparency = bool(np.any(opacity_values < 255))
+        has_partial_opacity = bool(np.any((opacity_values > 0) & (opacity_values < 255)))
+        if has_transparency:
+            translucent = has_partial_opacity
+            alpha_test = not has_partial_opacity
+    alpha_ref = _number(stage, "alphaRef", 0.5)
+    if alpha_ref > 1.0:
+        alpha_ref /= 255.0
+    alpha_ref = min(1.0, max(0.0, alpha_ref))
+    decal = bool(stage.get("decal", False) or opacity is not None or alpha_test or translucent)
+
     surface = None
     if normal is not None or rough_img is not None or metal_img is not None:
         sw, sh = (w, h) if base is not None else (reference.width(), reference.height())
@@ -810,6 +855,10 @@ def build_surface_material(stage: dict,
         metallic=min(1.0, max(0.0, _number(stage, "metallicFactor", 1.0 if metal_img is not None else 0.0))),
         clearcoat=min(1.0, max(0.0, _number(stage, "clearCoatFactor", 0.0))),
         clearcoat_roughness=min(1.0, max(0.0, _number(stage, "clearCoatRoughnessFactor", 0.0))),
+        alpha_test=alpha_test,
+        alpha_ref=alpha_ref,
+        translucent=translucent,
+        decal=decal,
     )
 
 
@@ -817,6 +866,8 @@ def build_surface_materials(defs: dict[str, dict], vfs, load: Callable[[str], Op
                             paint: Optional[tuple] = None) -> dict[str, PreviewMaterial]:
     out: dict[str, PreviewMaterial] = {}
     for key, definition in defs.items():
+        if not definition.get("stage"):
+            continue
         try:
             material = build_surface_material(definition["stage"], vfs.extract, load, paint)
         except Exception as e:

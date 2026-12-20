@@ -11,11 +11,11 @@
         "colorPaletteMap": "/vehicles/vivace/ardente/ardente_skin_race_p.color.png",
         "colorPaletteMapUseUV": 1,
         "diffuseMapUseUV": null,
-        "metallicFactor": 0,
+        "metallicFactor": 1,
         "normalDetailMapUseUV": 1,
         "normalMap": "vehicles/vivace/ardente/ardente_main_nm.normal.png",
         "opacityMapUseUV": null,
-        "roughnessFactor": 0.15,
+        "roughnessFactor": 0.300000012,
 		"detailNormalMap": "/vehicles/common/orange_peel_n.normal.png",
         "detailNormalMapStrength": 0.100000001,
         "detailScale": [

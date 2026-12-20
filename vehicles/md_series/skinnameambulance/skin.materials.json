@@ -5,13 +5,12 @@
     "class": "Material",
     "Stages": [
       {
-        "roughnessFactor": 0.15,
         "ambientOcclusionMap": "/vehicles/md_series/md_series_main_ao.data.png",
         "baseColorMap": "/vehicles/md_series/md_series_main_b.color.png",
         "clearCoatFactor": 1,
         "clearCoatRoughnessFactor": 0.05,
         "diffuseMapUseUV": null,
-        "metallicFactor": 0,
+        "metallicFactor": 1,
         "metallicMap": "/vehicles/md_series/md_series_main_m.data.png",
         "normalMap": "/vehicles/md_series/md_series_main_nm.normal.png",
         "roughnessMap": "/vehicles/md_series/md_series_main_r.data.png"
@@ -50,7 +49,7 @@
       {
         "ambientOcclusionMap": "/vehicles/md_series/md_series_main_ao.data.png",
         "baseColorMap": "/vehicles/md_series/md_series_main_alt_b.color.png",
-        "metallicFactor": 0,
+        "metallicFactor": 1,
         "metallicMap": "/vehicles/md_series/md_series_main_alt_m.data.png",
         "normalMap": "vehicles/md_series/md_series_main_nm.normal.png",
         "roughnessMap": "/vehicles/md_series/md_series_main_alt_r.data.png",
@@ -89,7 +88,7 @@
       {
         "ambientOcclusionMap": "/vehicles/common/pickup/pickup_main_ao.data.png",
         "baseColorMap": "/vehicles/common/pickup/pickup_main_b.color.png",
-        "metallicFactor": 0,
+        "metallicFactor": 1,
         "metallicMap": "/vehicles/common/pickup/pickup_main_m.data.png",
         "normalMap": "vehicles/common/pickup/pickup_n.dds",
         "roughnessMap": "/vehicles/common/pickup/pickup_main_r.data.png",
@@ -132,8 +131,7 @@
         "ambientOcclusionMap": "/vehicles/common/pickup/ambulance/ambulance_main_ao.data.png",
         "baseColorMap": "/vehicles/common/pickup/ambulance/ambulance_main_b.color.png",
         "metallicMap": "/vehicles/common/pickup/ambulance/ambulance_main_m.data.png",
-        "metallicFactor": 0,
-        "roughnessFactor": 0.15,
+        "metallicFactor": 1,
         "normalMap": "vehicles/common/pickup/ambulance/ambulance_n.dds",
         "roughnessMap": "/vehicles/common/pickup/ambulance/ambulance_main_r.data.png",
         "useAnisotropic": true

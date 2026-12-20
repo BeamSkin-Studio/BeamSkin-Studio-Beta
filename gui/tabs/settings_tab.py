@@ -4,7 +4,7 @@ from typing import Dict, Callable
 from PySide6.QtCore    import Qt, QTimer
 from PySide6.QtWidgets import (
     QWidget, QFrame, QLabel, QPushButton, QCheckBox, QComboBox,
-    QScrollArea, QVBoxLayout, QHBoxLayout, QMessageBox,
+    QScrollArea, QVBoxLayout, QHBoxLayout,
 )
 
 from gui.theme   import COLORS, font
@@ -44,6 +44,13 @@ except ImportError as _exc:
     is_file_logging_append = lambda: False
     set_file_logging_append = lambda v: None
 
+
+try:
+    from core.settings import is_discord_presence_enabled, set_discord_presence_enabled
+except ImportError as _exc:
+    print(f"[WARNING] settings_tab: Discord setting unavailable ({_exc})")
+    is_discord_presence_enabled = lambda: False
+    set_discord_presence_enabled = lambda v: None
 
 try:
     from core.model_preview import renderers as _renderers
@@ -310,6 +317,18 @@ class SettingsTab(QWidget):
               default="Show image previews when selecting .dds or .png textures. "
                       "Disable for faster performance with very large files."),
             self._preview_toggle)
+        a_col.addWidget(row)
+
+        self._discord_toggle = ToggleSwitch()
+        self._discord_toggle.setChecked(is_discord_presence_enabled())
+        self._discord_toggle.stateChanged.connect(self._on_discord_presence_toggled)
+        row, self._discord_title, self._discord_desc = self._setting_row(
+            t("settings.discord_presence", default="Show on Discord"),
+            t("settings.discord_presence_desc",
+              default="While Discord is open, your Discord profile shows that you are using "
+                      "BeamSkin Studio and which car you are making a skin for. Project names "
+                      "are never shown."),
+            self._discord_toggle)
         a_col.addWidget(row)
 
         col.addWidget(appearance_card)
@@ -813,6 +832,14 @@ class SettingsTab(QWidget):
         state.set_confirm_on_save(checked)
 
 
+    def _on_discord_presence_toggled(self, checked: bool):
+        set_discord_presence_enabled(checked)
+        try:
+            from core.discord_presence import presence
+            presence().set_enabled(checked)
+        except Exception as e:
+            print(f"[WARNING] _on_discord_presence_toggled: {type(e).__name__}: {e}")
+
     def _on_texture_previews_toggled(self, checked: bool):
         print(f"[DEBUG] _on_texture_previews_toggled: previews enabled -> {checked}")
         state.set_texture_previews_enabled(checked)
@@ -833,10 +860,13 @@ class SettingsTab(QWidget):
                     self._refresh_all_ui()
                     self.show_notification(
                         "success",
-                        f"Language changed to {lang_info.get('native', new_lang)}"
+                        t("settings.language_changed", language=lang_info.get("native", new_lang))
                     )
                 else:
-                    self.show_notification("error", f"Failed to set language: {new_lang}")
+                    self.show_notification(
+                        "error",
+                        t("settings.language_change_failed",
+                          name=available.get(new_lang, {}).get("native", new_lang)))
 
 
     def show_notification(self, type: str, message: str):
@@ -844,12 +874,13 @@ class SettingsTab(QWidget):
         if self._notify_cb:
             self._notify_cb(message, type)
         else:
-            if type == "error":
-                QMessageBox.critical(self, t("common.error", default="Error"), message)
-            elif type == "warning":
-                QMessageBox.warning(self, t("common.warning", default="Warning"), message)
-            else:
-                QMessageBox.information(self, t("common.info", default="Info"), message)
+            from gui.confirmation_dialog import InfoDialog
+            title = {
+                "error":   t("common.error", default="Error"),
+                "warning": t("common.warning", default="Warning"),
+            }.get(type, t("common.info", default="Info"))
+            InfoDialog(self, title, message, COLORS,
+                       type=type if type in ("error", "warning", "success") else "info").exec()
 
 
     def _find_root_app(self):
@@ -935,6 +966,13 @@ class SettingsTab(QWidget):
               default="Show image previews when selecting .dds or .png textures. "
                       "Disable for faster performance with very large files.")
         )
+
+        self._discord_title.setText(t("settings.discord_presence", default="Show on Discord"))
+        self._discord_desc.setText(t(
+            "settings.discord_presence_desc",
+            default="While Discord is open, your Discord profile shows that you are using "
+                    "BeamSkin Studio and which car you are making a skin for. Project names "
+                    "are never shown."))
 
         if hasattr(self, "_path_section") and hasattr(self._path_section, "refresh_ui"):
             try:

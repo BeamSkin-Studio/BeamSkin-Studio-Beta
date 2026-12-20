@@ -5,11 +5,10 @@
     "class": "Material",
     "Stages": [
       {
-        "roughnessFactor": 0.15,
         "ambientOcclusionMap": "/vehicles/common/pickup/pickup_main_ao.data.png",
         "baseColorMap": "/vehicles/common/pickup/pickup_main_b.color.png",
         "metallicMap": "/vehicles/common/pickup/pickup_main_m.data.png",
-        "metallicFactor": 0,
+        "metallicFactor": 1,
         "normalMap": "vehicles/common/pickup/pickup_n.dds",
         "roughnessMap": "/vehicles/common/pickup/pickup_main_r.data.png",
         "useAnisotropic": true

@@ -6,10 +6,9 @@
     "persistentId": "",
      "Stages": [
       {
-        "roughnessFactor": 0.15,
         "ambientOcclusionMap": "/vehicles/utv/utv_main_ao.data.png",
         "baseColorMap": "/vehicles/utv/utv_main_b.color.png",
-        "metallicFactor": 0,
+        "metallicFactor": 1,
         "metallicMap": "/vehicles/utv/utv_main_m.data.png",
         "normalMap": "/vehicles/utv/utv_main_nm.normal.png",
         "roughnessMap": "/vehicles/utv/utv_main_r.data.png",

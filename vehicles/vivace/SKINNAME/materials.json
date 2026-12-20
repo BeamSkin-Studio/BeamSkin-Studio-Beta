@@ -9,8 +9,7 @@
         "ambientOcclusionMap": "/vehicles/vivace/vivace_main_ao.data.png",
         "baseColorMap": "/vehicles/vivace/vivace_main_b.color.png",
         "metallicMap": "/vehicles/vivace/vivace_main_m.data.png",
-        "metallicFactor": 0,
-        "roughnessFactor": 0.15,
+        "metallicFactor": 1,
         "normalMap": "/vehicles/vivace/vivace_main_nm.normal.dds",
         "roughnessMap": "/vehicles/vivace/vivace_main_r.data.png",
         "useAnisotropic": true

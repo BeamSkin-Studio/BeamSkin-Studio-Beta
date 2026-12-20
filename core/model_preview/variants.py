@@ -67,10 +67,6 @@ def default_roots(carid: str, content_dir: str = "", extra_roots=()) -> list[str
     return roots
 
 
-def _squash(text: str) -> str:
-    return "".join(c for c in (text or "").lower() if c.isalnum())
-
-
 def _configs_of(vfs: VehicleFS, carid: str) -> dict[str, str]:
     out: dict[str, str] = {}
     for prefix in (f"vehicles/{carid}/", f"vehicles/common/{carid}/"):
@@ -87,53 +83,114 @@ def _read_pc(vfs: VehicleFS, vpath: str) -> dict:
     return data if isinstance(data, dict) else {}
 
 
-def _score(name: str, carid: str, suffix: str) -> Optional[int]:
-    n, s, c = _squash(name), _squash(suffix), _squash(carid)
-    if not s:
+def _configs_filling_variant_slot(vfs: VehicleFS, configs: dict, variant_key: str) -> list[str]:
+    slots = {f"skin_design_{variant_key}", f"paint_design_{variant_key}"}
+    out = []
+    for name in sorted(configs, key=str.casefold):
+        parts = _read_pc(vfs, configs[name]).get("parts")
+        if isinstance(parts, dict) and any(
+                isinstance(k, str) and k.casefold() in slots and v for k, v in parts.items()):
+            out.append(configs[name])
+    return out
+
+
+def default_chosen_parts(
+    vfs: VehicleFS,
+    carid: str,
+    variant: str = "",
+) -> Optional[tuple[str, dict]]:
+    if not carid:
         return None
-    if n == s or n == c + s:
-        return 0
-    if n.endswith(s):
-        return 1
-    if s in n:
-        return 2
-    return None
+    info_path = f"vehicles/{carid}/info.json"
+    try:
+        info = parse_loose_json(decode_bytes(vfs.read(info_path)))
+    except (OSError, ValueError, KeyError) as e:
+        print(f"[WARNING] model_preview: cannot read default config metadata {info_path}: {e}")
+        return None
+    if not isinstance(info, dict):
+        return None
+
+    configs = _configs_of(vfs, carid)
+    config_path = ""
+    if variant and configs:
+        variant_key = variant.strip().casefold()
+        matches = sorted(
+            (
+                path for name, path in configs.items()
+                if name.casefold() == variant_key
+            ),
+            key=str.casefold,
+        )
+        if not matches:
+            matches = sorted(
+                (
+                    path for name, path in configs.items()
+                    if name.casefold().startswith(variant_key + "_")
+                ),
+                key=str.casefold,
+            )
+        if not matches:
+            matches = _configs_filling_variant_slot(vfs, configs, variant_key)
+        if matches:
+            config_path = matches[0]
+        else:
+            print(
+                f"[WARNING] model_preview: no config matched variant {variant!r} "
+                f"for {carid}; trying info.json default")
+
+    default_pc = info.get("default_pc")
+    if not config_path and isinstance(default_pc, str) and default_pc.strip():
+        config_path = default_pc.strip().replace("\\", "/").lstrip("/")
+        if not config_path.lower().endswith(".pc"):
+            config_path += ".pc"
+        if not config_path.lower().startswith("vehicles/"):
+            config_path = f"vehicles/{carid}/{config_path}"
+
+    if config_path and not vfs.exists(config_path):
+        config_name = posixpath.splitext(posixpath.basename(config_path))[0]
+        config_path = next(
+            (path for name, path in configs.items()
+             if name.casefold() == config_name.casefold()),
+            "",
+        )
+    if not config_path:
+        print(f"[WARNING] model_preview: selected PC {default_pc!r} from {info_path} was not found")
+        return None
+
+    pc = _read_pc(vfs, config_path)
+    chosen = chosen_from_pc(pc)
+    if chosen is None:
+        print(f"[WARNING] model_preview: default PC {config_path} has no valid parts table")
+        return None
+    return posixpath.splitext(posixpath.basename(config_path))[0], chosen
 
 
-def _pc_hits(pc: dict, suffix: str) -> int:
-    s = _squash(suffix)
+_PC_METADATA = {
+    "configuration", "couplednodes", "format", "mainpartname", "mainpartpath", "model", "vars",
+    "paints", "licensename", "colors",
+}
+
+
+def chosen_from_pc(pc: dict) -> Optional[dict]:
+    if not isinstance(pc, dict):
+        return None
     parts = pc.get("parts")
-    if not s or not isinstance(parts, dict):
-        return 0
-    return sum(1 for v in parts.values() if isinstance(v, str) and v and s in _squash(v))
-
-
-def default_chosen_parts(vfs: VehicleFS, carid: str, variant: str) -> Optional[tuple[str, dict]]:
-    if not carid or not _squash(variant):
-        return None
-    ranked = []
-    for name, vpath in _configs_of(vfs, carid).items():
-        score = _score(name, carid, variant)
-        pc = None
-        if score is None:
-            pc = _read_pc(vfs, vpath)
-            if _pc_hits(pc, variant) >= 2:
-                score = 3
-        if score is not None:
-            ranked.append((score, name.lower(), name, vpath, pc))
-    for _score_, _low, name, vpath, pc in sorted(ranked, key=lambda r: r[:4]):
-        pc = pc if pc is not None else _read_pc(vfs, vpath)
-        parts = pc.get("parts")
-        if not isinstance(parts, dict):
-            continue
-        chosen = {
-            key.strip().strip("/"): value.strip()
-            for key, value in parts.items()
-            if isinstance(key, str) and isinstance(value, str) and value.strip()
+    if not isinstance(parts, dict):
+        parts = {
+            key: value for key, value in pc.items()
+            if isinstance(key, str) and key.casefold() not in _PC_METADATA and isinstance(value, str)
         }
-        main = pc.get("mainPartName")
-        if isinstance(main, str) and main.strip():
-            chosen["__main"] = main.strip()
-        if chosen:
-            return name, chosen
-    return None
+    chosen = {
+        key.strip().strip("/"): value.strip()
+        for key, value in (parts or {}).items()
+        if isinstance(key, str) and key.strip().strip("/") and isinstance(value, str)
+    }
+    if not any(chosen.values()):
+        return None
+    main = pc.get("mainPartName")
+    if isinstance(main, str) and main.strip():
+        chosen["__main"] = main.strip()
+    config_variables = pc.get("vars")
+    if isinstance(config_variables, dict) and config_variables:
+        chosen["__variables"] = config_variables
+    return chosen

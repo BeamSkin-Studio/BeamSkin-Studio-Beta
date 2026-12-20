@@ -6,7 +6,6 @@
     "persistentId": "d34bfeb2-4754-49be-9bfa-ae3dd9d95643",
     "Stages": [
       {
-        "roughnessFactor": 0.15,
         "ambientOcclusionMap": "/vehicles/lansdale/lansdale_main_ao.data.png",
         "baseColorFactor": null,
         "baseColorMap": "/vehicles/lansdale/lansdale_main_b.color.png",
@@ -14,7 +13,7 @@
         "clearCoatRoughnessFactor": 0.05,
         "colorPaletteMapUseUV": null,
         "diffuseMapUseUV": null,
-        "metallicFactor": 0,
+        "metallicFactor": 1,
         "metallicMap": "/vehicles/lansdale/lansdale_main_m.data.png",
         "normalMap": "/vehicles/lansdale/lansdale_main_nm.normal.png",
         "opacityFactor": 0,

@@ -1,4 +1,5 @@
 import os
+import re
 import shutil
 from typing import Optional
 
@@ -158,6 +159,18 @@ def delete_custom_vehicle(carid: str) -> bool:
         return False
 
 
+def _name_addon_skin_part(variant_folder: str, carid: str, suffix_lower: str) -> None:
+    for name in os.listdir(variant_folder):
+        if not name.lower().endswith(".jbeam"):
+            continue
+        path = os.path.join(variant_folder, name)
+        with open(path, "r", encoding="utf-8") as f:
+            text = f.read()
+        text = text.replace(f'"{carid}_skin_SKINNAME"', f'"{carid}_skin_{suffix_lower}_SKINNAME"')
+        with open(path, "w", encoding="utf-8") as f:
+            f.write(text)
+
+
 def process_custom_variant(
     carid: str,
     variant_suffix: str,
@@ -165,6 +178,11 @@ def process_custom_variant(
     jbeam_path: str,
     image_path: Optional[str] = None,
     info_json_path: Optional[str] = None,
+    single_layer: bool = False,
+    label: str = "",
+    kind: str = "",
+    mod_path: str = "",
+    uv_map_paths: Optional[list] = None,
 ) -> bool:
     from utils.file_ops import (
         create_variant_folders,
@@ -223,6 +241,8 @@ def process_custom_variant(
 
         try:
             edit_jbeam_material(jbeam_path, variant_folder, carid)
+            if kind == "addon":
+                _name_addon_skin_part(variant_folder, carid, suffix_lower)
         except Exception as e:
             print(f"[ERROR] Failed to process JBEAM file: {e}")
             import traceback; traceback.print_exc()
@@ -243,8 +263,16 @@ def process_custom_variant(
             except Exception as e:
                 print(f"[WARNING] Failed to copy preview image: {e}")
 
+        copied_uv_maps = _copy_variant_uv_maps(carid, uv_map_paths or [])
+
         try:
-            add_variant_to_json(carid, suffix_lower)
+            add_variant_to_json(carid, suffix_lower, {
+                "single_layer": bool(single_layer) or None,
+                "label": label,
+                "kind": kind,
+                "mod": mod_path,
+                "uv_maps": copied_uv_maps,
+            })
         except Exception as e:
             print(f"[WARNING] Failed to save variant to JSON: {e}")
 
@@ -262,8 +290,95 @@ def process_custom_variant(
         return False
 
 
+_PREVIEW_EXTS = (".jpg", ".jpeg", ".png")
+
+
+def _copy_variant_uv_maps(carid: str, uv_map_paths: list) -> list:
+    if not uv_map_paths:
+        return []
+    dest_dir = os.path.join(get_vehicle_previews_dir(), carid)
+    copied = []
+    for src in uv_map_paths:
+        name = os.path.basename(src)
+        dest = os.path.join(dest_dir, name)
+        if os.path.exists(dest):
+            continue
+        try:
+            os.makedirs(dest_dir, exist_ok=True)
+            shutil.copy2(src, dest)
+            copied.append(name)
+        except OSError as e:
+            print(f"[WARNING] _copy_variant_uv_maps: could not copy {src}: {e}")
+    return copied
+
+
+def _variant_preview_files(carid: str, suffix_lower: str, entry: dict) -> list:
+    folder = os.path.join(get_vehicle_previews_dir(), carid)
+    if not os.path.isdir(folder):
+        return []
+    pictures = {suffix_lower, f"default_{suffix_lower}", f"default{suffix_lower}"}
+    recorded = entry.get("uv_maps")
+    recorded = {n.lower() for n in recorded} if isinstance(recorded, list) else None
+    guess_uv_maps = recorded is None and _is_builtin_carid(carid)
+    try:
+        from core.mod_scanner import is_uv_map_name
+    except ImportError:
+        def is_uv_map_name(_fn):
+            return False
+    found = []
+    for name in os.listdir(folder):
+        lower = name.lower()
+        stem, ext = os.path.splitext(lower)
+        if ext in _PREVIEW_EXTS and stem in pictures:
+            found.append(os.path.join(folder, name))
+        elif recorded is not None:
+            if lower in recorded:
+                found.append(os.path.join(folder, name))
+        elif guess_uv_maps and suffix_lower in re.split(r"[^a-z0-9]+", stem) and is_uv_map_name(name):
+            found.append(os.path.join(folder, name))
+    return found
+
+
+def _remove_if_empty(folder: str) -> None:
+    try:
+        if os.path.isdir(folder) and not os.listdir(folder):
+            os.rmdir(folder)
+    except OSError as e:
+        print(f"[WARNING] could not remove empty folder {folder}: {e}")
+
+
+def _remove_variant_files(carid: str, suffix_lower: str, entry: dict) -> None:
+    car_folder = os.path.join(get_vehicles_dir(), carid)
+    doomed = [os.path.join(car_folder, f"info_skinname_{suffix_lower}.json")]
+    doomed += _variant_preview_files(carid, suffix_lower, entry)
+    for path in doomed:
+        try:
+            if os.path.isfile(path):
+                os.remove(path)
+                print(f"[DEBUG] delete_custom_variant: removed {path!r}")
+        except OSError as e:
+            print(f"[WARNING] delete_custom_variant: could not remove {path!r}: {e}")
+    _remove_if_empty(car_folder)
+    _remove_if_empty(os.path.join(get_vehicle_previews_dir(), carid))
+
+    mod = entry.get("mod")
+    if mod:
+        try:
+            from utils.file_ops import load_added_variants_json
+            from core.uv_exporter import mod_locations
+            still_used = any(
+                v.get("carid") == carid and v.get("mod")
+                and os.path.normcase(os.path.abspath(v["mod"])) == os.path.normcase(os.path.abspath(mod))
+                for v in load_added_variants_json().values()
+            )
+            if not still_used:
+                mod_locations.forget(carid, mod)
+        except Exception as e:
+            print(f"[WARNING] delete_custom_variant: mod location not cleared: {type(e).__name__}: {e}")
+
+
 def delete_custom_variant(carid: str, suffix: str) -> bool:
-    from utils.file_ops import delete_variant_folders, remove_variant_from_json
+    from utils.file_ops import delete_variant_folders, remove_variant_from_json, load_added_variants_json
 
     suffix_upper = suffix.upper()
     suffix_lower = suffix.lower()
@@ -276,8 +391,10 @@ def delete_custom_variant(carid: str, suffix: str) -> bool:
         return False
 
     try:
+        entry = load_added_variants_json().get(f"{carid}__{suffix_lower}", {})
         delete_variant_folders(carid, suffix_upper)
         remove_variant_from_json(carid, suffix_lower)
+        _remove_variant_files(carid, suffix_lower, entry)
         print(f"[DEBUG] ✓ Variant {carid}+{suffix_upper} deleted successfully")
         return True
     except Exception as e:
@@ -352,6 +469,10 @@ def process_multiple_vehicles(
                 carid=carid, variant_suffix=suffix,
                 json_path=json_path, jbeam_path=jbeam_path, image_path=image_path,
                 info_json_path=info_json_path,
+                single_layer=bool(sel.get("single_layer")),
+                label=sel.get("label") or "",
+                kind=sel.get("kind") or "",
+                mod_path=sel.get("mod_path") or "",
             )
             (succeeded if ok else failed).append(label)
 
@@ -397,6 +518,9 @@ def build_selections_from_scan(
             "type": "variant", "carid": var.carid, "suffix": var.suffix,
             "json_path": var.json_path, "jbeam_path": var.jbeam_path, "image_path": var.image_path,
             "info_json_path": var.info_json_path,
+            "single_layer": getattr(var, "single_layer", False),
+            "label": var.display_name if getattr(var, "kind", "") == "addon" else "",
+            "kind": getattr(var, "kind", ""),
         })
 
     print(f"[DEBUG] build_selections_from_scan: built {len(selections)} selection(s)")

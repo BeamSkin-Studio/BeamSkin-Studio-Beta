@@ -249,10 +249,20 @@ class HowToTab(QWidget):
                 "title":   t("howto.chapter_project"),
                 "content": t("howto_content.project_content"),
             },
+            "preview_3d": {
+                "icon": "🧊",
+                "title":   t("howto.chapter_beamng_parts"),
+                "content": t("howto_content.beamng_parts_content"),
+            },
             "car_list": {
                 "icon": "🚗",
                 "title":   t("howto.chapter_car_list"),
                 "content": t("howto_content.car_list_content"),
+            },
+            "uv_exporter": {
+                "icon": "🗺️",
+                "title":   t("howto.chapter_uv_exporter"),
+                "content": t("howto_content.uv_exporter_content"),
             },
             "add_vehicle": {
                 "icon": "➕",

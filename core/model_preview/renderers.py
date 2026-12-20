@@ -48,8 +48,8 @@ def list_options() -> list[RendererOption]:
 
     opts = [
         RendererOption(AUTO, "Automatic (recommended)",
-                       "Uses OpenGL, and switches to another renderer by itself if OpenGL "
-                       "fails or turns out to be software-only."),
+                       "Uses wgpu (game-accurate materials and lighting) when it is installed, "
+                       "and falls back to the basic OpenGL preview if wgpu fails."),
         RendererOption(GL, "OpenGL (GPU)",
                        "Qt's OpenGL widget on the graphics card. Needs an app restart to apply."),
     ]
@@ -169,9 +169,8 @@ def set_preference(pref: str) -> bool:
 
 def build_chain(pref: str) -> list[Spec]:
     if pref == AUTO:
-        chain: list[Spec] = [("gl", None)]
-        if wgpu_installed():
-            chain.append(("wgpu", None))
+        chain: list[Spec] = [("wgpu", None)] if wgpu_installed() else []
+        chain.append(("gl", None))
         return chain
     if pref in (GL, GL_SOFTWARE):
         return [("gl", None)]

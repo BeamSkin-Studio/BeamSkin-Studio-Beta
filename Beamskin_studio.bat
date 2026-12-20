@@ -56,7 +56,7 @@ for %%V in (3.13 3.12 3.11 3.10 3.9) do (
     if not defined PYEXE (
         py -%%V --version >nul 2>&1
         if !errorlevel! equ 0 (
-            py -%%V -c "import PySide6, PIL, requests, win32api, imageio" >nul 2>&1
+            py -%%V -c "import PySide6, PIL, requests, win32api, imageio, numpy" >nul 2>&1
             if !errorlevel! equ 0 (
                 set "PYEXE=py -%%V"
                 echo Found compatible Python %%V with all dependencies.
@@ -69,7 +69,7 @@ for %%V in (3.13 3.12 3.11 3.10 3.9) do (
 if not defined PYEXE (
     python --version >nul 2>&1
     if !errorlevel! equ 0 (
-        python -c "import PySide6, PIL, requests, win32api, imageio" >nul 2>&1
+        python -c "import PySide6, PIL, requests, win32api, imageio, numpy" >nul 2>&1
         if !errorlevel! equ 0 (
             set "PYEXE=python"
             echo Found compatible Python via system PATH.
@@ -78,7 +78,7 @@ if not defined PYEXE (
 )
 
 if not defined PYEXE (
-    call :show_error "Dependencies Not Installed" "BeamSkin Studio could not find a Python installation with all required packages ^(PySide6, Pillow, requests, pywin32, imageio^).^^This usually means the app hasn't been set up yet.^^Please run install.bat first - it's in this same folder - then launch BeamSkin Studio.bat again."
+    call :show_error "Dependencies Not Installed" "BeamSkin Studio could not find a Python installation with all required packages ^(PySide6, Pillow, requests, pywin32, imageio, numpy^).^^This usually means the app hasn't been set up yet.^^Please run install.bat first - it's in this same folder - then launch BeamSkin Studio.bat again."
     exit /b 1
 )
 

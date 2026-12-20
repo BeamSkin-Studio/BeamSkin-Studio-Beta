@@ -215,17 +215,9 @@ class ExporterModDialog(DialogShell):
 
 def show_notice(parent: Optional[QWidget], title: str, text: str,
                 icon: str = "⚠️", warn: bool = True) -> None:
-    dlg = DialogShell(
-        parent, title, 460, icon=icon,
-        accent=COLORS.get("warning", COLORS["accent"]) if warn else None,
-    )
-    dlg.body.addWidget(body_label(text, secondary=False, size=12))
-    ok = primary_button(_t("model_preview.btn_ok", "OK"), height=38, font_size=12)
-    ok.clicked.connect(dlg.accept)
-    dlg.footer.addWidget(ok, 1)
-    dlg.add_footer()
-    ok.setFocus()
-    dlg.exec()
+    from gui.confirmation_dialog import InfoDialog
+    InfoDialog(parent, title, text, COLORS, button_text=_t("model_preview.btn_ok", "OK"),
+               type="warning" if warn else "info").exec()
 
 
 def _mods_folder(parent: Optional[QWidget], ask: bool = False) -> str:

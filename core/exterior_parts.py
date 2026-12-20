@@ -51,6 +51,9 @@ _EXTERIOR_PART_WORDS = frozenset({
     "wing", "wings",
     "trunk", "trunks",
     "spoiler", "spoilers",
+    "rim", "rims",
+    "tire", "tires", "tyre", "tyres",
+    "wheel", "wheels",
 })
 
 _COMPOUND_PART_WORDS = frozenset({

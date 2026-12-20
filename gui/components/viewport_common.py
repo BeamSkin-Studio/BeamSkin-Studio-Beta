@@ -20,6 +20,12 @@ def pot(value: int, cap: int = TEX_CAP_NORMAL) -> int:
     return min(cap, 1 << max(0, (max(1, value) - 1).bit_length()))
 
 
+def fit_texture_size(width: int, height: int, cap: int) -> tuple[int, int]:
+    width, height, cap = max(1, int(width)), max(1, int(height)), max(1, int(cap))
+    scale = min(1.0, cap / max(width, height))
+    return max(1, round(width * scale)), max(1, round(height * scale))
+
+
 def looks_like_software(renderer_name: str) -> bool:
     low = (renderer_name or "").lower()
     return any(m in low for m in _SOFTWARE_MARKERS)
@@ -36,6 +42,49 @@ def group_bounds(model) -> list[tuple[np.ndarray, np.ndarray]]:
         else:
             out.append((pos.min(axis=0), pos.max(axis=0)))
     return out
+
+
+def log_render_groups(model, visible: set[str], ranges, bounds, renderer: str) -> None:
+    if model is None:
+        return
+    selected = [
+        (group, bound)
+        for group, bound in zip(model.groups, bounds)
+        if group.name in visible
+    ]
+    draw_vertices = sum(item[1] for item in ranges)
+    print(
+        f"[DEBUG] model preview renderer input ({renderer}): "
+        f"groups={len(selected)} ranges={len(ranges)} vertices={draw_vertices}"
+    )
+
+    wheel_tokens = ("wheel", "rim", "tire", "tyre", "hubcap", "lugnuts")
+    grouped = {}
+    for group, (lo, hi) in selected:
+        label = f"{group.name} {group.node} {group.material}".casefold()
+        if "fifthwheel" in label:
+            continue
+        if not any(token in label for token in wheel_tokens):
+            continue
+        key = (group.source, group.node, group.material)
+        center = (lo + hi) / 2.0
+        grouped.setdefault(key, []).append(
+            (group.name, tuple(float(value) for value in center))
+        )
+
+    if not grouped:
+        print(f"[DEBUG] model preview renderer input ({renderer}): no wheel-like groups selected")
+        return
+    for (source, node, material), instances in sorted(grouped.items()):
+        centers = ", ".join(
+            f"{name!r}=({center[0]:.4f},{center[1]:.4f},{center[2]:.4f})"
+            for name, center in instances
+        )
+        print(
+            f"[DEBUG] model preview renderer group ({renderer}): "
+            f"source={source!r} node={node!r} material={material!r} "
+            f"instances={len(instances)} groups/centers=[{centers}]"
+        )
 
 
 MODE_GLASS = 0
@@ -104,7 +153,27 @@ def build_surface_ranges(model, visible: set[str], unskinned: set[str],
     return out
 
 
-def compute_fit(model, bounds, visible: set[str]):
+def build_surface_groups(model, visible: set[str], unskinned: set[str],
+                         assignments: dict[str, str]) -> dict[str, list[tuple[str, int, int]]]:
+    out: dict[str, list[tuple[str, int, int]]] = {}
+    if model is None or not assignments:
+        return out
+    for group in model.groups:
+        key = assignments.get(group.name) if group.name in visible and group.name not in unskinned else None
+        if key is not None:
+            out.setdefault(key, []).append((group.name, group.first, group.count))
+    return out
+
+
+def surface_material_mode(material) -> str:
+    if bool(getattr(material, "translucent", False)):
+        return "blend"
+    if bool(getattr(material, "alpha_test", False)):
+        return "alpha_test"
+    return "opaque"
+
+
+def _fit_box(model, bounds, visible: set[str]):
     if model is None:
         return None
     lows, highs = [], []
@@ -118,9 +187,51 @@ def compute_fit(model, bounds, visible: set[str]):
     centers = (lows + highs) / 2.0
     dist = np.linalg.norm(centers - np.median(centers, axis=0), axis=1)
     keep = dist <= max(float(np.percentile(dist, 90)) * 3.0, 1e-6)
-    lo = lows[keep].min(axis=0)
-    hi = highs[keep].max(axis=0)
+    return lows[keep].min(axis=0), highs[keep].max(axis=0), int(keep.sum()), len(keep)
+
+
+def fit_box(model, bounds, visible: set[str]):
+    box = _fit_box(model, bounds, visible)
+    return None if box is None else (box[0], box[1])
+
+
+def orbit_rotation(yaw: float, pitch: float) -> np.ndarray:
+    a, b = math.radians(pitch), math.radians(yaw)
+    ca, sa, cb, sb = math.cos(a), math.sin(a), math.cos(b), math.sin(b)
+    rx = np.array([[1.0, 0.0, 0.0], [0.0, ca, -sa], [0.0, sa, ca]])
+    ry = np.array([[cb, 0.0, sb], [0.0, 1.0, 0.0], [-sb, 0.0, cb]])
+    return rx @ ry
+
+
+def frame_box(low, high, yaw: float, pitch: float, aspect: float,
+              fov_deg: float = 44.0, fill: float = 0.86):
+    low, high = np.asarray(low, dtype=np.float64), np.asarray(high, dtype=np.float64)
+    corners = np.array([[x, y, z] for x in (low[0], high[0]) for y in (low[1], high[1])
+                        for z in (low[2], high[2])])
+    rot = orbit_rotation(yaw, pitch)
+    ty = math.tan(math.radians(fov_deg) / 2.0) * fill
+    tx = ty * max(aspect, 1e-3)
+    target = (low + high) / 2.0
+    distance = 1.0
+    for _ in range(6):
+        q = (corners - target) @ rot.T
+        distance = float(np.max(np.maximum(q[:, 2] + np.abs(q[:, 0]) / tx,
+                                           q[:, 2] + np.abs(q[:, 1]) / ty)))
+        depth = np.maximum(distance - q[:, 2], 1e-6)
+        sx, sy = q[:, 0] / depth, q[:, 1] / depth
+        cx, cy = (sx.max() + sx.min()) / 2.0, (sy.max() + sy.min()) / 2.0
+        if abs(cx) < 1e-4 * tx and abs(cy) < 1e-4 * ty:
+            break
+        target = target + rot[0] * (cx * distance) + rot[1] * (cy * distance)
+    return target, distance
+
+
+def compute_fit(model, bounds, visible: set[str]):
+    box = _fit_box(model, bounds, visible)
+    if box is None:
+        return None
+    lo, hi, kept, total = box
     center = (lo + hi) / 2.0
     radius = max(0.05, float(np.linalg.norm(hi - lo)) / 2.0)
     distance = radius / math.sin(math.radians(22.0)) * 1.05
-    return center, radius, distance, hi - lo, int(keep.sum()), len(keep)
+    return center, radius, distance, hi - lo, kept, total

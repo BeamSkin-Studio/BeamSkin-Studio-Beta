@@ -14,6 +14,7 @@ from PySide6.QtWidgets import (
 
 from gui.theme   import COLORS, font, fade_in
 from gui.state   import state
+from core.user_errors import describe as describe_error, describe_text as describe_error_text
 
 try:
     from core.localization import t
@@ -42,7 +43,7 @@ except Exception as _e:
     _BACKEND_OK = False
 
 try:
-    from core.mod_scanner import scan_mod, DiscoveredVehicle, DiscoveredVariant
+    from core.mod_scanner import scan_mod, scan_config_packs, DiscoveredVehicle, DiscoveredVariant
     _SCANNER_OK = True
     _SCANNER_IMPORT_ERROR = None
 except Exception as _e:
@@ -102,6 +103,15 @@ def _copy_uv_maps_to_images(carid: str, uv_map_paths: list) -> None:
                 print(f"[add_vehicles] Copied UV map: {os.path.basename(src)} → {dest_dir}")
         except Exception as e:
             print(f"[WARNING] _copy_uv_maps_to_images: could not copy {src}: {e}")
+
+
+def _discard_widget(w: QWidget) -> None:
+    w.hide()
+    parent = w.parentWidget()
+    lay = parent.layout() if parent is not None else None
+    if lay is not None:
+        lay.removeWidget(w)
+    w.deleteLater()
 
 
 def _muted() -> str:
@@ -426,6 +436,7 @@ class _DiscoveredRow(QFrame):
 
         chips = QHBoxLayout()
         chips.setSpacing(4)
+        self._chips = chips
         chips.addWidget(_chip("JSON",  "ok" if item.json_path  else "bad"))
         chips.addWidget(_chip("JBEAM", "ok" if item.jbeam_path else "bad"))
         if show_img:
@@ -459,15 +470,34 @@ class _DiscoveredVehicleRow(_DiscoveredRow):
 
 class _DiscoveredVariantRow(_DiscoveredRow):
     def __init__(self, variant: "DiscoveredVariant", parent=None):
+        addon = getattr(variant, "kind", "") == "addon"
         super().__init__(
             variant, f"{variant.carid}  +  {variant.suffix}", 160,
-            folder_hint=f"SKINNAME_{variant.suffix}/", parent=parent,
+            folder_hint=f"SKINNAME{variant.suffix.upper()}/", parent=parent,
         )
         self.variant = variant
+        chips = self._chips
+        if chips is not None:
+            kind_chip = _chip(
+                t("add_vehicles.kind_addon", default="ADD-ON BODY") if addon
+                else t("add_vehicles.kind_variant", default="VARIANT"), "accent")
+            chips.insertWidget(0, kind_chip)
+            single = bool(getattr(variant, "single_layer", False))
+            chips.insertWidget(1, _chip(
+                t("add_vehicles.one_texture", default="1 TEXTURE") if single
+                else t("add_vehicles.two_textures", default="2 TEXTURES"), "muted"))
+        tip = [t("add_vehicles.addon_tooltip", carid=variant.carid,
+                 default=f"Adds a body to {variant.carid}. Skins made for it cover the "
+                         f"add-on's own panels too.")] if addon else []
+        if getattr(variant, "new_materials", None):
+            tip.append(t("add_vehicles.addon_materials", default="New skin materials: ")
+                       + ", ".join(variant.new_materials))
+        if tip:
+            self.setToolTip("\n".join(tip))
 
 
 class _ScanWorker(QThread):
-    finished = Signal(list, list, object, object)
+    finished = Signal(list, list, object, object, object)
     failed   = Signal(str, str)
 
     def __init__(self, path: str, known_carids, parent=None):
@@ -478,7 +508,12 @@ class _ScanWorker(QThread):
     def run(self):
         try:
             vehicles, variants, tmp, reason = scan_mod(self._path, known_carids=self._known)
-            self.finished.emit(vehicles, variants, tmp, reason)
+            packs = {}
+            try:
+                packs = scan_config_packs(tmp or self._path, self._known)
+            except Exception as e:
+                print(f"[WARNING] _ScanWorker: config packs: {type(e).__name__}: {e}")
+            self.finished.emit(vehicles, variants, tmp, reason, packs)
         except Exception as e:
             print(f"[WARNING] run: {type(e).__name__}: {e}")
             self.failed.emit(str(e), self._path)
@@ -512,7 +547,7 @@ class _ImportWorker(QThread):
 
     def _process(self, item, display_name: str) -> bool:
         try:
-            if self._mode == "vehicles":
+            if not hasattr(item, "suffix"):
                 if _carid_exists(item.carid):
                     return False
                 ok = process_custom_vehicle(
@@ -538,9 +573,13 @@ class _ImportWorker(QThread):
                     jbeam_path     = item.jbeam_path,
                     image_path     = item.image_path,
                     info_json_path = item.info_json_path,
+                    single_layer   = bool(getattr(item, "single_layer", False)),
+                    label          = display_name,
+                    kind           = getattr(item, "kind", "") or "",
+                    mod_path       = getattr(item, "source_path", "") or "",
+                    uv_map_paths   = getattr(item, "uv_map_paths", []),
                 )
                 if ok:
-                    _copy_uv_maps_to_images(item.carid, getattr(item, "uv_map_paths", []))
                     self._remember_mod(item)
                 return ok
         except Exception as e:
@@ -685,16 +724,13 @@ class _SmartImportCard(QFrame):
         root.addLayout(btn_row)
 
     def _title_text(self) -> str:
-        if self._mode == "vehicles":
-            return t("add_vehicles.smart_import_title_vehicles", default="🔍  Auto-Import Vehicles from Mod")
-        return t("add_vehicles.smart_import_title_variants", default="🔍  Auto-Import Variants from Mod")
+        return t("add_vehicles.smart_import_title", default="🔍  Import from Mod")
 
     def _subtitle_text(self) -> str:
-        if self._mode == "vehicles":
-            return t("add_vehicles.smart_import_subtitle_vehicles",
-                     default="Select a mod folder or ZIP — BeamSkin Studio will find the vehicles automatically.")
-        return t("add_vehicles.smart_import_subtitle_variants",
-                 default="Select a mod folder or ZIP — BeamSkin Studio will detect body variants automatically.")
+        return t("add_vehicles.smart_import_subtitle",
+                 default="Select a mod folder or ZIP. BeamSkin Studio finds new vehicles, body "
+                         "variants and add-on bodies for existing cars (like a wagon body for "
+                         "the Bastion) automatically.")
 
     def _browse_folder(self):
         path = QFileDialog.getExistingDirectory(
@@ -754,8 +790,7 @@ class _SmartImportCard(QFrame):
 
     def _build_queue_panel(self, paths: List[str]):
         for w in list(self._queue_rows.values()):
-            w.setParent(None)
-            w.deleteLater()
+            _discard_widget(w)
         self._queue_rows.clear()
 
         if not paths:
@@ -763,8 +798,7 @@ class _SmartImportCard(QFrame):
             return
 
         if self._queue_hdr is not None:
-            self._queue_hdr.setParent(None)
-            self._queue_hdr.deleteLater()
+            _discard_widget(self._queue_hdr)
             self._queue_hdr = None
         self._queue_hdr = QLabel(t("add_vehicles.queue_header"))
         self._queue_hdr.setFont(font(10, "bold"))
@@ -808,15 +842,14 @@ class _SmartImportCard(QFrame):
             self._worker = None
 
         known: Optional[set] = None
-        if self._mode == "variants":
-            try:
-                from core.config import VEHICLE_IDS
-                known = set(VEHICLE_IDS.keys())
-                if _BACKEND_OK:
-                    known |= set(load_added_vehicles_json().keys())
-            except Exception as _exc:
-                print(f"[WARNING] _run_scan: {type(_exc).__name__}: {_exc}")
-                known = set()
+        try:
+            from core.config import VEHICLE_IDS
+            known = set(VEHICLE_IDS.keys())
+            if _BACKEND_OK:
+                known |= set(load_added_vehicles_json().keys())
+        except Exception as _exc:
+            print(f"[WARNING] _run_scan: {type(_exc).__name__}: {_exc}")
+            known = None
 
         name = os.path.basename(path)
         self._active_scan_name.setText(t("add_vehicles.scanning_file", name=name))
@@ -829,7 +862,8 @@ class _SmartImportCard(QFrame):
 
         self._worker = _ScanWorker(path, known, parent=self)
         self._worker.finished.connect(
-            lambda veh, var, tmp, reason, p=path: self._on_scan_finished(veh, var, tmp, p, reason)
+            lambda veh, var, tmp, reason, packs, p=path:
+                self._on_scan_finished(veh, var, tmp, p, reason, packs)
         )
         self._worker.failed.connect(lambda err, pth, p=path: self._on_scan_failed(err, p))
         self._worker.finished.connect(self._worker.deleteLater)
@@ -856,12 +890,13 @@ class _SmartImportCard(QFrame):
         self._dot_count = (self._dot_count + 1) % 4
         self._active_scan_dots.setText("." * max(1, self._dot_count))
 
-    def _on_scan_finished(self, vehicles, variants, tmp, path: str, failure_reason=None):
+    def _on_scan_finished(self, vehicles, variants, tmp, path: str, failure_reason=None,
+                          config_packs=None):
         self._set_scanning(False)
         if tmp:
             self._temp_dirs.append(tmp)
 
-        items     = vehicles if self._mode == "vehicles" else variants
+        items     = list(vehicles) + list(variants)
         for _it in items:
             _it.source_path = path
         mod_label = os.path.basename(path)
@@ -886,14 +921,13 @@ class _SmartImportCard(QFrame):
         if not items:
             reason_text = f" ({failure_reason})" if failure_reason else ""
             if not self._rows:
+                packs_text = self._config_packs_text(config_packs)
                 self._status_lbl.setText(
-                    (
-                        t("add_vehicles.no_vehicles_found", mod=mod_label,
-                          default=f"No vehicles found in \"{mod_label}\".")
-                        if self._mode == "vehicles"
-                        else t("add_vehicles.no_variants_found", mod=mod_label,
-                               default=f"No variants found in \"{mod_label}\".")
-                    ) + reason_text
+                    packs_text or (
+                        t("add_vehicles.nothing_found", mod=mod_label,
+                          default=f"No vehicles, variants or add-on bodies found in \"{mod_label}\".")
+                        + reason_text
+                    )
                 )
                 self._status_lbl.setVisible(True)
             self._run_next_scan()
@@ -901,10 +935,15 @@ class _SmartImportCard(QFrame):
 
         new_items: list = []
         skipped_existing: int = 0
+        added_variants = load_added_variants_json() if _BACKEND_OK else {}
         for item in items:
-            if self._mode == "vehicles" and _carid_exists(item.carid):
+            is_variant = hasattr(item, "suffix")
+            if not is_variant and _carid_exists(item.carid):
                 skipped_existing += 1
                 print(f"[add_vehicles] Skipping already-existing vehicle: {item.carid}")
+            elif is_variant and f"{item.carid}__{item.suffix.lower()}" in added_variants:
+                skipped_existing += 1
+                print(f"[add_vehicles] Skipping already-added variant: {item.carid}+{item.suffix}")
             else:
                 new_items.append(item)
 
@@ -923,7 +962,7 @@ class _SmartImportCard(QFrame):
             return
 
         for item in new_items:
-            if self._mode == "vehicles":
+            if not hasattr(item, "suffix"):
                 row = _DiscoveredVehicleRow(item, self._list_frame)
             else:
                 row = _DiscoveredVariantRow(item, self._list_frame)
@@ -962,13 +1001,29 @@ class _SmartImportCard(QFrame):
 
         self._run_next_scan()
 
+    @staticmethod
+    def _config_packs_text(config_packs) -> str:
+        if not config_packs:
+            return ""
+        try:
+            from core.config import VEHICLE_IDS
+        except Exception:
+            VEHICLE_IDS = {}
+        names = ", ".join(
+            f"{VEHICLE_IDS.get(carid, carid)} ({count})"
+            for carid, count in sorted(config_packs.items()))
+        return t("add_vehicles.config_pack_only", cars=names,
+                 default=f"This mod only adds configurations: {names}. Nothing to import: "
+                         f"the 3D preview lists them by itself once the mod is in your mods folder.")
+
     def _on_scan_failed(self, error: str, path: str = ""):
         self._set_scanning(False)
         if path in self._queue_rows:
             self._set_queue_chip(self._queue_rows[path], "failed")
         name = os.path.basename(path) if path else t("add_vehicles.unknown")
         self._active_scan_name.setText(t("add_vehicles.scan_failed_label", name=name))
-        self._notify(t("add_vehicles.scan_failed", error=error, default=f"Scan failed: {error}"), "error")
+        self._notify(t("add_vehicles.scan_failed", error=describe_error_text(error),
+                       default="The scan didn\u2019t finish. {error}"), "error")
         if not self._pending_paths:
             self._active_scan_frame.setVisible(False)
         self._run_next_scan()
@@ -1059,8 +1114,7 @@ class _SmartImportCard(QFrame):
 
     def _clear_results(self):
         for row in self._rows:
-            row.setParent(None)
-            row.deleteLater()
+            _discard_widget(row)
         self._rows.clear()
         self._list_frame.setVisible(False)
         self._add_btn.setVisible(False)
@@ -1068,12 +1122,10 @@ class _SmartImportCard(QFrame):
         self._status_lbl.setVisible(False)
         self._active_scan_frame.setVisible(False)
         for w in list(self._queue_rows.values()):
-            w.setParent(None)
-            w.deleteLater()
+            _discard_widget(w)
         self._queue_rows.clear()
         if self._queue_hdr is not None:
-            self._queue_hdr.setParent(None)
-            self._queue_hdr.deleteLater()
+            _discard_widget(self._queue_hdr)
             self._queue_hdr = None
         while self._queue_col.count() > 1:
             item = self._queue_col.takeAt(0)
@@ -1149,15 +1201,25 @@ class _VehicleListCard(_ListCard):
 class _VariantListCard(_ListCard):
     delete_requested = Signal(str, str)
 
-    def __init__(self, carid: str, suffix: str, parent=None):
+    def __init__(self, carid: str, suffix: str, parent=None, info: Optional[dict] = None):
         super().__init__(parent)
         self.carid  = carid
         self.suffix = suffix
+        info = info or {}
+        name = info.get("label") or suffix
+        details = []
+        if info.get("kind") == "addon":
+            details.append(t("add_vehicles.kind_addon_short", default="add-on body"))
+        if info.get("single_layer"):
+            details.append(t("add_vehicles.one_texture_short", default="1 texture"))
+        detail = f"  <span style='color:{COLORS['text_muted']}'>{' · '.join(details)}</span>" if details else ""
 
         label = QLabel(
             f"<b>{carid}</b>  "
-            f"<span style='color:{COLORS['accent']}'>+ {suffix}</span>"
+            f"<span style='color:{COLORS['accent']}'>+ {name}</span>{detail}"
         )
+        if info.get("mod"):
+            label.setToolTip(str(info["mod"]))
         label.setFont(font(12))
         label.setStyleSheet(_lbl_qss())
         self._row.addWidget(label, 1)
@@ -1492,8 +1554,7 @@ class _VehiclesTab(QWidget):
 
     def _reload_list(self):
         for card in self._cards:
-            card.setParent(None)
-            card.deleteLater()
+            _discard_widget(card)
         self._cards.clear()
 
         vehicles = load_added_vehicles_json() if _BACKEND_OK else {}
@@ -1654,8 +1715,7 @@ class _VariantsTab(QWidget):
 
     def _reload_list(self):
         for card in self._cards:
-            card.setParent(None)
-            card.deleteLater()
+            _discard_widget(card)
         self._cards.clear()
 
         variants = load_added_variants_json() if _BACKEND_OK else {}
@@ -1670,7 +1730,7 @@ class _VariantsTab(QWidget):
         for key, info in sorted(variants.items()):
             carid  = info.get("carid",  key)
             suffix = info.get("suffix", "")
-            card   = _VariantListCard(carid, suffix, self._list_frame)
+            card   = _VariantListCard(carid, suffix, self._list_frame, info=info)
             card.delete_requested.connect(self._on_delete)
             self._list_col.insertWidget(self._list_col.count() - 1, card)
             self._cards.append(card)
@@ -1812,6 +1872,11 @@ class AddVehiclesTab(QWidget):
         print(f"[{kind.upper()}] {msg}")
 
     def _on_list_changed(self):
+        for tab in (self._vehicles_tab, self._variants_tab):
+            try:
+                tab._reload_list()
+            except Exception as e:
+                print(f"[WARNING] add_vehicles: list reload failed: {type(e).__name__}: {e}")
         if self._refresh_cb:
             try:
                 self._refresh_cb()

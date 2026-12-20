@@ -407,10 +407,11 @@ def generate_colorable_skin(
     author_name=None,
     material_properties=None,
     skin_data_ref=None,
+    skin_id=None,
 ):
     from core.file_ops import apply_emissive_glow
 
-    skin_id = sanitize_skin_id(skin_name)
+    skin_id = skin_id or sanitize_skin_id(skin_name)
     print(f"[DEBUG] generate_colorable_skin: '{skin_name}' folder='{skin_folder}' id='{skin_id}'")
     print(f"[DEBUG] generate_colorable_skin: vehicle_id={vehicle_id!r} template_path={template_path!r} "
           f"dest_skin_folder={dest_skin_folder!r} data_map_source={data_map_source!r} "
@@ -457,10 +458,11 @@ def generate_colorable_skin_variant(
     author_name=None,
     material_properties=None,
     skin_data_ref=None,
+    skin_id=None,
 ):
     from core.file_ops import apply_emissive_glow
 
-    skin_id = sanitize_skin_id(skin_name)
+    skin_id = skin_id or sanitize_skin_id(skin_name)
     print(f"[DEBUG] generate_colorable_skin_variant: '{skin_name}' "
           f"({variant_suffix}) → 4 PNGs, single folder")
     print(f"[DEBUG] generate_colorable_skin_variant: vehicle_id={vehicle_id!r} "

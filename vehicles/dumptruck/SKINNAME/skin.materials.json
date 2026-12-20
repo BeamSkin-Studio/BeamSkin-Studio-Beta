@@ -16,10 +16,8 @@
           30
         ],
         "diffuseMapUseUV": 1,
-        "metallicFactor": 0,
         "metallicMap": "/vehicles/dumptruck/dumptruck_body_mat_m.data.png",
-        "normalMap": "/vehicles/dumptruck/dumptruck_body_mat_nm.normal.png",
-        "roughnessFactor": 0.15
+        "normalMap": "/vehicles/dumptruck/dumptruck_body_mat_nm.normal.png"
       },
       {
         "ambientOcclusionMap": "/vehicles/dumptruck/dumptruck_body_ao.data.png",
@@ -55,7 +53,7 @@
         "ambientOcclusionMap": "/vehicles/dumptruck/dumptruck_cab_ao.data.png",
         "baseColorMap": "vehicles/dumptruck/SKINNAME/dumptruck_skin_SKINNAME.dds",
         "clearCoatFactor": 1,
-        "metallicFactor": 0,
+        "metallicFactor": 1,
         "metallicMap": "/vehicles/dumptruck/dumptruck_cab_m.data.png",
         "normalMap": "/vehicles/dumptruck/dumptruck_cab_nm.normal.png",
         "roughnessMap": "/vehicles/dumptruck/dumptruck_cab_r.data.png"

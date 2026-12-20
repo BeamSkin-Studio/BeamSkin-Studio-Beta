@@ -13,6 +13,7 @@ from PySide6.QtWidgets import (
 
 from gui.theme   import COLORS, font, drop_shadow
 from gui.widgets import AnimButton
+from gui.components.dialog_kit import dim_behind, kind_badge
 
 try:
     from core.localization import t, get_current_language
@@ -99,66 +100,45 @@ def _get_remote_changelog_url() -> str:
     )
 
 
-def _exec_remote_changelog(source: str) -> list | None:
-    import builtins as _builtins
-    from typing import TypedDict, Literal
-
-    def _title(text):     return {"type": "title",     "text": text}
-    def _subtitle(text):  return {"type": "subtitle",  "text": text}
-    def _item(text):      return {"type": "item",      "text": text}
-    def _note(text):      return {"type": "note",      "text": text}
-    def _separator():     return {"type": "separator", "text": ""}
-
-    namespace: dict = {
-        "title":        _title,
-        "subtitle":     _subtitle,
-        "item":         _item,
-        "note":         _note,
-        "separator":    _separator,
-        "TypedDict":    TypedDict,
-        "Literal":      Literal,
-        "__builtins__": _builtins,
-    }
-    try:
-        exec(compile(source, "<remote_changelog>", "exec"), namespace)
-        return namespace.get("CHANGELOGS")
-    except Exception as e:
-        print(f"[changelog] exec failed: {e}")
-        return None
-
-
 def _normalise_version(v: str) -> str:
     parts = v.strip().split(".")
     return ".".join(p for p in parts[:3] if p.isdigit())
 
 
-def fetch_remote_changelog_for_version(version: str) -> dict | None:
+REMOTE_OK, REMOTE_OFFLINE, REMOTE_MISSING = "ok", "offline", "missing"
+
+
+def fetch_remote_release_notes(version: str) -> tuple[dict | None, str]:
     import requests
+    from core.changelog_source import ChangelogSourceError, parse_changelogs
 
     url = _get_remote_changelog_url()
     try:
         resp = requests.get(url, timeout=8)
         resp.raise_for_status()
-        source = resp.text
+        releases = parse_changelogs(resp.text)
+    except ChangelogSourceError as e:
+        print(f"[changelog] remote changelog could not be read: {e}")
+        return None, REMOTE_OFFLINE
     except Exception as e:
         print(f"[changelog] network fetch failed: {e}")
-        return None
+        return None, REMOTE_OFFLINE
 
-    changelogs = _exec_remote_changelog(source)
-    if not changelogs:
-        return None
+    wanted = version.strip()
+    for entry in releases:
+        if entry.get("version", "").strip() == wanted:
+            return entry, REMOTE_OK
+    target = _normalise_version(wanted)
+    if target:
+        for entry in releases:
+            if _normalise_version(entry.get("version", "")) == target:
+                return entry, REMOTE_OK
+    print(f"[changelog] no release notes for {wanted!r} on GitHub")
+    return None, REMOTE_MISSING
 
-    target = _normalise_version(version)
-    print(f"[changelog] looking for version '{target}' (raw: '{version}')")
-    for entry in changelogs:
-        if isinstance(entry, dict):
-            entry_ver = _normalise_version(entry.get("version", ""))
-            if entry_ver == target:
-                print(f"[changelog] found matching entry for {target}")
-                return entry
 
-    print(f"[changelog] no exact match for '{target}', falling back to latest entry")
-    return changelogs[0] if changelogs else None
+def fetch_remote_changelog_for_version(version: str) -> dict | None:
+    return fetch_remote_release_notes(version)[0]
 
 
 class _RoundedMaskFilter(QObject):
@@ -186,7 +166,21 @@ class _RoundedMaskFilter(QObject):
 
 class _FetchSignals(QObject):
     done   = Signal(object)
-    failed = Signal()
+    failed = Signal(str)
+
+
+def _message_entries(kind: str, version: str) -> list:
+    if kind == REMOTE_MISSING:
+        return [{"type": "_message", "kind": "info",
+                 "title": t("changelog.missing_title", default="No release notes yet"),
+                 "text": t("changelog.missing_body", version=version,
+                           default="There are no release notes for version {version} yet. "
+                                   "You can still install the update.")}]
+    return [{"type": "_message", "kind": "warning",
+             "title": t("changelog.load_failed_title", default="Couldn\u2019t load the release notes"),
+             "text": t("changelog.load_failed_body",
+                       default="Check your internet connection and try again. You can still "
+                               "install the update; its notes appear after it is installed.")}]
 
 
 def show_update_changelog(parent: "QWidget", version: str) -> None:
@@ -202,26 +196,19 @@ def show_update_changelog(parent: "QWidget", version: str) -> None:
     def _on_done(data: dict):
         dlg._update_remote_data(data)
 
-    def _on_failed():
-        dlg._update_remote_data({
-            "version": version,
-            "date": "",
-            "entries": [
-                {"type": "title", "text": t("changelog.error_title", default="⚠️  Could Not Load Changelog")},
-                {"type": "item",  "text": t("changelog.error_body",  default="Unable to reach GitHub. Please check your internet connection and try again.")},
-                {"type": "note",  "text": t("changelog.error_note",  default="You can still download the update — the changelog will appear automatically after installing.")},
-            ],
-        })
+    def _on_failed(kind: str = REMOTE_OFFLINE):
+        dlg._update_remote_data({"version": version, "date": "",
+                                 "entries": _message_entries(kind, version)})
 
     signals.done.connect(_on_done)
     signals.failed.connect(_on_failed)
 
     def _worker():
-        data = fetch_remote_changelog_for_version(version)
+        data, why = fetch_remote_release_notes(version)
         if data is not None:
             signals.done.emit(data)
         else:
-            signals.failed.emit()
+            signals.failed.emit(why)
 
     threading.Thread(target=_worker, daemon=True).start()
     dlg.show()
@@ -246,6 +233,7 @@ class ChangelogDialog(QDialog):
         self.setModal(True)
         self.setAttribute(Qt.WA_TranslucentBackground)
         self.setStyleSheet("background:transparent;")
+        dim_behind(self)
         self.setFixedSize(self.FIXED_WIDTH, self.MIN_DIALOG_H)
 
         self._data         = changelog_data
@@ -279,6 +267,7 @@ class ChangelogDialog(QDialog):
         self._build()
 
     def _resize_to_content(self):
+        self._fit_header_width()
         inner_w = self.FIXED_WIDTH - 28 - 8
 
         self._content_w.setFixedWidth(inner_w)
@@ -311,6 +300,16 @@ class ChangelogDialog(QDialog):
             self.move((sg.width()  - self.FIXED_WIDTH) // 2,
                       (sg.height() - total_h) // 2)
 
+
+    def _fit_header_width(self):
+        hdr = getattr(self, "_hdr", None)
+        if hdr is None:
+            return
+        hdr.ensurePolished()
+        lay = hdr.layout()
+        lay.invalidate()
+        need = lay.minimumSize().width()
+        self.FIXED_WIDTH = max(type(self).FIXED_WIDTH, min(need, 900))
 
     def _title_text(self) -> str:
         return t("changelog.title", default="What's New with {version}?",
@@ -516,6 +515,7 @@ class ChangelogDialog(QDialog):
             self._translate_btn = None
 
         root.addWidget(hdr)
+        self._hdr = hdr
 
         scroll = QScrollArea()
         scroll.setFrameShape(QFrame.NoFrame)
@@ -652,8 +652,38 @@ class ChangelogDialog(QDialog):
         self._resize_to_content()
 
 
+    def _render_message(self, entry: dict):
+        self._content_layout.addSpacing(40)
+        wrap = QWidget()
+        wrap.setStyleSheet("background:transparent;border:none;")
+        wl = QVBoxLayout(wrap)
+        wl.setAlignment(Qt.AlignCenter)
+        wl.setSpacing(10)
+        badge_row = QHBoxLayout()
+        badge_row.addStretch()
+        badge_row.addWidget(kind_badge(entry.get("kind", "info"), 44))
+        badge_row.addStretch()
+        wl.addLayout(badge_row)
+        head = QLabel(entry.get("title", ""))
+        head.setFont(font(14, "bold"))
+        head.setAlignment(Qt.AlignCenter)
+        head.setWordWrap(True)
+        head.setStyleSheet(f"color:{COLORS['text']};background:transparent;border:none;")
+        wl.addWidget(head)
+        body = QLabel(entry.get("text", ""))
+        body.setFont(font(11))
+        body.setAlignment(Qt.AlignCenter)
+        body.setWordWrap(True)
+        body.setStyleSheet(f"color:{COLORS['text_secondary']};background:transparent;border:none;")
+        wl.addWidget(body)
+        self._content_layout.addWidget(wrap)
+        self._content_layout.addSpacing(24)
+
     def _render_preamble_entry(self, entry: dict):
         etype = entry.get("type", "item")
+        if etype == "_message":
+            self._render_message(entry)
+            return
         if etype == "_loading":
             self._content_layout.addSpacing(56)
             wrap = QWidget()
@@ -847,7 +877,8 @@ class ChangelogDialog(QDialog):
             out = []
             any_success = False
             for entry in self._entries:
-                if entry.get("type") == "separator" or not entry.get("text", "").strip():
+                if entry.get("type") == "separator" or str(entry.get("type", "")).startswith("_") \
+                        or not entry.get("text", "").strip():
                     out.append(entry)
                     continue
                 try:

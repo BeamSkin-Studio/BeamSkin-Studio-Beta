@@ -6,6 +6,8 @@ import zipfile
 import getpass
 import re
 import json
+import copy
+import xml.etree.ElementTree as ET
 from typing import Optional
 
 from core.colorable_ops import (
@@ -47,6 +49,8 @@ except ImportError as _exc:
 
 
 _copied_file_cache: dict[str, dict[str, str]] = {}
+_window_material_cache: dict[tuple, dict[str, dict]] = {}
+_window_material_file_cache: dict[tuple, Optional[dict]] = {}
 
 
 def _copy_dedup(src: str, dest_folder: str, dest_filename: str) -> str:
@@ -120,6 +124,61 @@ def _find_normal_template(base_carid: str) -> str:
     fallback = os.path.join(_get_vehicle_roots()[0], base_carid, "SKINNAME")
     print(f"[DEBUG] _find_normal_template: not found in any root, fallback={fallback!r}")
     return fallback
+
+
+class MissingTemplateError(FileNotFoundError):
+
+    def __init__(self, base_carid: str, variant_suffix: str = "", expected: str = "",
+                 display_name: str = ""):
+        self.base_carid, self.variant_suffix = base_carid, variant_suffix or ""
+        self.expected, self.display_name = expected, display_name or base_carid
+        variant = f" variant={self.variant_suffix}" if self.variant_suffix else ""
+        super().__init__(f"No template found for vehicle '{base_carid}'{variant}. Expected: {expected}")
+
+    @property
+    def user_message(self) -> str:
+        return missing_templates_message([(self.display_name, self.variant_suffix)])
+
+
+def car_template_path(car_key: str, car_info: dict) -> str:
+    base_carid = car_info.get("base_carid", car_key)
+    variant_suffix = car_info.get("variant_suffix", "")
+    if variant_suffix:
+        return _find_variant_template(base_carid, variant_suffix)
+    return _find_normal_template(base_carid)
+
+
+def missing_templates(project_data: dict) -> list:
+    gone = []
+    for car_key, car_info in (project_data.get("cars") or {}).items():
+        if not os.path.isdir(car_template_path(car_key, car_info)):
+            gone.append((car_info.get("display_name") or car_info.get("base_carid", car_key),
+                         car_info.get("variant_suffix", "")))
+    return gone
+
+
+def missing_templates_message(gone: list) -> str:
+    try:
+        from core.localization import t
+    except ImportError:
+        def t(_key, default="", **kw):
+            return default.format(**kw)
+    if len(gone) == 1:
+        name, variant = gone[0]
+        if variant:
+            return t("project.notification.template_missing_variant", vehicle=name, variant=variant,
+                     default="\u201c{vehicle}\u201d can\u2019t be generated: BeamSkin Studio no longer "
+                             "has the template of its \u201c{variant}\u201d body. Add the variant again "
+                             "in Add Vehicles, or remove the vehicle from the project.")
+        return t("project.notification.template_missing", vehicle=name,
+                 default="\u201c{vehicle}\u201d can\u2019t be generated: BeamSkin Studio no longer has "
+                         "this vehicle\u2019s template. Add the vehicle again in Add Vehicles, or "
+                         "remove it from the project.")
+    names = "\n".join(f"\u2022 {n} ({v})" if v else f"\u2022 {n}" for n, v in gone)
+    return t("project.notification.templates_missing", vehicles=names,
+             default="These vehicles can\u2019t be generated because BeamSkin Studio no longer has "
+                     "their templates:\n{vehicles}\nAdd them again in Add Vehicles, or remove them "
+                     "from the project.")
 
 
 def _find_variant_template(base_carid: str, variant_suffix: str) -> str:
@@ -316,16 +375,43 @@ def update_info_json_fields(json_path, config_type, config_name, extra_fields=No
         return False
 
 
-def _fix_pc_paint_design(pc_path, base_carid, skin_name):
+def _generated_skin_part(skin_folder):
+    try:
+        from core.window_parts import parse_sjson
+    except ImportError:
+        return None
+    if not os.path.isdir(skin_folder):
+        return None
+    for name in sorted(os.listdir(skin_folder)):
+        if not name.lower().endswith(".jbeam"):
+            continue
+        try:
+            with open(os.path.join(skin_folder, name), "r", encoding="utf-8", errors="replace") as f:
+                data = parse_sjson(f.read())
+        except Exception as e:
+            print(f"[DEBUG] _generated_skin_part: {name!r}: {e}")
+            continue
+        for part_name, part in (data.items() if isinstance(data, dict) else ()):
+            if (isinstance(part, dict) and (part.get("globalSkin") or part.get("skinName"))
+                    and isinstance(part.get("slotType"), str)):
+                return part_name, part["slotType"]
+    return None
+
+
+def _fix_pc_paint_design(pc_path, base_carid, skin_name, skin_folder=""):
     expected = f"{base_carid}_skin_{skin_name}"
+    slot = "paint_design"
+    found = _generated_skin_part(skin_folder) if skin_folder else None
+    if found:
+        expected, slot = found
     try:
         with open(pc_path, "r", encoding="utf-8") as f:
             content = f.read()
 
-        pattern = r'("paint_design"\s*:\s*")[^"]*(")'
+        pattern = r'("' + re.escape(slot) + r'"\s*:\s*")[^"]*(")'
         match = re.search(pattern, content)
         if not match:
-            print(f"[WARNING]   'paint_design' key not found in {os.path.basename(pc_path)}")
+            print(f"[WARNING]   '{slot}' key not found in {os.path.basename(pc_path)}")
             return
 
         current = content[match.end(1):match.start(2)]
@@ -372,7 +458,8 @@ def process_skin_config_data(skin_data, base_carid, skin_name, temp_mod_root, te
             dest_pc_path = os.path.join(vehicle_root, f"{skin_name}.pc")
             shutil.copy2(pc_path, dest_pc_path)
             print("[DEBUG]   ✓ Copied .pc")
-            _fix_pc_paint_design(dest_pc_path, base_carid, skin_name)
+            _fix_pc_paint_design(dest_pc_path, base_carid, skin_name,
+                                 skin_folder=os.path.join(vehicle_root, skin_name))
         if jpg_path:
             shutil.copy2(jpg_path, os.path.join(vehicle_root, f"{skin_name}.jpg"))
             print("[DEBUG]   ✓ Copied .jpg")
@@ -406,6 +493,11 @@ def process_skin_config_data(skin_data, base_carid, skin_name, temp_mod_root, te
         print(f"[ERROR] process_skin_config_data: {e}")
         traceback.print_exc()
         return False
+
+
+def stage0_is_vehicle_surface(stages) -> bool:
+    return (isinstance(stages, list) and len(stages) >= 2 and isinstance(stages[1], dict)
+            and isinstance(stages[1].get("opacityMap"), str) and bool(stages[1]["opacityMap"].strip()))
 
 
 def process_material_properties(skin_data, base_carid, skin_id, dest_skin_folder):
@@ -459,6 +551,11 @@ def process_material_properties(skin_data, base_carid, skin_id, dest_skin_folder
                         print(f"[WARNING] process_material_properties: {type(_exc).__name__}: {_exc}")
                         continue
                     if idx >= len(mat_data[actual]["Stages"]):
+                        continue
+                    if idx == 0 and stage0_is_vehicle_surface(mat_data[actual]["Stages"]):
+                        if props:
+                            print(f"[DEBUG]   {actual}.Stages[0]: vehicle surface kept, "
+                                  f"ignored saved {sorted(props)}")
                         continue
                     for k, v in props.items():
                         old = mat_data[actual]["Stages"][idx].get(k, "NOT_FOUND")
@@ -661,6 +758,7 @@ def _generate_variant_dds_skin(
     skin,
     skin_folder,
     author,
+    skin_id=None,
 ):
     dds_path_1 = skin["dds_path"]
     dds_path_2 = skin.get("dds_path_2", "")
@@ -683,7 +781,7 @@ def _generate_variant_dds_skin(
     shutil.copytree(template_path, dest_skin_folder, ignore=_ignore_dds)
     print(f"[DEBUG] Variant template copied: {dest_skin_folder}")
 
-    dds_identifier = sanitize_skin_id(skin["name"])
+    dds_identifier = skin_id or sanitize_skin_id(skin["name"])
     car_fn = f"{base_carid}_skin_{dds_identifier}.dds"
     var_fn = f"{variant_suffix}_skin_{dds_identifier}.dds"
 
@@ -772,6 +870,33 @@ def get_max_custom_layers(dest_skin_folder: str) -> int:
     result = max(0, MAX_TOTAL_LAYERS - highest)
     print(f"[DEBUG] get_max_custom_layers: dest_skin_folder={dest_skin_folder!r} "
           f"highest={highest} -> {result}")
+    return result
+
+
+def get_max_window_custom_layers(
+    base_carid: str,
+    material_name: Optional[str] = None,
+) -> int:
+    materials = _load_window_materials(base_carid)
+    if not materials:
+        return 0
+
+    capacities = []
+    for candidate_name, material in materials.items():
+        if material_name and candidate_name != material_name:
+            continue
+        stages = material.get("Stages")
+        if not isinstance(stages, list) or not stages:
+            continue
+        active_layers = _active_stage_count(material)
+        capacities.append(max(0, MAX_TOTAL_LAYERS - active_layers))
+        print(f"[DEBUG] get_max_window_custom_layers: {candidate_name!r} "
+              f"active={active_layers} capacity={capacities[-1]}")
+
+    result = min(capacities) if capacities else 0
+    print(f"[DEBUG] get_max_window_custom_layers: base_carid={base_carid!r} "
+          f"material_name={material_name!r} "
+          f"-> {result}")
     return result
 
 
@@ -1006,10 +1131,403 @@ def _parse_detail_scale(value):
     return [int(n) if n == int(n) else n for n in nums]
 
 
+def _is_generated_window_split_mod(root: str, base_carid: str) -> bool:
+    try:
+        def generated(name):
+            name = name.casefold()
+            return name.startswith("bss_window_") and name.endswith(".materials.json")
+
+        if os.path.isdir(root):
+            folder = os.path.join(root, "vehicles", base_carid)
+            return os.path.isdir(folder) and any(map(generated, os.listdir(folder)))
+        with zipfile.ZipFile(root) as archive:
+            return any(
+                generated(name.replace("\\", "/").rsplit("/", 1)[-1])
+                for name in archive.namelist()
+            )
+    except (OSError, zipfile.BadZipFile):
+        return False
+
+
+def _installed_vehicle_mod_roots(mods_folder: str, base_carid: str) -> list[str]:
+    if not mods_folder or not os.path.isdir(mods_folder):
+        return []
+
+    roots: list[str] = []
+    seen: set[str] = set()
+
+    def add_root(root: str) -> None:
+        if _is_generated_window_split_mod(root, base_carid):
+            print(f"[DEBUG] _installed_vehicle_mod_roots: skipping generated window-split mod {root!r}")
+            return
+        normalized = os.path.normcase(os.path.abspath(root))
+        if normalized not in seen:
+            seen.add(normalized)
+            roots.append(root)
+
+    def has_vehicle_folder(root: str) -> bool:
+        return os.path.isdir(os.path.join(root, "vehicles", base_carid))
+
+    if has_vehicle_folder(mods_folder):
+        add_root(mods_folder)
+
+    try:
+        entries = list(os.scandir(mods_folder))
+    except OSError as exc:
+        print(f"[WARNING] _installed_vehicle_mod_roots: cannot scan {mods_folder!r}: {exc}")
+        return roots
+
+    for entry in entries:
+        if entry.is_dir(follow_symlinks=False):
+            if entry.name.casefold() != "unpacked" and has_vehicle_folder(entry.path):
+                add_root(entry.path)
+            continue
+        if not entry.is_file(follow_symlinks=False) or not entry.name.casefold().endswith(".zip"):
+            continue
+        try:
+            if not zipfile.is_zipfile(entry.path):
+                continue
+            with zipfile.ZipFile(entry.path) as archive:
+                has_vehicle = any(
+                    name.replace("\\", "/").casefold().startswith(
+                        f"vehicles/{base_carid.casefold()}/"
+                    )
+                    for name in archive.namelist()
+                )
+            if has_vehicle:
+                add_root(entry.path)
+        except (OSError, zipfile.BadZipFile) as exc:
+            print(f"[WARNING] _installed_vehicle_mod_roots: cannot inspect {entry.path!r}: {exc}")
+
+    unpacked = os.path.join(mods_folder, "unpacked")
+    if os.path.isdir(unpacked):
+        for current, directories, _files in os.walk(unpacked):
+            for vehicle_dir in [
+                name for name in directories if name.casefold() == "vehicles"
+            ]:
+                if has_vehicle_folder(current):
+                    add_root(current)
+                directories.remove(vehicle_dir)
+
+    return roots
+
+
+def _dae_material_bindings(vfs, vpath: str) -> dict[str, set[str]]:
+    try:
+        root = ET.fromstring(vfs.read(vpath))
+    except (OSError, KeyError, ET.ParseError) as exc:
+        print(f"[WARNING] _load_window_materials: could not read DAE {vpath!r}: {exc}")
+        return {}
+
+    def tag_name(element) -> str:
+        return element.tag.rsplit("}", 1)[-1].casefold()
+
+    materials: dict[str, str] = {}
+    library_nodes: dict[str, object] = {}
+    for element in root.iter():
+        kind = tag_name(element)
+        if kind == "material":
+            material_id = element.get("id")
+            material_name = element.get("name") or material_id
+            if material_id and material_name:
+                materials[material_id] = material_name
+        elif kind == "node" and element.get("id"):
+            library_nodes[element.get("id")] = element
+
+    bindings: dict[str, set[str]] = {}
+
+    def visit(node, parents: tuple[str, ...], visited: frozenset[str], depth: int) -> None:
+        if depth > 64:
+            return
+        node_name = node.get("name") or node.get("id") or ""
+        names = parents + ((node_name,) if node_name else ())
+        for child in node:
+            kind = tag_name(child)
+            if kind == "instance_geometry":
+                for element in child.iter():
+                    if tag_name(element) != "instance_material":
+                        continue
+                    target = (element.get("target") or "").lstrip("#")
+                    material_name = materials.get(target, target)
+                    if material_name:
+                        bindings.setdefault(material_name.casefold(), set()).update(names)
+            elif kind == "node":
+                visit(child, names, visited, depth + 1)
+            elif kind == "instance_node":
+                target = (child.get("url") or "").lstrip("#")
+                if target and target not in visited and target in library_nodes:
+                    visit(
+                        library_nodes[target], names, visited | {target}, depth + 1
+                    )
+
+    for element in root.iter():
+        if tag_name(element) == "visual_scene":
+            for child in element:
+                if tag_name(child) == "node":
+                    visit(child, (), frozenset(), 0)
+
+    return bindings
+
+
+def _has_window_signal(text: str) -> bool:
+    spaced = re.sub(r"([a-z0-9])([A-Z])", r"\1 \2", text)
+    lowered = spaced.casefold()
+    return bool(
+        re.search(r"(?<![a-z0-9])(?:glass|window|windows)(?![a-z0-9])", lowered)
+        or "windshield" in lowered
+        or "windscreen" in lowered
+    )
+
+
+def _is_window_material(
+    material_name: str, definition: dict, mesh_names=()
+) -> bool:
+    if not isinstance(definition.get("Stages"), list) or not definition["Stages"]:
+        return False
+
+    name = material_name.casefold()
+    tags = " ".join(
+        str(definition.get(key, ""))
+        for key in ("materialTag0", "materialTag1")
+    ).casefold()
+    raw_mesh_names = [str(mesh_name) for mesh_name in mesh_names]
+    has_material_signal = _has_window_signal(" ".join((material_name, tags)))
+    window_mesh_names = [
+        mesh_name.casefold()
+        for mesh_name in raw_mesh_names
+        if _has_window_signal(mesh_name)
+    ]
+    if not has_material_signal and not window_mesh_names:
+        return False
+
+    excluded_tokens = (
+        ".skin", "damage", "dmg", "interior", "_int", "headlight",
+        "taillight", "lightglass", "lights_glass", "highbeam", "lowbeam", "foglight",
+        "mirror", "signal", "turn", "marker", "invisible", "crack",
+        "beacon", "gps", "_on", "on_intense", "sealedbeam", "halogen",
+        "lightpod", "off_road_lights", "offroad_lights",
+    )
+    text_to_check = " ".join((name, tags))
+    if any(token in text_to_check for token in excluded_tokens):
+        return False
+    if not has_material_signal and all(
+        any(token in mesh_name for token in excluded_tokens)
+        for mesh_name in window_mesh_names
+    ):
+        return False
+
+    if not has_material_signal:
+        transparent = bool(definition.get("translucent"))
+        transparent = transparent or any(
+            isinstance(stage, dict)
+            and any(key in stage for key in ("opacityMap", "opacityFactor"))
+            for stage in definition["Stages"]
+        )
+        if not transparent:
+            return False
+    return True
+
+
+def _create_vehicle_vfs(base_carid: str):
+    from core.model_preview.variants import added_mod_roots, default_roots
+    from core.model_preview.vehicle_fs import VehicleFS
+    from core.settings import get_beamng_install_path, get_mods_folder_path
+
+    install_path = get_beamng_install_path()
+    content_dir = os.path.join(install_path, "content") if install_path else ""
+    if not os.path.isdir(content_dir):
+        content_dir = ""
+    extra_roots = added_mod_roots(base_carid)
+    extra_roots.extend(
+        _installed_vehicle_mod_roots(get_mods_folder_path(), base_carid)
+    )
+    unique_roots = []
+    seen_roots = set()
+    for root in extra_roots:
+        normalized = os.path.normcase(os.path.abspath(root))
+        if normalized not in seen_roots:
+            seen_roots.add(normalized)
+            unique_roots.append(root)
+    roots = default_roots(
+        base_carid,
+        content_dir=content_dir,
+        extra_roots=unique_roots,
+    )
+    if not roots:
+        raise FileNotFoundError(
+            f"No BeamNG vehicle files found for '{base_carid}'."
+        )
+    return VehicleFS(roots)
+
+
+def _load_window_materials(base_carid: str) -> dict[str, dict]:
+    try:
+        vfs = _create_vehicle_vfs(base_carid)
+    except (ImportError, OSError, ValueError) as exc:
+        print(f"[WARNING] _load_window_materials: vehicle sources unavailable: {exc}")
+        return {}
+    try:
+        dae_paths = []
+        for prefix in (
+            f"vehicles/{base_carid}/",
+            f"vehicles/common/{base_carid}/",
+        ):
+            dae_paths.extend(vfs.files(prefix, ".dae"))
+        dae_paths = list(dict.fromkeys(dae_paths))
+        material_paths = vfs.files("vehicles/", ".materials.json")
+        cache_key = (
+            base_carid.casefold(),
+            tuple(
+                os.path.normcase(os.path.abspath(root))
+                for root in vfs.roots
+            ),
+            tuple(
+                (path.casefold(), vfs.stamp(path))
+                for path in dae_paths + material_paths
+            ),
+        )
+        if cache_key in _window_material_cache:
+            return _window_material_cache[cache_key]
+
+        candidates: dict[str, set[str]] = {}
+        parsed_daes = 0
+        for vpath in dae_paths:
+            bindings = _dae_material_bindings(vfs, vpath)
+            if bindings:
+                parsed_daes += 1
+                for name, mesh_names in bindings.items():
+                    candidates.setdefault(name, set()).update(mesh_names)
+
+        roots_by_priority = {
+            os.path.normcase(os.path.abspath(root)): index
+            for index, root in enumerate(vfs.roots)
+        }
+        dae_directories = {
+            path.rsplit("/", 1)[0].casefold() + "/"
+            for path in dae_paths
+        }
+
+        def material_file_priority(vpath: str) -> tuple[int, int, str]:
+            root = vfs.stamp(vpath)[0]
+            root_rank = roots_by_priority.get(os.path.normcase(os.path.abspath(root)), -1)
+            low = vpath.casefold()
+            directory = low.rsplit("/", 1)[0] + "/"
+            if directory in dae_directories:
+                scope_rank = 3
+            elif low.startswith(f"vehicles/{base_carid.casefold()}/"):
+                scope_rank = 2
+            elif low.startswith("vehicles/common/"):
+                scope_rank = 1
+            else:
+                scope_rank = 0
+            return root_rank, scope_rank, low
+
+        definitions: dict[str, dict] = {}
+        source_priority: dict[str, tuple[int, int, str]] = {}
+        fallback_to_scoped_names = not dae_paths or parsed_daes == 0
+        for vpath in sorted(material_paths, key=material_file_priority):
+            in_fallback_scope = vpath.casefold().startswith(
+                (f"vehicles/{base_carid.casefold()}/", f"vehicles/common/{base_carid.casefold()}/")
+            )
+            if fallback_to_scoped_names and not candidates and not in_fallback_scope:
+                continue
+            file_cache_key = vfs.stamp(vpath)
+            if file_cache_key in _window_material_file_cache:
+                data = _window_material_file_cache[file_cache_key]
+            else:
+                try:
+                    raw = vfs.read(vpath)
+                    data = json.loads(re.sub(
+                        rb",(\s*[}\]])", rb"\1", raw
+                    ).decode("utf-8-sig", errors="replace"))
+                except (OSError, KeyError, ValueError, json.JSONDecodeError) as exc:
+                    print(f"[WARNING] _load_window_materials: could not read {vpath!r}: {exc}")
+                    data = None
+                if len(_window_material_file_cache) >= 512:
+                    _window_material_file_cache.clear()
+                _window_material_file_cache[file_cache_key] = (
+                    data if isinstance(data, dict) else None
+                )
+            if not isinstance(data, dict):
+                continue
+            priority = material_file_priority(vpath)
+            for key, definition in data.items():
+                if not isinstance(definition, dict):
+                    continue
+                aliases = {
+                    value.casefold()
+                    for value in (key, definition.get("name"), definition.get("mapTo"))
+                    if isinstance(value, str) and value
+                }
+                if any(".skin." in alias or "_skin_" in alias for alias in aliases):
+                    continue
+
+                matched_names = {
+                    candidate for candidate in candidates
+                    if any(
+                        candidate == alias or candidate.startswith(alias + ".")
+                        for alias in aliases
+                    )
+                }
+                mesh_names = {
+                    hint for candidate in matched_names
+                    for hint in candidates[candidate]
+                }
+                window_match = bool(matched_names) and any(
+                    _is_window_material(alias, definition, mesh_names)
+                    for alias in aliases
+                )
+                if not matched_names and fallback_to_scoped_names and in_fallback_scope:
+                    window_match = any(
+                        _is_window_material(alias, definition)
+                        for alias in aliases
+                    )
+                if not window_match:
+                    continue
+
+                source_name = definition.get("mapTo") or definition.get("name") or key
+                if not isinstance(source_name, str) or not source_name:
+                    continue
+                source_key = source_name.casefold()
+                if priority >= source_priority.get(source_key, (-1, -1, "")):
+                    definitions[source_name] = definition
+                    source_priority[source_key] = priority
+
+        if len(_window_material_cache) >= 32:
+            _window_material_cache.clear()
+        _window_material_cache[cache_key] = definitions
+    finally:
+        vfs.close()
+
+    print(f"[DEBUG] _load_window_materials: found {len(definitions)} window material(s) for {base_carid!r}")
+    return definitions
+
+
+def _window_skin_material(source_name: str, source_definition: dict,
+                          skin_id: str) -> tuple[str, dict]:
+    material_name = f"{source_name}.skin.{skin_id}"
+    definition = copy.deepcopy(source_definition)
+    definition["name"] = material_name
+    definition["mapTo"] = material_name
+    return material_name, definition
+
+
+def _active_stage_count(material: dict) -> int:
+    active_layers = material.get("activeLayers")
+    stages = material.get("Stages", [])
+    if isinstance(active_layers, int) and not isinstance(active_layers, bool):
+        return min(max(active_layers, 0), len(stages))
+    return sum(
+        1 for stage in stages
+        if isinstance(stage, dict) and any(value is not None for value in stage.values())
+    )
+
+
 def _build_layer_stage(layer: dict, base_color_ref, opacity_ref, emissive_ref,
                         roughness_ref=None, metallic_ref=None, normal_ref=None,
                         opacity_detail_ref=None, roughness_detail_ref=None,
-                        metallic_detail_ref=None, detail_scale_key="detail_scale") -> dict:
+                        metallic_detail_ref=None, detail_scale_key="detail_scale",
+                        skin_uv_set=None) -> dict:
     is_colorable = bool(layer.get("is_colorable"))
     print(f"[DEBUG] _build_layer_stage: is_colorable={is_colorable} "
           f"has_opacity={bool(opacity_ref)} has_normal={bool(normal_ref)} "
@@ -1036,6 +1554,10 @@ def _build_layer_stage(layer: dict, base_color_ref, opacity_ref, emissive_ref,
         stage["baseColorMap"] = base_color_ref
 
     use_secondary_uv = layer.get("diffuse_map_use_uv", False)
+    if skin_uv_set == 1 and not use_secondary_uv:
+        print("[DEBUG] _build_layer_stage: the skin stage samples UV set 1; "
+              "the layer follows it (secondary UV toggle was off)")
+        use_secondary_uv = True
     if use_secondary_uv:
         stage["diffuseMapUseUV"] = 1
 
@@ -1091,16 +1613,124 @@ def _build_layer_stage(layer: dict, base_color_ref, opacity_ref, emissive_ref,
     return ordered
 
 
-def _inject_custom_layers(skin_data, base_carid, skin_folder, dest_skin_folder,
-                           variant_suffix=""):
+def _skin_uv_set(stages) -> int | None:
+    if not isinstance(stages, list) or len(stages) < 2 or not isinstance(stages[1], dict):
+        return None
+    for key in ("diffuseMapUseUV", "baseColorMapUseUV"):
+        try:
+            if int(stages[1].get(key) or 0) == 1:
+                return 1
+        except (TypeError, ValueError):
+            continue
+    return None
+
+
+def _skin_paint_mask(stages) -> dict | None:
+    if not isinstance(stages, list) or len(stages) < 2 or not isinstance(stages[1], dict):
+        return None
+    mask = stages[1].get("opacityMap")
+    if not isinstance(mask, str) or not mask.strip():
+        return None
+    return {"map": mask, "use_uv": stages[1].get("opacityMapUseUV")}
+
+
+def _mask_layer_to_paint(stage: dict, paint_mask: dict | None, mat_key: str, idx: int) -> None:
+    if not paint_mask:
+        return
+    if stage.get("opacityDetailMap"):
+        print(f"[DEBUG]   layer {idx} on '{mat_key}' has its own opacity detail map; "
+              f"paint mask not added")
+        return
+    scale = stage.get("detailScale")
+    if (stage.get("roughnessDetailMap") or stage.get("metallicDetailMap")) and scale not in (None, [1, 1], [1.0, 1.0]):
+        print(f"[DEBUG]   layer {idx} on '{mat_key}' uses tiled detail maps (detailScale {scale}); "
+              f"paint mask not added")
+        return
+    stage["opacityDetailMap"] = paint_mask["map"]
+    if paint_mask.get("use_uv"):
+        stage["opacityDetailMapUseUV"] = paint_mask["use_uv"]
+    else:
+        stage.pop("opacityDetailMapUseUV", None)
+    stage["detailScale"] = [1, 1]
+
+
+def _inject_custom_layers(
+    skin_data,
+    base_carid,
+    skin_folder,
+    dest_skin_folder,
+    variant_suffix="",
+    window_target_materials=None,
+    window_material_overrides=None,
+    window_inside_materials=None,
+):
     layers = skin_data.get("custom_layers") or []
     if not layers:
         print("[DEBUG] _inject_custom_layers: no custom_layers for skin, skipping")
         return True
 
+    window_inside_materials = window_inside_materials or {}
+    layers = list(layers)
+    for original in list(layers):
+        if original.get("apply_to_glass") and original.get("glass_inside_mode") == "custom":
+            inside_layer = dict(original)
+            inside_layer.update(
+                dds_path=original.get("inside_dds_path", ""),
+                opacity_map_path=original.get("inside_opacity_map_path", ""),
+                glass_inside_mode="inside",
+                _glass_inside=True,
+            )
+            for stale in ("dds_path_2", "opacity_map_path_2"):
+                inside_layer.pop(stale, None)
+            if original.get("inside_material_mode") == "independent":
+                inside_layer.update(original.get("inside_factors") or {})
+                for outside_key, inside_key in (
+                    ("roughness_map_path", "inside_roughness_map_path"),
+                    ("metallic_map_path", "inside_metallic_map_path"),
+                    ("normal_map_path", "inside_normal_map_path"),
+                ):
+                    inside_layer[outside_key] = original.get(inside_key, "")
+                for stale in ("factors_preset", "factors_preset_source"):
+                    inside_layer.pop(stale, None)
+            layers.append(inside_layer)
+
     skin_id = sanitize_skin_id(skin_data.get("name", ""))
     is_variant = bool(variant_suffix)
     var_prefix = f"{variant_suffix}.skin."
+    window_layer_indexes = [
+        idx for idx, layer in enumerate(layers)
+        if layer.get("apply_to_glass")
+    ]
+    window_materials = (
+        dict(_load_window_materials(base_carid)) if window_layer_indexes else {}
+    )
+    window_target_materials = window_target_materials or {}
+    if window_layer_indexes and window_material_overrides:
+        window_materials.update(window_material_overrides)
+    if window_layer_indexes and not window_materials:
+        raise FileNotFoundError(
+            f"No compatible window material found for '{base_carid}'. "
+            "Check that its vehicle or mod files use BeamNG's standard "
+            "vehicles/<vehicle-id> layout. Vehicles without a separate "
+            "window material cannot use window artwork."
+        )
+    for idx in window_layer_indexes:
+        layer = layers[idx]
+        target_key = layer.get("glass_target")
+        if layer.get("_glass_inside"):
+            if not target_key or target_key not in window_inside_materials:
+                raise ValueError(
+                    f"Window artwork layer {idx + 1} has no inside pane for its custom "
+                    "inside artwork."
+                )
+        elif target_key and target_key not in window_target_materials:
+            raise ValueError(
+                f"Window artwork layer {idx + 1} has an unavailable glass mesh target."
+            )
+        if layer.get("is_colorable"):
+            raise ValueError(f"Window artwork layer {idx + 1} must use a DDS texture, not a colorable map.")
+        if not layer.get("opacity_map_path"):
+            raise ValueError(f"Window artwork layer {idx + 1} needs an opacity map.")
 
     print(f"[DEBUG] _inject_custom_layers: base_carid={base_carid!r} skin_id={skin_id!r} "
           f"layer_count={len(layers)} is_variant={is_variant} variant_suffix={variant_suffix!r}")
@@ -1178,10 +1808,17 @@ def _inject_custom_layers(skin_data, base_carid, skin_folder, dest_skin_folder,
 
     if not mat_files:
         print(f"[WARNING] _inject_custom_layers: no .materials.json in {dest_skin_folder}")
+        if window_layer_indexes:
+            raise FileNotFoundError(
+                f"Window artwork cannot be added for '{base_carid}': "
+                "the skin template has no materials.json file."
+            )
         return False
 
     failed_files = []
 
+    applied_window_layers: set[int] = set()
+    window_materials_added = False
     for mat_file in mat_files:
         with open(mat_file, "r", encoding="utf-8") as fh:
             raw = fh.read()
@@ -1207,13 +1844,20 @@ def _inject_custom_layers(skin_data, base_carid, skin_folder, dest_skin_folder,
             label     = "variant body" if use_variant else "body"
 
             room = max(0, MAX_TOTAL_LAYERS - len(stages))
-            layers_to_apply = layers[:room] if room < len(layers) else layers
-            if room < len(layers):
+            body_layer_indexes = [
+                idx for idx, layer in enumerate(layers)
+                if not layer.get("apply_to_glass")
+            ]
+            layers_to_apply = body_layer_indexes[:room]
+            if room < len(body_layer_indexes):
                 print(f"[WARNING] _inject_custom_layers: '{mat_key}' only has room for "
                       f"{room} more layer(s) (cap {MAX_TOTAL_LAYERS}) — "
-                      f"{len(layers) - room} layer(s) skipped")
+                      f"{len(body_layer_indexes) - room} body layer(s) skipped")
 
-            for idx, layer in enumerate(layers_to_apply):
+            material_modified = False
+            paint_mask = _skin_paint_mask(stages)
+            for idx in layers_to_apply:
+                layer = layers[idx]
                 refs = per_layer_refs[idx] if idx < len(per_layer_refs) else None
                 if not refs:
                     continue
@@ -1224,19 +1868,110 @@ def _inject_custom_layers(skin_data, base_carid, skin_folder, dest_skin_folder,
                                             roughness_ref, metallic_ref, normal_ref,
                                             opacity_detail_ref, roughness_detail_ref,
                                             metallic_detail_ref,
-                                            detail_scale_key="detail_scale_2" if use_variant else "detail_scale")
+                                            detail_scale_key="detail_scale_2" if use_variant else "detail_scale",
+                                            skin_uv_set=_skin_uv_set(stages))
+                _mask_layer_to_paint(stage, paint_mask, mat_key, idx)
                 stages.append(stage)
                 modified = True
+                material_modified = True
                 print(f"[DEBUG]   ✓ custom layer {idx} ({label}) appended to "
                       f"'{mat_key}' Stage[{len(stages)-1}]")
 
-            mat_val["Stages"]       = stages
-            mat_val["activeLayers"] = len(stages)
+            if material_modified:
+                mat_val["Stages"]       = stages
+                mat_val["activeLayers"] = len(stages)
+
+        if window_layer_indexes and not window_materials_added:
+            inside_names = set(window_inside_materials.values())
+
+            def _uses_material(layer, source_name):
+                key = layer.get("glass_target")
+                if layer.get("_glass_inside"):
+                    return window_inside_materials.get(key) == source_name
+                if source_name in inside_names:
+                    return False
+                return not key or window_target_materials.get(key) == source_name
+
+            for source_name, source_definition in window_materials.items():
+                material_layer_indexes = [
+                    idx for idx in window_layer_indexes
+                    if _uses_material(layers[idx], source_name)
+                ]
+                if not material_layer_indexes:
+                    continue
+                material_name = f"{source_name}.skin.{skin_id}"
+                material = mat_data.get(material_name)
+                if not isinstance(material, dict):
+                    material_name, material = _window_skin_material(
+                        source_name, source_definition, skin_id
+                    )
+                stages = material.get("Stages")
+                if not isinstance(stages, list) or not stages:
+                    print(f"[WARNING] _inject_custom_layers: window material {material_name!r} has no stages")
+                    continue
+                if source_name not in inside_names and any(
+                    layers[idx].get("glass_inside_mode", "double_sided") == "double_sided"
+                    for idx in material_layer_indexes
+                ):
+                    material["doubleSided"] = True
+                active_layers = _active_stage_count(material)
+                for idx in material_layer_indexes:
+                    refs = per_layer_refs[idx] if idx < len(per_layer_refs) else None
+                    if not refs:
+                        raise ValueError(
+                            f"Window artwork layer {idx + 1} could not be copied for "
+                            f"material '{material_name}'."
+                        )
+                    if active_layers >= MAX_TOTAL_LAYERS:
+                        raise ValueError(
+                            f"Window material '{material_name}' has no free paint stage "
+                            f"(limit {MAX_TOTAL_LAYERS})."
+                        )
+                    ref_group = "variant" if is_variant else "body"
+                    (base_ref, opacity_ref, emissive_ref, roughness_ref, metallic_ref, normal_ref,
+                     opacity_detail_ref, roughness_detail_ref, metallic_detail_ref) = refs[ref_group]
+                    window_layer = dict(layers[idx])
+                    window_layer["diffuse_map_use_uv"] = False
+                    stage = _build_layer_stage(
+                        window_layer, base_ref, opacity_ref, emissive_ref,
+                        roughness_ref, metallic_ref, normal_ref,
+                        opacity_detail_ref, roughness_detail_ref, metallic_detail_ref,
+                        detail_scale_key="detail_scale_2" if is_variant else "detail_scale",
+                    )
+                    stage = {key: value for key, value in stage.items()
+                             if not key.endswith("UseUV")}
+                    if active_layers < len(stages):
+                        reserved_stage = stages[active_layers]
+                        if not isinstance(reserved_stage, dict):
+                            reserved_stage = {}
+                        reserved_stage.update(stage)
+                        stages[active_layers] = reserved_stage
+                    elif len(stages) < MAX_TOTAL_LAYERS:
+                        stages.append(stage)
+                    else:
+                        raise ValueError(
+                            f"Window material '{material_name}' has no available reserved stage."
+                        )
+                    applied_window_layers.add(idx)
+                    active_layers += 1
+                material["Stages"] = stages
+                material["activeLayers"] = active_layers
+                mat_data[material_name] = material
+                modified = True
+                print(f"[DEBUG]   window material variant '{material_name}' created "
+                      f"with {len(stages)} stage(s)")
+            window_materials_added = True
 
         if modified:
             with open(mat_file, "w", encoding="utf-8") as fh:
                 json.dump(mat_data, fh, indent=2)
             print(f"[DEBUG]   Saved {os.path.basename(mat_file)}")
+
+    if window_layer_indexes and not set(window_layer_indexes).issubset(applied_window_layers):
+        raise ValueError(
+            f"Window artwork could not be added for '{base_carid}': "
+            "no compatible window material stage was written."
+        )
 
     if failed_files:
         print(f"[WARNING] _inject_custom_layers: {len(failed_files)}/{len(mat_files)} "
@@ -1364,7 +2099,7 @@ def generate_mod(
           f"skin_display_name={skin_display_name!r} dds_path={dds_path!r} "
           f"template_path={template_path!r}")
     if not os.path.exists(template_path):
-        raise FileNotFoundError(f"No template found for vehicle '{vehicle_id}'")
+        raise MissingTemplateError(vehicle_id, "", template_path)
 
     temp_dir = tempfile.mkdtemp()
     print(f"[DEBUG] generate_mod: temp_dir={temp_dir!r}")
@@ -1451,6 +2186,52 @@ def generate_multi_skin_mod(project_data, output_path=None, progress_callback=No
 
     try:
         processed_skins = 0
+        window_keys_by_carid: dict[str, set[str]] = {}
+        inside_keys_by_carid: dict[str, set[str]] = {}
+        for car_instance_id, car_info in cars.items():
+            base_carid = car_info.get("base_carid", car_instance_id)
+            for skin in car_info.get("skins", []):
+                for layer in skin.get("custom_layers", []):
+                    if (layer.get("apply_to_glass")
+                            and layer.get("glass_inside_mode") == "custom"):
+                        inside_files = (layer.get("inside_dds_path"),
+                                        layer.get("inside_opacity_map_path"))
+                        if (not layer.get("glass_target")
+                                or not all(inside_files)
+                                or not all(os.path.isfile(f) for f in inside_files)):
+                            raise ValueError(
+                                f"Skin '{skin.get('name', '')}' has custom inside window "
+                                "artwork that needs a specific window and existing inside "
+                                "color (DDS) and opacity files."
+                            )
+                    target_key = layer.get("glass_target")
+                    if not layer.get("apply_to_glass") or not target_key:
+                        continue
+                    if not isinstance(target_key, str):
+                        raise ValueError(
+                            f"Invalid glass mesh target for vehicle '{base_carid}'."
+                        )
+                    window_keys_by_carid.setdefault(base_carid, set()).add(target_key)
+                    if layer.get("glass_inside_mode") == "custom":
+                        inside_keys_by_carid.setdefault(base_carid, set()).add(target_key)
+
+        window_targets_by_carid = {}
+        if window_keys_by_carid:
+            from core.window_targets import find_window_targets
+
+            for base_carid, target_keys in window_keys_by_carid.items():
+                window_targets_by_carid[base_carid] = find_window_targets(
+                    base_carid, target_keys
+                )
+
+        window_panes_by_carid = {}
+        for base_carid, targets in window_targets_by_carid.items():
+            from core.window_parts import create_window_parts
+
+            window_panes_by_carid[base_carid] = create_window_parts(
+                base_carid, targets, mod_name, temp_dir,
+                inside_keys=inside_keys_by_carid.get(base_carid, set()),
+            )
 
         for car_instance_id, car_info in cars.items():
             base_carid     = car_info.get("base_carid", car_instance_id)
@@ -1492,18 +2273,23 @@ def generate_multi_skin_mod(project_data, output_path=None, progress_callback=No
                 template_path = _find_normal_template(base_carid)
 
             if not os.path.exists(template_path):
-                raise FileNotFoundError(
-                    f"No template found for vehicle '{base_carid}'"
-                    f"{f' variant={variant_suffix}' if is_variant else ''}.\n"
-                    f"Expected: {template_path}\n\n"
-                    f"Make sure the vehicle (and its variant template) exists "
-                    f"in the Developer tab."
-                )
+                raise MissingTemplateError(base_carid, variant_suffix, template_path,
+                                           car_info.get("display_name", ""))
             print(f"[DEBUG] generate_multi_skin_mod: template_path={template_path!r}")
+
+            try:
+                from core.config import user_variant_info
+                addon_id_suffix = (
+                    variant_suffix.lower().capitalize()
+                    if is_variant and user_variant_info(base_carid, variant_suffix).get("kind") == "addon"
+                    else ""
+                )
+            except ImportError:
+                addon_id_suffix = ""
 
             for skin_idx, skin in enumerate(skins):
                 skin_name    = skin["name"]
-                skin_id      = sanitize_skin_id(skin_name)
+                skin_id      = sanitize_skin_id(skin_name) + addon_id_suffix
                 if is_rebadge:
                     skin_folder = f"{variant_suffix.lower()}/{sanitize_folder_name(skin_name)}"
                 else:
@@ -1537,6 +2323,7 @@ def generate_multi_skin_mod(project_data, output_path=None, progress_callback=No
                             author_name        = author,
                             material_properties= skin.get("material_properties"),
                             skin_data_ref      = skin,
+                            skin_id            = skin_id,
                         )
                     else:
                         generate_colorable_skin(
@@ -1550,6 +2337,7 @@ def generate_multi_skin_mod(project_data, output_path=None, progress_callback=No
                             author_name        = author,
                             material_properties= skin.get("material_properties"),
                             skin_data_ref      = skin,
+                            skin_id            = skin_id,
                         )
 
                 else:
@@ -1562,6 +2350,7 @@ def generate_multi_skin_mod(project_data, output_path=None, progress_callback=No
                             skin             = skin,
                             skin_folder      = skin_folder,
                             author           = author,
+                            skin_id          = skin_id,
                         )
                     else:
                         dds_path = skin["dds_path"]
@@ -1605,12 +2394,37 @@ def generate_multi_skin_mod(project_data, output_path=None, progress_callback=No
 
                 if skin.get("custom_layers"):
                     print("  → Custom layers...")
+                    panes = window_panes_by_carid.get(base_carid, {})
                     ok = _inject_custom_layers(
                         skin, base_carid, skin_folder, dest_skin_folder,
                         variant_suffix=variant_suffix,
+                        window_target_materials={
+                            key: pane["material"] for key, pane in panes.items()
+                        },
+                        window_inside_materials={
+                            key: pane["inside_material"]
+                            for key, pane in panes.items() if pane.get("inside_material")
+                        },
+                        window_material_overrides={
+                            **{pane["material"]: pane["definition"]
+                               for pane in panes.values()},
+                            **{pane["inside_material"]: pane["inside_definition"]
+                               for pane in panes.values() if pane.get("inside_material")},
+                        },
                     )
                     if not ok:
                         print(f"  [WARNING] Custom layer injection failed for {skin_folder}")
+                    window_parts_for_skin = {
+                        panes[layer["glass_target"]]["part"]: panes[layer["glass_target"]]["part_label"]
+                        for layer in skin["custom_layers"]
+                        if layer.get("apply_to_glass")
+                        and layer.get("glass_target") in panes
+                        and panes[layer["glass_target"]].get("part")
+                    }
+                    if window_parts_for_skin:
+                        from core.window_parts import add_window_slots
+
+                        add_window_slots(dest_skin_folder, window_parts_for_skin)
 
                 if "emissive_dds_path" in skin:
                     print("  → Emissive glow...")

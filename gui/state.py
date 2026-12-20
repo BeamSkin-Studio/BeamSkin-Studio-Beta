@@ -234,6 +234,8 @@ class StateManager:
         try:
             with open(path, "r", encoding="utf-8") as f:
                 loaded = json.load(f)
+            loaded = {k: v for k, v in (loaded or {}).items()
+                      if not str(k).startswith("__") and isinstance(v, str)}
             target = self.added_vehicles
             target.clear()
             target.update(loaded)

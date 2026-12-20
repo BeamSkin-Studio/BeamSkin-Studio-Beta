@@ -5,7 +5,6 @@
     "class": "Material",
     "Stages": [
       {
-        "roughnessFactor": 0.15,
         "ambientOcclusionMap": "/vehicles/miramar/miramar_main_ao.data.png",
         "baseColorMap": "/vehicles/miramar/miramar_main_b.color.png",
         "clearCoatFactor": 1,
@@ -13,7 +12,7 @@
         "colorPaletteMapUseUV": null,
         "diffuseMapUseUV": null,
         "instanceDiffuse": null,
-        "metallicFactor": 0,
+        "metallicFactor": 1,
         "metallicMap": "/vehicles/miramar/miramar_main_m.data.png",
         "normalMap": "/vehicles/miramar/miramar_main_n.normal.png",
         "opacityFactor": 0,
@@ -61,7 +60,7 @@
         "colorPaletteMapUseUV": null,
         "diffuseMapUseUV": null,
         "instanceDiffuse": null,
-        "metallicFactor": 0,
+        "metallicFactor": 1,
         "metallicMap": "/vehicles/miramar/miramar_main_m.data.png",
         "normalMap": "/vehicles/miramar/miramar_main_n.normal.png",
         "opacityFactor": 0,

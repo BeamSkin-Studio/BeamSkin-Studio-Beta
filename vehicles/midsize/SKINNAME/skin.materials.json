@@ -7,10 +7,9 @@
       {
         "ambientOcclusionMap": "/vehicles/midsize/midsize_body_ao.data.png",
         "baseColorMap": "/vehicles/midsize/midsize_body_b.color.png",
-        "metallicFactor": 0,
+        "metallicFactor": 1,
         "metallicMap": "/vehicles/midsize/midsize_body_m.data.png",
         "normalMap": "vehicles/midsize/midsize_body_nm.normal.png",
-        "roughnessFactor": 0.15,
         "roughnessMap": "/vehicles/midsize/midsize_body_r.data.png",
         "useAnisotropic": true
       },

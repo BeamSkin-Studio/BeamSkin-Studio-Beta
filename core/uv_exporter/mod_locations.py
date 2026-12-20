@@ -103,17 +103,43 @@ def _is_car_segment(parts: list[str], carid: str) -> bool:
     return False
 
 
-def _scan_location(carid: str, path: str) -> list[ModDaeSource]:
+_COMPILED_EXTS = (".cdae", ".cached.dts")
+
+
+def _model_stem(name: str) -> str:
+    low = name.replace("\\", "/").lower()
+    for ext in (".cached.dts", ".cdae", ".dae"):
+        if low.endswith(ext):
+            return low[: -len(ext)]
+    return low
+
+
+def _keep_models(names: list[str], compiled: bool = True) -> set[str]:
+    daes = [n for n in names if n.lower().endswith(".dae")]
+    stems = {_model_stem(n) for n in daes}
+    keep = set(daes)
+    if not compiled:
+        return keep
+    for n in names:
+        if n.lower().endswith(_COMPILED_EXTS) and _model_stem(n) not in stems:
+            stems.add(_model_stem(n))
+            keep.add(n)
+    return keep
+
+
+def _scan_location(carid: str, path: str, compiled: bool = False) -> list[ModDaeSource]:
     out: list[ModDaeSource] = []
     name = os.path.basename(path.rstrip("\\/"))
     if os.path.isfile(path):
-        if path.lower().endswith(".dae"):
+        if path.lower().endswith((".dae",) + (_COMPILED_EXTS if compiled else ())):
             out.append(ModDaeSource(carid, path, None, os.path.getsize(path), f"{name} (mod)"))
         elif zipfile.is_zipfile(path):
             try:
                 with zipfile.ZipFile(path) as z:
-                    for info in z.infolist():
-                        if info.is_dir() or not info.filename.lower().endswith(".dae"):
+                    infos = [i for i in z.infolist() if not i.is_dir()]
+                    keep = _keep_models([i.filename for i in infos], compiled)
+                    for info in infos:
+                        if info.filename not in keep:
                             continue
                         out.append(ModDaeSource(
                             carid, path, info.filename, info.file_size,
@@ -122,8 +148,9 @@ def _scan_location(carid: str, path: str) -> list[ModDaeSource]:
                 print(f"[WARNING] mod_locations: cannot read {path!r}: {e}")
     elif os.path.isdir(path):
         for dirpath, _dirs, files in os.walk(path):
+            keep = _keep_models(files, compiled)
             for fn in files:
-                if not fn.lower().endswith(".dae"):
+                if fn not in keep:
                     continue
                 full = os.path.join(dirpath, fn)
                 rel = os.path.relpath(full, path)
@@ -158,13 +185,13 @@ def _sorted(carid: str, sources: list[ModDaeSource]) -> list[ModDaeSource]:
     return sorted(sources, key=lambda s: _rank(carid, s))
 
 
-def find_dae_sources(carid: str) -> list[ModDaeSource]:
+def find_dae_sources(carid: str, compiled: bool = False) -> list[ModDaeSource]:
     results: list[ModDaeSource] = []
     seen: set[str] = set()
     for loc in locations(carid):
         if not os.path.exists(loc):
             continue
-        for s in _scan_location(carid, loc):
+        for s in _scan_location(carid, loc, compiled):
             if s.key() not in seen:
                 seen.add(s.key())
                 results.append(s)

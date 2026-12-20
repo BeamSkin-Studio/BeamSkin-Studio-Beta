@@ -52,11 +52,48 @@ SINGLE_LAYER_VARIANTS = {
 }
 
 
+_USER_VARIANT_CACHE: dict = {"mtime": None, "data": {}}
+
+
+def user_variant_info(carid: str, variant_suffix: str) -> dict:
+    if not carid or not variant_suffix:
+        return {}
+    try:
+        import json
+        import os
+        from core.settings import get_vehicles_dir
+        path = os.path.join(get_vehicles_dir(), "added_vehicles.json")
+        mtime = os.path.getmtime(path) if os.path.exists(path) else None
+        if mtime != _USER_VARIANT_CACHE["mtime"]:
+            data = {}
+            if mtime is not None:
+                with open(path, "r", encoding="utf-8") as f:
+                    data = (json.load(f) or {}).get("__variants__", {}) or {}
+            _USER_VARIANT_CACHE.update(mtime=mtime, data=data)
+        info = _USER_VARIANT_CACHE["data"].get(
+            f"{carid.strip().lower()}__{variant_suffix.strip().lower()}")
+        return info if isinstance(info, dict) else {}
+    except Exception as e:
+        print(f"[WARNING] user_variant_info: {type(e).__name__}: {e}")
+        return {}
+
+
+def user_variant_suffixes(carid: str) -> list[str]:
+    if not carid:
+        return []
+    user_variant_info(carid, "_")
+    prefix = f"{carid.strip().lower()}__"
+    return sorted(key[len(prefix):] for key in _USER_VARIANT_CACHE["data"]
+                  if isinstance(key, str) and key.lower().startswith(prefix))
+
+
 def is_single_layer_variant(carid: str, variant_suffix: str) -> bool:
     if not variant_suffix:
         return True
     key = f"{carid.lower()}:{variant_suffix.strip().lower()}"
-    return SINGLE_LAYER_VARIANTS.get(key, False)
+    if key in SINGLE_LAYER_VARIANTS:
+        return SINGLE_LAYER_VARIANTS[key]
+    return bool(user_variant_info(carid, variant_suffix).get("single_layer", False))
 
 
 REBADGE_VEHICLES = {
@@ -86,4 +123,6 @@ VARIANT_LABELS = {
 
 def get_variant_label(carid: str, suffix: str, default: str) -> str:
     key = f"{carid.lower()}:{(suffix or '').strip().lower()}"
-    return VARIANT_LABELS.get(key, default)
+    if key in VARIANT_LABELS:
+        return VARIANT_LABELS[key]
+    return user_variant_info(carid, suffix).get("label") or default

@@ -8,8 +8,7 @@
         "ambientOcclusionMap": "/vehicles/pessima/pessima_main_ao.data.png",
         "baseColorMap": "/vehicles/pessima/pessima_main_b.color.png",
         "metallicMap": "/vehicles/pessima/pessima_main_m.data.png",
-        "metallicFactor": 0,
-        "roughnessFactor": 0.15,
+        "metallicFactor": 1,
         "normalMap": "vehicles/pessima/pessima_n.dds",
         "roughnessMap": "/vehicles/pessima/pessima_main_r.data.png",
         "useAnisotropic": true

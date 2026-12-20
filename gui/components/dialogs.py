@@ -6,7 +6,7 @@ from PySide6.QtWidgets import QVBoxLayout
 from PySide6.QtWidgets import QLabel, QWidget
 
 from gui.theme   import COLORS, font
-from gui.widgets import Toast
+from gui.widgets import Toast, notify
 from gui.components.dialog_kit import (
     DialogShell, make_panel, make_scroll, make_checkbox, primary_button,
     lbl_qss,
@@ -66,16 +66,7 @@ def show_notification(
     type: str = "info",
     duration: int = 3000,
 ) -> None:
-    cw = (parent.centralWidget() or parent
-          if hasattr(parent, "centralWidget") else parent)
-
-    toast = Toast(cw, message, kind=type, duration=duration)
-
-    x = cw.width()  - toast.width()  - 20
-    y = cw.height() - toast.height() - 20
-    toast.move(x, y)
-    toast.show()
-    toast.raise_()
+    notify(parent, message, kind=type, duration=duration)
 
 
 def show_wip_warning(parent: QWidget) -> None:

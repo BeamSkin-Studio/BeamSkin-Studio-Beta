@@ -3,8 +3,8 @@ import os as _os
 import sys as _sys
 from typing import Callable, Optional, Tuple
 
-from PySide6.QtCore import Qt, Signal, QPropertyAnimation, QEasingCurve
-from PySide6.QtGui import QShowEvent
+from PySide6.QtCore import Qt, Signal, QPropertyAnimation, QEasingCurve, QEvent, QObject, QPoint, Property
+from PySide6.QtGui import QShowEvent, QColor, QPainter
 from PySide6.QtWidgets import (
     QApplication, QDialog, QFrame, QGraphicsOpacityEffect, QHBoxLayout,
     QLabel, QLayout, QPushButton, QVBoxLayout, QWidget, QCheckBox,
@@ -107,6 +107,18 @@ def danger_qss() -> str:
     """
 
 
+def accent_qss() -> str:
+    return f"""
+        QPushButton {{
+            background:{COLORS['accent']}; color:{COLORS['accent_text']}; border:none;
+            border-radius:8px; padding:4px 18px;
+        }}
+        QPushButton:hover   {{ background:{COLORS.get('accent_hover', COLORS['accent'])}; }}
+        QPushButton:pressed {{ background:{COLORS.get('accent_dim', COLORS['accent'])}; }}
+        QPushButton:disabled {{ background:{COLORS['border']}; color:{muted()}; }}
+    """
+
+
 def checkbox_qss() -> str:
     return f"""
         QCheckBox {{ color:{COLORS['text_secondary']}; background:transparent; spacing:8px; }}
@@ -129,6 +141,7 @@ SCROLL_QSS = f"""
     }}
     QScrollBar::handle:vertical:hover {{ background:{COLORS['accent']}; }}
     QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical {{ height:0; }}
+    QScrollBar::add-page:vertical, QScrollBar::sub-page:vertical {{ background:transparent; }}
 """
 
 
@@ -149,6 +162,15 @@ def outline_button(text: str, height: int = 40, font_size: int = 13,
     btn.setMinimumHeight(height)
     btn.setCursor(Qt.PointingHandCursor)
     btn.setStyleSheet(outline_qss())
+    return btn
+
+
+def accent_button(text: str, height: int = 40, font_size: int = 13) -> QPushButton:
+    btn = QPushButton(text)
+    btn.setFont(font(font_size, "bold"))
+    btn.setMinimumHeight(height)
+    btn.setCursor(Qt.PointingHandCursor)
+    btn.setStyleSheet(accent_qss())
     return btn
 
 
@@ -240,6 +262,143 @@ class StatusLabel(QLabel):
     def setText(self, text: str):
         super().setText(text)
         self.setVisible(bool(text))
+
+
+_KIND_BADGES = {
+    "danger":   ("!",      "error",   "#ff4444"),
+    "error":    ("\u2715", "error",   "#ff4444"),
+    "warning":  ("!",      "warning", "#ffa726"),
+    "success":  ("\u2713", "success", "#39E09B"),
+    "info":     ("i",      "info",    "#4a9eff"),
+    "question": ("?",      "accent",  "#FF6600"),
+}
+
+
+def kind_color(kind: str) -> str:
+    glyph, key, fallback = _KIND_BADGES.get(kind, _KIND_BADGES["question"])
+    return COLORS.get(key, fallback)
+
+
+def kind_badge(kind: str, size: int = 40) -> QLabel:
+    glyph, _key, _fallback = _KIND_BADGES.get(kind, _KIND_BADGES["question"])
+    c = QColor(kind_color(kind))
+    lbl = QLabel(glyph)
+    lbl.setFixedSize(size, size)
+    lbl.setAlignment(Qt.AlignCenter)
+    lbl.setFont(font(int(size * (0.44 if glyph in ("\u2713", "\u2715") else 0.52)), "bold"))
+    lbl.setStyleSheet(f"""
+        QLabel {{
+            background:rgba({c.red()},{c.green()},{c.blue()},38);
+            color:{c.name()};
+            border:1px solid rgba({c.red()},{c.green()},{c.blue()},110);
+            border-radius:{size // 2}px;
+        }}
+    """)
+    return lbl
+
+
+class _Backdrop(QWidget):
+
+    def __init__(self, host: QWidget, alpha: int = 150):
+        super().__init__(host)
+        self._host = host
+        self._alpha = 0
+        self._target = alpha
+        self.setAttribute(Qt.WA_TransparentForMouseEvents, True)
+        self.setGeometry(host.rect())
+        host.installEventFilter(self)
+        self.show()
+        self.raise_()
+        self._fade(self._target)
+
+    def _get_alpha(self) -> int:
+        return self._alpha
+
+    def _set_alpha(self, value: int) -> None:
+        self._alpha = int(value)
+        self.update()
+
+    alpha = Property(int, _get_alpha, _set_alpha)
+
+    def _fade(self, to: int, then=None):
+        anim = QPropertyAnimation(self, b"alpha", self)
+        anim.setDuration(160)
+        anim.setStartValue(self._alpha)
+        anim.setEndValue(to)
+        anim.setEasingCurve(QEasingCurve.OutCubic)
+        if then is not None:
+            anim.finished.connect(then)
+        anim.start(QPropertyAnimation.DeleteWhenStopped)
+
+    def dismiss(self):
+        try:
+            self._host.removeEventFilter(self)
+        except RuntimeError:
+            pass
+        self._fade(0, self.deleteLater)
+
+    def eventFilter(self, obj, event):
+        if obj is self._host and event.type() == QEvent.Resize:
+            self.setGeometry(self._host.rect())
+        return False
+
+    def paintEvent(self, _event):
+        painter = QPainter(self)
+        painter.fillRect(self.rect(), QColor(0, 0, 0, self._alpha))
+        painter.end()
+
+
+def _dismiss_backdrop(backdrop: "_Backdrop") -> None:
+    try:
+        backdrop.dismiss()
+    except RuntimeError:
+        pass
+
+
+_GUARDS: set = set()
+
+
+class _BackdropGuard(QObject):
+
+    def __init__(self, dialog: QWidget):
+        super().__init__(dialog)
+        self._dialog = dialog
+        self._backdrop: Optional[_Backdrop] = None
+        _GUARDS.add(self)
+        dialog.destroyed.connect(lambda *_a, g=self: _GUARDS.discard(g))
+        dialog.installEventFilter(self)
+
+    def _host(self) -> Optional[QWidget]:
+        parent = self._dialog.parentWidget()
+        if parent is None:
+            return None
+        win = parent.window()
+        if win is None or win is self._dialog or isinstance(win, QDialog) or not win.isVisible():
+            return None
+        return win
+
+    def eventFilter(self, obj, event):
+        if obj is getattr(self, "_dialog", None):
+            kind = event.type()
+            if kind == QEvent.Show and self._backdrop is None:
+                host = self._host()
+                if host is not None:
+                    try:
+                        self._backdrop = _Backdrop(host)
+                    except RuntimeError:
+                        self._backdrop = None
+                    else:
+                        self._dialog.destroyed.connect(
+                            lambda *_a, b=self._backdrop: _dismiss_backdrop(b))
+            elif kind == QEvent.Hide and self._backdrop is not None:
+                _dismiss_backdrop(self._backdrop)
+                self._backdrop = None
+        return False
+
+
+def dim_behind(dialog: QWidget) -> None:
+    if not any(g._dialog is dialog for g in _GUARDS):
+        _BackdropGuard(dialog)
 
 
 def icon_badge(emoji: str, color: Optional[str] = None, size: int = 44) -> QLabel:
@@ -340,6 +499,7 @@ class DialogShell(QDialog):
         subtitle: str = "",
         escape_closes: bool = True,
         body_margins: Tuple[int, int, int, int] = (22, 18, 22, 18),
+        header: bool = True,
     ):
         super().__init__(parent, Qt.FramelessWindowHint | Qt.Dialog)
         self.setModal(True)
@@ -347,6 +507,9 @@ class DialogShell(QDialog):
         self._escape_closes = escape_closes
         self._fade_done     = False
         self._centered      = False
+        self._has_header    = header
+        self._title_lbl     = None
+        self._subtitle_lbl  = None
         self._translucent   = platform_supports_transparency()
         m = SHADOW_MARGIN if self._translucent else 0
 
@@ -374,7 +537,8 @@ class DialogShell(QDialog):
         card_col.setContentsMargins(0, 0, 0, 0)
         card_col.setSpacing(0)
 
-        card_col.addWidget(self._build_header(title, icon, subtitle))
+        if header:
+            card_col.addWidget(self._build_header(title, icon, subtitle))
 
         body_host = QWidget()
         body_host.setStyleSheet("background:transparent;")
@@ -391,6 +555,7 @@ class DialogShell(QDialog):
             self.setFixedSize(width + 2 * m, height + 2 * m)
         else:
             outer.setSizeConstraint(QLayout.SetFixedSize)
+        dim_behind(self)
 
     def _build_header(self, title: str, icon: str, subtitle: str) -> QFrame:
         hdr = QFrame()
@@ -435,14 +600,19 @@ class DialogShell(QDialog):
         return hdr
 
     def set_title(self, text: str, icon: str = ""):
-        self._title_lbl.setText((f"{icon}  " if icon else "") + text.upper())
+        if self._title_lbl is not None:
+            self._title_lbl.setText((f"{icon}  " if icon else "") + text.upper())
 
     def set_subtitle(self, text: str):
-        self._subtitle_lbl.setText(text)
-        self._subtitle_lbl.setVisible(bool(text))
+        if self._subtitle_lbl is not None:
+            self._subtitle_lbl.setText(text)
+            self._subtitle_lbl.setVisible(bool(text))
 
     def add_footer(self):
-        self.body.addWidget(divider())
+        if self._has_header:
+            self.body.addWidget(divider())
+        else:
+            self.body.addSpacing(6)
         self.body.addLayout(self.footer)
 
     def _center_on_parent(self):
@@ -472,6 +642,14 @@ class DialogShell(QDialog):
         if self._fade_done:
             return
         self._fade_done = True
+
+        end = self.pos()
+        slide = QPropertyAnimation(self, b"pos", self)
+        slide.setDuration(200)
+        slide.setStartValue(end + QPoint(0, 12))
+        slide.setEndValue(end)
+        slide.setEasingCurve(QEasingCurve.OutCubic)
+        slide.start(QPropertyAnimation.DeleteWhenStopped)
 
         fx = QGraphicsOpacityEffect(self._card)
         fx.setOpacity(0.0)

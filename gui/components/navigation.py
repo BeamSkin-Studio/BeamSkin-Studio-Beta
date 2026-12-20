@@ -11,7 +11,7 @@ from PySide6.QtWidgets import (
 )
 
 from gui.theme   import COLORS, font, fade_in
-from gui.widgets import (AnimButton, VehicleCard, HSeparator,
+from gui.widgets import (AnimButton, VehicleCard, ElidedLabel, HSeparator,
                           LabelledEntry, ToggleSwitch)
 from gui.state   import state
 
@@ -51,20 +51,27 @@ def _get_vehicle_variants(carid: str) -> List[Tuple[str, str]]:
 
     bundled_dir = os.path.join(get_bundle_path(), "vehicles", carid)
     local_dir   = os.path.join(get_vehicles_dir(), carid)
-    vehicles_dir = bundled_dir if os.path.isdir(bundled_dir) else local_dir
-    if not os.path.isdir(vehicles_dir):
+    vehicle_dirs = [d for d in (bundled_dir, local_dir) if os.path.isdir(d)]
+    if not vehicle_dirs:
         return [("", "Normal")]
 
     variants: List[Tuple[str, str]] = []
-    for entry in os.listdir(vehicles_dir):
-        full = os.path.join(vehicles_dir, entry)
-        if not os.path.isdir(full):
-            continue
-        dl = entry.lower()
-        if dl == "skinname":
-            variants.append(("", get_variant_label(carid, "", "Normal")))
-        elif dl.startswith("skinname"):
+    seen: set = set()
+    for vehicles_dir in vehicle_dirs:
+        for entry in os.listdir(vehicles_dir):
+            full = os.path.join(vehicles_dir, entry)
+            if not os.path.isdir(full):
+                continue
+            dl = entry.lower()
+            if not dl.startswith("skinname"):
+                continue
             suffix = dl[len("skinname"):]
+            if suffix in seen:
+                continue
+            seen.add(suffix)
+            if not suffix:
+                variants.append(("", get_variant_label(carid, "", "Normal")))
+                continue
             if is_rebadge_suffix(carid, suffix):
                 continue
             variants.append((suffix, get_variant_label(carid, suffix, suffix.capitalize())))
@@ -98,9 +105,10 @@ class VehicleVariantExpander(QFrame):
         self.setStyleSheet("background:transparent;border:none;")
         outer = QVBoxLayout(self)
         outer.setContentsMargins(0, 0, 0, 0)
-        outer.setSpacing(2)
+        outer.setSpacing(0)
 
         self._header = QFrame()
+        self._header.setObjectName("variantHeader")
         self._header.setFixedHeight(38)
         self._header.setCursor(Qt.PointingHandCursor)
         self._apply_header_style(False)
@@ -115,7 +123,7 @@ class VehicleVariantExpander(QFrame):
         )
         hrow.addWidget(self._arrow)
 
-        name_lbl = QLabel(display_name)
+        name_lbl = ElidedLabel(display_name)
         name_lbl.setFont(font(13, "bold"))
         name_lbl.setStyleSheet(
             f"color:{COLORS['text']};background:transparent;border:none;"
@@ -149,6 +157,7 @@ class VehicleVariantExpander(QFrame):
         outer.addWidget(self._header)
 
         self._panel = QFrame()
+        self._panel.setObjectName("variantPanel")
         self._panel.setVisible(False)
         self._panel.setStyleSheet(f"""
             QFrame {{
@@ -156,12 +165,17 @@ class VehicleVariantExpander(QFrame):
                 border-radius:8px;
                 border:1px solid {COLORS['border']};
             }}
+            QFrame#variantPanel {{
+                border-top:none;
+                border-top-left-radius:0px;
+                border-top-right-radius:0px;
+            }}
         """)
         panel_col = QVBoxLayout(self._panel)
         panel_col.setContentsMargins(8, 8, 8, 8)
         panel_col.setSpacing(4)
 
-        hint = QLabel("Select body variant to add:")
+        hint = ElidedLabel("Select body variant to add:")
         hint.setFont(font(10))
         hint.setStyleSheet(
             f"color:{COLORS['text_secondary']};background:transparent;border:none;"
@@ -172,6 +186,8 @@ class VehicleVariantExpander(QFrame):
             btn = QPushButton(label)
             btn.setFont(font(12, "bold"))
             btn.setFixedHeight(32)
+            btn.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
+            btn.setMinimumWidth(0)
             btn.setCursor(Qt.PointingHandCursor)
             btn.setStyleSheet(self._pill_style())
             btn.clicked.connect(
@@ -184,11 +200,16 @@ class VehicleVariantExpander(QFrame):
 
 
     def _apply_header_style(self, hover: bool):
+        bottom = "0px" if self._expanded else "8px"
         self._header.setStyleSheet(f"""
             QFrame {{
                 background:{COLORS['frame_bg']};
                 border-radius:8px;
                 border:1px solid {COLORS['border']};
+            }}
+            QFrame#variantHeader {{
+                border-bottom-left-radius:{bottom};
+                border-bottom-right-radius:{bottom};
             }}
             QFrame:hover {{
                 border-color:{COLORS['accent']};
@@ -217,6 +238,7 @@ class VehicleVariantExpander(QFrame):
         print(f"[DEBUG] VehicleVariantExpander._toggle: expanded={not self._expanded}")
         self._expanded = not self._expanded
         self._arrow.setText("▼" if self._expanded else "▶")
+        self._apply_header_style(False)
         self._panel.setVisible(self._expanded)
 
     def _on_pill(self, suffix: str, label: str):

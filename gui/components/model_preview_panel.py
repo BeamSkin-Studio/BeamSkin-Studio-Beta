@@ -5,14 +5,17 @@ import inspect
 import json
 import numpy as np
 import os
+import time
 from typing import Callable
 
-from PySide6.QtCore import QSize, Qt, QThread, QTimer, Signal
+from PySide6.QtCore import QEasingCurve, QPropertyAnimation, QSize, Qt, QThread, QTimer, Signal
 from PySide6.QtCore import QEvent
-from PySide6.QtGui import QColor, QImage, QKeySequence, QShortcut
+from PySide6.QtGui import (QColor, QFontMetrics, QImage, QKeySequence, QPainter, QPainterPath,
+                           QPixmap, QShortcut)
 from PySide6.QtWidgets import QColorDialog
 from PySide6.QtWidgets import (
     QApplication,
+    QButtonGroup,
     QCheckBox,
     QComboBox,
     QDialog,
@@ -20,17 +23,16 @@ from PySide6.QtWidgets import (
     QFrame,
     QGridLayout,
     QHBoxLayout,
-    QInputDialog,
     QLabel,
     QLineEdit,
     QListWidget,
     QListWidgetItem,
     QMainWindow,
-    QMessageBox,
     QProgressBar,
     QPushButton,
     QScrollArea,
     QSizePolicy,
+    QSlider,
     QSplitter,
     QStackedLayout,
     QVBoxLayout,
@@ -38,15 +40,32 @@ from PySide6.QtWidgets import (
 )
 
 from core.model_preview import store
-from core.exterior_parts import has_exterior_part_name
 from core.model_preview.dae_geometry import DaeParseError, PreviewModel
+from core.model_preview.group_visibility import auto_visible_group_names
+from core.model_preview.mesh_matching import match_mesh_names
 from core.model_preview.sources import PreviewSource, load_source
 from core.model_preview.preview_jobs import PreviewJobs, sources_job, surface_job, texture_job
 from core.model_preview import renderers
+from core.model_preview import environment as env_mod
 from core.model_preview import exporter_mod
 from core.model_preview import material as material_mod
 from gui.theme import COLORS, font
 from gui.components.exporter_mod_dialog import exporter_gate, run_exporter_dialog
+from gui.components.dialog_kit import DialogShell, kind_badge
+from gui.components import showcase as showcase_mod
+from gui.widgets import ElidedLabel, notify
+from gui.confirmation_dialog import askyesno, showinfo, showwarning
+from gui.components.panel_kit import (
+    CardFrame as _CardFrame,
+    ConfigRow as _ConfigRow,
+    StatusLabel as _StatusLabel,
+    WrapLabel as _WrapLabel,
+    car_display_name as _car_display_name,
+    card as _card,
+    panel_stylesheet,
+    rounded as _rounded,
+    segmented as _segmented,
+)
 
 try:
     from core.localization import t
@@ -62,34 +81,7 @@ except ImportError:
 def _t(key: str, default: str, **kw) -> str:
     return t(key, default=default, **kw)
 
-class _WrapLabel(QLabel):
-
-    def __init__(self, text: str = "", parent=None):
-        super().__init__(parent)
-        self.setWordWrap(True)
-        self.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
-        self.setText(text)
-
-    def setText(self, text: str):
-        super().setText(
-            text.replace("/", "/\u200b").replace("\\", "\\\u200b").replace("_", "_\u200b")
-        )
-
-    def setHtml(self, html: str):
-        QLabel.setText(self, html)
-
-    def minimumSizeHint(self):
-        return QSize(0, super().minimumSizeHint().height())
-
-
-_EXCLUDE_TOKENS = (
-    "shadow", "collision", "colmesh", "hitbox", "_lod", "lod_", "lowpoly",
-    "bounds", "helper", "debris", "dummy", "mechanicals", "piano", 
-    "interior", "seat", "dash", "steering", "suspension", "exhaust",
-)
-
-
-_AUTO_RULES = 5
+_AUTO_RULES = 9
 
 _DEFAULT_UV_SET = 1
 
@@ -141,10 +133,90 @@ def _lacks_skin_uv(group) -> bool:
 _FAMILY_SKIP = ("transparent", "black_hole", "glass", "screen", "light")
 
 
+_OVERRIDE_FIELDS = {
+    "metallicFactor": "metallic",
+    "roughnessFactor": "roughness",
+    "clearCoatFactor": "clear_coat",
+    "clearCoatRoughnessFactor": "clear_coat_roughness",
+}
+
+
+def _describe_error(exc) -> str:
+    from core.user_errors import describe
+    return describe(exc)
+
+
+def _describe_error_text(text) -> str:
+    from core.user_errors import describe_text
+    return describe_text(text)
+
+
+def _model_error(exc) -> str:
+    from core.user_errors import describe
+    if type(exc).__name__ == "DaeParseError":
+        return describe(exc)
+    if isinstance(exc, ValueError) and str(exc).strip():
+        return str(exc).strip().rstrip(".") + "."
+    return "The model couldn\u2019t be loaded. " + describe(exc)
+
+
+def _stack_files(layers) -> list:
+    from core.model_preview.layer_stack import stack_files
+    try:
+        return stack_files(layers)
+    except Exception:
+        return []
+
+
+def _templates_with_overrides(templates: dict, props: dict) -> dict:
+    if not templates or not props:
+        return templates
+    from dataclasses import fields, replace as dc_replace
+    from core.model_preview import bng_material as bm
+    defaults = {f.name: f.default for f in fields(bm.Layer)}
+    by_key: dict = {}
+    for name, stages in props.items():
+        if not isinstance(stages, dict):
+            continue
+        parts = str(name).split(".")
+        key = (".".join(parts[:-2]) if len(parts) >= 3 else str(name)).casefold()
+        by_key[key] = stages
+    out = dict(templates)
+    for key, loaded in templates.items():
+        stages = by_key.get(key)
+        material = getattr(loaded, "material", None)
+        if not stages or material is None:
+            continue
+        layers = list(material.layers)
+        changed = False
+        for stage, values in stages.items():
+            try:
+                index = int(str(stage).rsplit("_", 1)[-1])
+            except ValueError:
+                continue
+            if not (0 <= index < len(layers)) or not isinstance(values, dict):
+                continue
+            updates = {}
+            for prop, value in values.items():
+                attr = _OVERRIDE_FIELDS.get(prop)
+                if attr is None:
+                    continue
+                updates[attr] = defaults[attr] if value is None else float(value)
+            if updates:
+                layers[index] = dc_replace(layers[index], **updates)
+                changed = True
+        if changed:
+            out[key] = dc_replace(loaded, material=dc_replace(material, layers=layers))
+    return out
+
+
 def _takes_skin(model, group) -> bool:
     if model is None or model.skin_materials is None or _lacks_skin_uv(group):
         return False
     key = group.material.casefold()
+    template = getattr(model, "template_skin_bases", None)
+    if template:
+        return key in template
     if key in model.skin_materials:
         return True
     if _is_glass(group.name) or _is_plain(group.name) or any(t in key for t in _FAMILY_SKIP):
@@ -153,16 +225,7 @@ def _takes_skin(model, group) -> bool:
 
 
 def _auto_names(model) -> set[str]:
-    def ok(g) -> bool:
-        low = f"{g.name} {g.node}".lower()
-        return (
-            g.has_uv
-            and has_exterior_part_name(g.node or g.name)
-            and not any(tok in low for tok in _EXCLUDE_TOKENS)
-        )
-
-    candidates = [g for g in model.groups if ok(g)]
-    return {g.name for g in candidates}
+    return auto_visible_group_names(model.groups)
 
 
 class _NullViewport:
@@ -217,60 +280,83 @@ class _LoadWorker(QThread):
 
     def __init__(self, token: int, source: PreviewSource, uv_set: int = 0,
                  chosen_parts: dict | None = None, mesh_names=None, variant: str = "",
-                 parent=None):
+                 parent=None, game_placements=None, config_entry=None):
         super().__init__(parent)
+        self._config_entry = config_entry
         self._token = token
         self._source = source
         self._uv_set = uv_set
         self._chosen_parts = dict(chosen_parts or {})
-        self._mesh_names = frozenset(mesh_names or ())
+        self._mesh_names = None if mesh_names is None else frozenset(mesh_names)
         self._variant = variant
+        self._game_placements = game_placements
 
     def run(self):
         try:
+            source = self._source
+            if self._config_entry is not None:
+                import dataclasses
+                from core.model_preview import configs as configs_mod
+                chosen = configs_mod.read_config(self._config_entry)
+                if chosen is None:
+                    raise ValueError(f"Could not read {self._config_entry.stem}.pc")
+                self._chosen_parts = chosen
+                self._mesh_names = None
+                self._game_placements = None
+                roots = tuple(dict.fromkeys(
+                    tuple(source.extra_roots) + configs_mod.roots_for(self._config_entry)))
+                source = dataclasses.replace(source, extra_roots=roots)
             model = load_source(
-                self._source, self._uv_set, self._chosen_parts, self._mesh_names, self._variant)
+                source,
+                self._uv_set,
+                self._chosen_parts,
+                self._mesh_names,
+                self._variant,
+                game_placements=self._game_placements,
+            )
             self.done.emit(self._token, model, "")
         except (DaeParseError, ValueError, OSError) as e:
-            self.done.emit(self._token, None, str(e))
+            print(f"[WARNING] model preview: model load failed: {type(e).__name__}: {e}")
+            self.done.emit(self._token, None, _model_error(e))
         except Exception as e:
-            self.done.emit(self._token, None, f"{type(e).__name__}: {e}")
+            import traceback
+            traceback.print_exc()
+            self.done.emit(self._token, None, _model_error(e))
 
 
-class _ThemedDialog(QDialog):
+class _ThemedDialog(DialogShell):
 
     def __init__(self, parent, title: str, heading: str, accept_text: str, danger: bool = False):
-        super().__init__(parent)
+        super().__init__(parent, title, 420, header=False, body_margins=(24, 22, 24, 20),
+                         accent=COLORS.get("error") if danger else None)
         self.setObjectName("mpv_dialog")
         self.setWindowTitle(title)
-        self.setModal(True)
-        self.setMinimumWidth(400)
         if parent is not None:
             self.setWindowIcon(parent.windowIcon())
 
-        self.root = QVBoxLayout(self)
-        self.root.setContentsMargins(22, 20, 22, 18)
-        self.root.setSpacing(10)
-
+        shell = self.body
+        top = QHBoxLayout()
+        top.setSpacing(16)
+        top.addWidget(kind_badge("danger" if danger else "question"), 0, Qt.AlignTop)
+        col = QVBoxLayout()
+        col.setSpacing(8)
         self.heading = QLabel(heading)
         self.heading.setObjectName("mpv_dlg_heading")
         self.heading.setWordWrap(True)
-        self.root.addWidget(self.heading)
+        col.addWidget(self.heading)
 
         self.body = QVBoxLayout()
         self.body.setSpacing(8)
-        self.root.addLayout(self.body)
+        col.addLayout(self.body)
 
         self.hint = QLabel("")
         self.hint.setObjectName("mpv_dlg_hint")
         self.hint.setWordWrap(True)
         self.hint.hide()
-        self.root.addWidget(self.hint)
+        col.addWidget(self.hint)
+        top.addLayout(col, 1)
+        shell.addLayout(top)
 
-        self.root.addSpacing(6)
-        row = QHBoxLayout()
-        row.setSpacing(10)
-        row.addStretch(1)
         self.cancel_btn = QPushButton("Cancel")
         self.cancel_btn.setObjectName("mpv_dlg_cancel")
         self.cancel_btn.setCursor(Qt.PointingHandCursor)
@@ -281,11 +367,15 @@ class _ThemedDialog(QDialog):
         self.ok_btn.setCursor(Qt.PointingHandCursor)
         self.ok_btn.setDefault(True)
         self.ok_btn.clicked.connect(self.accept)
+        self.footer.addStretch(1)
         for b in (self.cancel_btn, self.ok_btn):
-            b.setMinimumSize(96, 34)
-            row.addWidget(b)
-        self.root.addLayout(row)
+            b.setMinimumSize(110, 38)
+            self.footer.addWidget(b)
+        shell.addSpacing(6)
+        shell.addLayout(self.footer)
         self._restyle()
+        if danger:
+            self.cancel_btn.setFocus()
 
     def set_hint(self, text: str, warn: bool = False):
         self.hint.setProperty("warn", "true" if warn else "false")
@@ -298,11 +388,11 @@ class _ThemedDialog(QDialog):
         c = COLORS
         accent = c.get("accent", "#ff6a00")
         border = c.get("border", "#3a3a42")
-        self.setStyleSheet(f"""
-            QDialog#mpv_dialog {{ background:{c.get('card_bg', '#26262c')}; }}
+        self._footer_host.setStyleSheet(f"""
+            QWidget {{ background:transparent; }}
             QLabel {{ color:{c.get('text', '#ffffff')}; background:transparent; }}
-            QLabel#mpv_dlg_heading {{ font-size:14px; font-weight:bold; }}
-            QLabel#mpv_dlg_hint {{ color:{c.get('text_secondary', '#a0a0a8')}; font-size:11px; }}
+            QLabel#mpv_dlg_heading {{ font-size:15px; font-weight:bold; }}
+            QLabel#mpv_dlg_hint {{ color:{c.get('text_secondary', '#a0a0a8')}; font-size:12px; }}
             QLabel#mpv_dlg_hint[warn="true"] {{ color:{accent}; }}
             QLabel[muted="true"] {{ color:{c.get('text_secondary', '#a0a0a8')}; font-size:11px; }}
             QLineEdit {{
@@ -397,6 +487,9 @@ class ModelPreviewPanel(QWidget):
         self._sources: list[PreviewSource] = []
         self._active_source: PreviewSource | None = None
         self._beamng_mesh_names: frozenset[str] | None = None
+        self._beamng_chosen_parts: dict[str, str] | None = None
+        self._beamng_game_placements = None
+        self._beamng_game_placements = None
         self._beamng_export_path = ""
         self._beamng_export_model = ""
         self._beamng_part_count = 0
@@ -415,8 +508,20 @@ class ModelPreviewPanel(QWidget):
         self._cur_material = None
         self._cur_variant_material = None
         self._surface_materials: dict = {}
+        self._layered_materials: dict = {}
+        self._layered_loaded = False
+        self._env_id = env_mod.get_preference()
         self._stage: dict | None = None
+        self._custom_layers: list = []
+        self._layer_images: dict = {}
+        self._layers_sig = None
+        self._stack_mode = False
         self._stage_resolve = None
+        self._window_layers: list = []
+        self._win_busy = False
+        self._win_sig = None
+        self._win_model = None
+        self._window_image_cache: dict = {}
         self._stage_uv_flag = None
         self._material_cache: tuple | None = None
         self.viewport3d = _NullViewport()
@@ -461,10 +566,17 @@ class ModelPreviewPanel(QWidget):
 
         self._splitter = QSplitter(Qt.Horizontal)
         self._splitter.setChildrenCollapsible(False)
-        self._splitter.setHandleWidth(10)
+        self._splitter.setHandleWidth(12)
         root.addWidget(self._splitter)
 
+        view_card = QFrame()
+        view_card.setObjectName("mpv_view_card")
+        view_lay = QVBoxLayout(view_card)
+        view_lay.setContentsMargins(1, 1, 1, 0)
+        view_lay.setSpacing(0)
+
         self._viewport_host = QWidget()
+        self._viewport_host.setObjectName("mpv_view_host")
         self._viewport_host.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
         self._viewport_stack = QStackedLayout(self._viewport_host)
         self._viewport_stack.setStackingMode(QStackedLayout.StackAll)
@@ -474,6 +586,31 @@ class ModelPreviewPanel(QWidget):
         self._loading_hide_timer = QTimer(self)
         self._loading_hide_timer.setSingleShot(True)
         self._loading_hide_timer.timeout.connect(self._finish_loading)
+        view_lay.addWidget(self._viewport_host, 1)
+
+        status_bar = QFrame()
+        status_bar.setObjectName("mpv_status_bar")
+        status_bar.setFixedHeight(30)
+        sb = QHBoxLayout(status_bar)
+        sb.setContentsMargins(12, 0, 12, 0)
+        sb.setSpacing(12)
+        self.status = _StatusLabel("")
+        self.status.setProperty("muted", True)
+        self.status.setAlignment(Qt.AlignLeft | Qt.AlignVCenter)
+        sb.addWidget(self.status, 1)
+        self.renderer_label = QLabel("")
+        self.renderer_label.setProperty("muted", True)
+        self.renderer_label.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
+        self.renderer_label.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Preferred)
+        sb.addWidget(self.renderer_label)
+        self.sidebar_btn = QPushButton("")
+        self.sidebar_btn.setObjectName("mpv_link_btn")
+        self.sidebar_btn.setCursor(Qt.PointingHandCursor)
+        self.sidebar_btn.setFixedHeight(24)
+        self.sidebar_btn.clicked.connect(lambda: self.set_sidebar_open(not self._sidebar_open))
+        sb.addWidget(self.sidebar_btn)
+        view_lay.addWidget(status_bar)
+
         self._badge = QFrame(self)
         self._badge.setObjectName("mpv_texture_status")
         self._badge.setAttribute(Qt.WA_TransparentForMouseEvents, True)
@@ -515,85 +652,122 @@ class ModelPreviewPanel(QWidget):
             "QFrame#mpv_busy_overlay { background:rgba(16, 16, 18, 155); }"
         )
         self._interaction_overlay.hide()
-        self._splitter.addWidget(self._viewport_host)
+        self._splitter.addWidget(view_card)
 
         side_scroll = QScrollArea()
+        side_scroll.setObjectName("mpv_side_scroll")
         side_scroll.setWidgetResizable(True)
         side_scroll.setFrameShape(QFrame.NoFrame)
         side_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
-        side_scroll.setMinimumWidth(320)
+        side_scroll.setMinimumWidth(340)
         side_scroll.setMaximumWidth(self.SIDEBAR_MAX_WIDTH)
         side_host = QWidget()
         side_host.setObjectName("mpv_side")
         side = QVBoxLayout(side_host)
-        side.setContentsMargins(0, 0, 6, 0)
-        side.setSpacing(8)
+        side.setContentsMargins(0, 0, 8, 0)
+        side.setSpacing(10)
         side_scroll.setWidget(side_host)
         self._splitter.addWidget(side_scroll)
         self._splitter.setStretchFactor(0, 1)
         self._splitter.setStretchFactor(1, 0)
         self._splitter.setSizes([10000, self.SIDEBAR_WIDTH])
+        self._side_scroll = side_scroll
+        self._side_width = 0
+        self._side_anim = QPropertyAnimation(side_scroll, b"maximumWidth", self)
+        self._side_anim.setDuration(220)
+        self._side_anim.setEasingCurve(QEasingCurve.OutCubic)
+        self._side_anim.finished.connect(self._sidebar_anim_done)
+        self._sidebar_open = True
+        if store.get_option("preview_sidebar_hidden", False):
+            self.set_sidebar_open(False, animate=False)
+        else:
+            self._update_sidebar_btn()
 
-        self.h_model = self._heading("Model")
-        side.addWidget(self.h_model)
+        self._mode = store.get_option("preview_mode", "configs")
+        if self._mode not in ("configs", "legacy"):
+            self._mode = "configs"
+        mode_track, self._mode_group, (self.mode_configs_btn, self.mode_legacy_btn) = _segmented(
+            [_t("model_preview.mode_configs", "Configurations"),
+             _t("model_preview.mode_legacy", "Legacy (mesh list)")], height=34)
+        self.mode_configs_btn.setToolTip(_t(
+            "model_preview.mode_configs_tip",
+            "Load the car the way the game builds it from a configuration: vanilla configs,\n"
+            "configs from your mods and the ones you saved in the game."))
+        self.mode_legacy_btn.setToolTip(_t(
+            "model_preview.mode_legacy_tip",
+            "The older mode: the default config's parts, with every mesh of the model listed\n"
+            "so you can show or hide them, save presets and load BeamNG live-parts exports."))
+        (self.mode_configs_btn if self._mode == "configs" else self.mode_legacy_btn).setChecked(True)
+        self._mode_group.idClicked.connect(self._on_mode_clicked)
+        side.addWidget(mode_track)
 
+        self.config_card, cfg, self.h_configs = _card(_t("model_preview.configurations", "Configuration"))
+        self.config_reload_btn = QPushButton("⟳")
+        self.config_reload_btn.setObjectName("mpv_icon_btn")
+        self.config_reload_btn.setCursor(Qt.PointingHandCursor)
+        self.config_reload_btn.setFixedSize(26, 22)
+        self.config_reload_btn.setToolTip(_t("model_preview.reload_configs",
+                                             "Read the configuration list again (after saving one in the game)"))
+        self.config_reload_btn.clicked.connect(lambda: self._submit_configs_job(force=True))
+        self.config_card.header_row.addWidget(self.config_reload_btn)
+
+        self.config_search = QLineEdit()
+        self.config_search.setPlaceholderText(_t("model_preview.search_configs", "🔍  Search configurations…"))
+        self.config_search.setClearButtonEnabled(True)
+        self.config_search.textChanged.connect(lambda _t_: self._filter_configs())
+        cfg.addWidget(self.config_search)
+
+        filt_track, self._origin_group, origin_btns = _segmented(
+            [_t("model_preview.origin_all", "All"), _t("model_preview.origin_vanilla", "Vanilla"),
+             _t("model_preview.origin_mods", "Mods"), _t("model_preview.origin_custom", "Custom")],
+            height=28, small=True)
+        self._origin_btns = origin_btns
+        origin_btns[0].setChecked(True)
+        self._origin_group.idClicked.connect(lambda _i: self._filter_configs())
+        cfg.addWidget(filt_track)
+
+        self.config_list = QListWidget()
+        self.config_list.setObjectName("mpv_config_list")
+        self.config_list.setMinimumHeight(220)
+        self.config_list.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self.config_list.setVerticalScrollMode(QListWidget.ScrollPerPixel)
+        self.config_list.setSpacing(2)
+        self.config_list.setSelectionMode(QListWidget.SingleSelection)
+        self.config_list.itemClicked.connect(self._on_config_clicked)
+        self.config_list.itemActivated.connect(self._on_config_clicked)
+        cfg.addWidget(self.config_list, 1)
+
+        self.config_info = _WrapLabel("")
+        self.config_info.setProperty("muted", True)
+        cfg.addWidget(self.config_info)
+        side.addWidget(self.config_card, 3)
+
+        self.model_card, mdl, self.h_model = _card(_t("model_preview.model", "Model"))
         self.model_combo = QComboBox()
         self.model_combo.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
         self.model_combo.setMinimumContentsLength(8)
         self.model_combo.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Fixed)
         self.model_combo.setMinimumWidth(0)
         self.model_combo.currentIndexChanged.connect(self._on_model_changed)
-        side.addWidget(self.model_combo)
-
+        mdl.addWidget(self.model_combo)
         self.model_label = _WrapLabel("")
         self.model_label.setProperty("muted", True)
-        side.addWidget(self.model_label)
+        mdl.addWidget(self.model_label)
+        side.addWidget(self.model_card)
 
-        self.uv_combo = QComboBox()
-        self.uv_combo.addItems(["UV set 1", "UV set 2"])
-        self.uv_combo.setVisible(False)
-        self.uv_combo.currentIndexChanged.connect(self._on_uv_changed)
-        side.addWidget(self.uv_combo)
-
-        self.h_texture = self._heading("Texture")
-        side.addWidget(self.h_texture)
-
+        self.texture_card, tex, self.h_texture = _card(_t("model_preview.skin_texture", "Skin texture"))
         self.texture_combo = QComboBox()
         self.texture_combo.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
         self.texture_combo.setMinimumContentsLength(8)
         self.texture_combo.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Fixed)
         self.texture_combo.setMinimumWidth(0)
         self.texture_combo.currentIndexChanged.connect(self._apply_texture)
-        side.addWidget(self.texture_combo)
+        tex.addWidget(self.texture_combo)
 
-        self.texture_empty = _WrapLabel("No skin texture selected yet.")
+        self.texture_empty = _WrapLabel(_t("model_preview.no_texture",
+                                           "No skin texture selected yet. The car shows its stock look."))
         self.texture_empty.setProperty("muted", True)
-        side.addWidget(self.texture_empty)
-
-        self.full_res_check = QCheckBox("Full resolution textures")
-        self.full_res_check.setToolTip(
-            "Use the texture at its native size (up to 8192 px) instead of 2048 px.\n"
-            "Sharper, but slower to load and uses more video memory."
-        )
-        self.full_res_check.setChecked(bool(store.get_option("full_res_textures", False)))
-        self.full_res_check.toggled.connect(self._on_full_res_toggled)
-        side.addWidget(self.full_res_check)
-
-        self.refresh_btn = QPushButton("Refresh textures")
-        self.refresh_btn.setToolTip("Reload the skin textures from disk and redraw the model")
-        self.refresh_btn.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Fixed)
-        self.refresh_btn.setMinimumWidth(0)
-        self.refresh_btn.clicked.connect(lambda: self._reload_textures())
-        side.addWidget(self.refresh_btn)
-
-        self.auto_refresh_check = QCheckBox("Auto-refresh when texture files change")
-        self.auto_refresh_check.setToolTip(
-            "Checks the texture files about once a second and redraws the model\n"
-            "as soon as one of them has been saved or replaced.")
-        self.auto_refresh_check.setChecked(bool(store.get_option("auto_refresh_textures", True)))
-        self.auto_refresh_check.toggled.connect(
-            lambda on: store.set_option("auto_refresh_textures", bool(on)))
-        side.addWidget(self.auto_refresh_check)
+        tex.addWidget(self.texture_empty)
 
         self._paint_colors = [QColor.fromRgbF(*c) for c in material_mod.DEFAULT_PAINTS]
         self.paint_row = QWidget()
@@ -606,16 +780,138 @@ class ModelPreviewPanel(QWidget):
             b.setToolTip("Pick the colour BeamNG would use for this paint slot on the colorable skin")
             b.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Fixed)
             b.setMinimumWidth(0)
+            b.setCursor(Qt.PointingHandCursor)
             b.clicked.connect(lambda _=False, i=i: self._pick_paint(i))
             paint_lay.addWidget(b)
             self.paint_btns.append(b)
         self.paint_row.setVisible(False)
-        side.addWidget(self.paint_row)
+        tex.addWidget(self.paint_row)
         self._style_paint_buttons()
 
-        self.parts_label = self._heading("Visible parts")
-        side.addWidget(self.parts_label)
+        self.full_res_check = QCheckBox(_t("model_preview.full_res", "Full resolution textures"))
+        self.full_res_check.setToolTip(
+            "Use the texture at its native size (up to 8192 px) instead of 2048 px.\n"
+            "Sharper, but slower to load and uses more video memory."
+        )
+        self.full_res_check.setChecked(bool(store.get_option("full_res_textures", False)))
+        self.full_res_check.toggled.connect(self._on_full_res_toggled)
+        tex.addWidget(self.full_res_check)
 
+        self.auto_refresh_check = QCheckBox(_t("model_preview.auto_refresh", "Auto-refresh when files change"))
+        self.auto_refresh_check.setToolTip(
+            "Checks the texture files about once a second and redraws the model\n"
+            "as soon as one of them has been saved or replaced.")
+        self.auto_refresh_check.setChecked(bool(store.get_option("auto_refresh_textures", True)))
+        self.auto_refresh_check.toggled.connect(
+            lambda on: store.set_option("auto_refresh_textures", bool(on)))
+        refresh_row = QHBoxLayout()
+        refresh_row.setSpacing(8)
+        refresh_row.addWidget(self.auto_refresh_check, 1)
+        self.refresh_btn = QPushButton(_t("model_preview.refresh", "Refresh"))
+        self.refresh_btn.setToolTip("Reload the skin textures from disk and redraw the model")
+        self.refresh_btn.setCursor(Qt.PointingHandCursor)
+        self.refresh_btn.clicked.connect(lambda: self._reload_textures())
+        refresh_row.addWidget(self.refresh_btn)
+        tex.addLayout(refresh_row)
+        side.addWidget(self.texture_card)
+
+        self.view_card, vw, self.h_view = _card(_t("model_preview.view", "View"))
+        view_row = QHBoxLayout()
+        view_row.setSpacing(6)
+        self.env_combo = QComboBox()
+        self.env_combo.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Fixed)
+        self.env_combo.setMinimumWidth(0)
+        self.env_combo.setToolTip(
+            "Lighting: the environment the car is lit by, read from the game's own level cubemaps.\n"
+            "Showroom is the vehicle-select look; Garage is the garage level.")
+        for env_id, (label, _level) in env_mod.ENVIRONMENTS.items():
+            self.env_combo.addItem(label, env_id)
+        idx = self.env_combo.findData(self._env_id)
+        self.env_combo.setCurrentIndex(max(0, idx))
+        self.env_combo.currentIndexChanged.connect(self._on_env_changed)
+        self.env_combo.setVisible(False)
+        self.env_row = self.env_combo
+        view_row.addWidget(self.env_combo, 3)
+        self.uv_combo = QComboBox()
+        self.uv_combo.addItems(["UV set 1", "UV set 2"])
+        self.uv_combo.setVisible(False)
+        self.uv_combo.setToolTip("UV set the skin is laid out on (BeamNG skins use UV set 2)")
+        self.uv_combo.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Fixed)
+        self.uv_combo.setMinimumWidth(0)
+        self.uv_combo.currentIndexChanged.connect(self._on_uv_changed)
+        view_row.addWidget(self.uv_combo, 2)
+        self.view_btn = QPushButton(_t("model_preview.reset_view", "Reset view"))
+        self.view_btn.setCursor(Qt.PointingHandCursor)
+        self.view_btn.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Fixed)
+        self.view_btn.setMinimumWidth(0)
+        self.view_btn.clicked.connect(lambda: self.viewport3d and self.viewport3d.reset_view())
+        view_row.addWidget(self.view_btn, 2)
+        vw.addLayout(view_row)
+
+        self.exposure_row = QFrame()
+        self.exposure_row.setObjectName("mpv_field")
+        self.exposure_row.setAttribute(Qt.WA_StyledBackground, True)
+        exl = QHBoxLayout(self.exposure_row)
+        exl.setContentsMargins(10, 3, 4, 3)
+        exl.setSpacing(8)
+        ex_lbl = QLabel(_t("model_preview.exposure", "Exposure"))
+        exl.addWidget(ex_lbl)
+        self.auto_exposure_check = QPushButton(_t("model_preview.auto_exposure_short", "Auto"))
+        self.auto_exposure_check.setCheckable(True)
+        self.auto_exposure_check.setProperty("seg", True)
+        self.auto_exposure_check.setProperty("segsmall", True)
+        self.auto_exposure_check.setCursor(Qt.PointingHandCursor)
+        self.auto_exposure_check.setFixedHeight(24)
+        self.auto_exposure_check.setToolTip(
+            "On: the brightness adapts to the car and the lighting, like the game's eye adaptation.\n"
+            "Off: the brightness is locked; set it with the slider.")
+        self.auto_exposure_check.setChecked(bool(store.get_option("preview_auto_exposure", True)))
+        exl.addWidget(self.auto_exposure_check)
+        self.exposure_slider = QSlider(Qt.Horizontal)
+        self.exposure_slider.setRange(-40, 40)
+        self.exposure_slider.setPageStep(5)
+        try:
+            ev = float(store.get_option("preview_exposure_ev", 0.0))
+        except (TypeError, ValueError):
+            ev = 0.0
+        self.exposure_slider.setValue(int(round(max(-4.0, min(4.0, ev)) * 10)))
+        self.exposure_slider.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Fixed)
+        self.exposure_slider.setMinimumWidth(0)
+        self.exposure_slider.setCursor(Qt.PointingHandCursor)
+        exl.addWidget(self.exposure_slider, 1)
+        self.exposure_value = QLabel("")
+        self.exposure_value.setObjectName("mpv_field_value")
+        self.exposure_value.setMinimumWidth(QFontMetrics(font(9)).horizontalAdvance("+0.0 EV") + 6)
+        self.exposure_value.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
+        exl.addWidget(self.exposure_value)
+        self.exposure_reset_btn = QPushButton("↺")
+        self.exposure_reset_btn.setObjectName("mpv_icon_btn")
+        self.exposure_reset_btn.setToolTip("Reset the exposure to 0 EV")
+        self.exposure_reset_btn.setCursor(Qt.PointingHandCursor)
+        self.exposure_reset_btn.setFixedSize(24, 24)
+        self.exposure_reset_btn.clicked.connect(lambda: self.exposure_slider.setValue(0))
+        exl.addWidget(self.exposure_reset_btn)
+        self.auto_exposure_check.toggled.connect(self._on_exposure_changed)
+        self.exposure_slider.valueChanged.connect(self._on_exposure_changed)
+        self.exposure_row.setVisible(False)
+        vw.addWidget(self.exposure_row)
+        self._update_exposure_label()
+        side.addWidget(self.view_card)
+
+        self._build_showcase_card(side)
+
+        self.parts_card, prt, self.parts_label = _card(_t("model_preview.parts", "Visible parts"))
+        self.parts_toggle_btn = QPushButton("")
+        self.parts_toggle_btn.setObjectName("mpv_link_btn")
+        self.parts_toggle_btn.setCursor(Qt.PointingHandCursor)
+        self.parts_toggle_btn.clicked.connect(self._toggle_parts)
+        self.parts_card.header_row.addWidget(self.parts_toggle_btn)
+        self._parts_open = bool(store.get_option("config_parts_open", False))
+
+        self.parts_body = QWidget()
+        pb = QVBoxLayout(self.parts_body)
+        pb.setContentsMargins(0, 0, 0, 0)
+        pb.setSpacing(8)
         grid = QGridLayout()
         grid.setHorizontalSpacing(6)
         grid.setVerticalSpacing(6)
@@ -625,46 +921,48 @@ class ModelPreviewPanel(QWidget):
         self.none_btn.setToolTip("Hide every part (only the ones matching the search, if one is active)")
         self.auto_btn = QPushButton("Auto")
         self.auto_btn.setToolTip(
-            "Select named exterior parts with UVs and drop any loaded BeamNG parts "
-            "(press Save selection to keep it)"
+            "Show active configuration meshes, including frame and interior; hide helper and LOD meshes."
         )
-        self.view_btn = QPushButton("Reset view")
-        for i, b in enumerate((self.all_btn, self.none_btn, self.auto_btn, self.view_btn)):
+        for i, b in enumerate((self.all_btn, self.none_btn, self.auto_btn)):
             b.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Fixed)
             b.setMinimumWidth(0)
-            grid.addWidget(b, i // 2, i % 2)
-        grid.setColumnStretch(0, 1)
-        grid.setColumnStretch(1, 1)
+            b.setCursor(Qt.PointingHandCursor)
+            grid.addWidget(b, 0, i)
         self.load_beamng_parts_btn = QPushButton(_t("uv_exporter.load_parts", "Load BeamNG parts…"))
         self.load_beamng_parts_btn.setToolTip(
             "Use the live mesh names exported by the BeamSkin Studio BeamNG UI app"
         )
         self.load_beamng_parts_btn.clicked.connect(self._load_beamng_parts)
-        self.load_beamng_parts_btn.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Fixed)
-        self.load_beamng_parts_btn.setMinimumWidth(0)
-        grid.addWidget(self.load_beamng_parts_btn, 2, 0, 1, 2)
         self.exporter_setup_btn = QPushButton(_t("model_preview.btn_exporter_setup", "Exporter mod setup…"))
         self.exporter_setup_btn.setToolTip(_t(
             "model_preview.btn_exporter_setup_tip",
             "Install or update the BeamNG exporter mod and see how to use it",
         ))
         self.exporter_setup_btn.clicked.connect(self._exporter_setup)
-        self.exporter_setup_btn.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Fixed)
-        self.exporter_setup_btn.setMinimumWidth(0)
-        grid.addWidget(self.exporter_setup_btn, 3, 0, 1, 2)
-        side.addLayout(grid)
+        for col, b in enumerate((self.load_beamng_parts_btn, self.exporter_setup_btn)):
+            b.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Fixed)
+            b.setMinimumWidth(0)
+            b.setCursor(Qt.PointingHandCursor)
+        grid.addWidget(self.load_beamng_parts_btn, 1, 0, 1, 3)
+        grid.addWidget(self.exporter_setup_btn, 2, 0, 1, 3)
+        for col in range(3):
+            grid.setColumnStretch(col, 1)
+        pb.addLayout(grid)
         self.beamng_parts_status = _WrapLabel("")
         self.beamng_parts_status.setProperty("muted", True)
         self.beamng_parts_status.setVisible(False)
-        side.addWidget(self.beamng_parts_status)
+        pb.addWidget(self.beamng_parts_status)
         self.all_btn.clicked.connect(lambda: self._set_all(True))
         self.none_btn.clicked.connect(lambda: self._set_all(False))
         self.auto_btn.clicked.connect(self._reset_to_auto)
-        self.view_btn.clicked.connect(lambda: self.viewport3d and self.viewport3d.reset_view())
 
-        self.h_presets = self._heading("Presets")
-        side.addWidget(self.h_presets)
-
+        self.presets_box = QWidget()
+        prl = QVBoxLayout(self.presets_box)
+        prl.setContentsMargins(0, 4, 0, 0)
+        prl.setSpacing(6)
+        self.h_presets = QLabel(_t("model_preview.presets", "Presets"))
+        self.h_presets.setProperty("muted", True)
+        prl.addWidget(self.h_presets)
         self.preset_combo = QComboBox()
         self.preset_combo.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
         self.preset_combo.setMinimumContentsLength(8)
@@ -673,8 +971,7 @@ class ModelPreviewPanel(QWidget):
         self.preset_combo.setToolTip("Saved part selections for this model")
         self.preset_combo.currentIndexChanged.connect(self._update_preset_buttons)
         self.preset_combo.activated.connect(lambda _i: self._load_preset())
-        side.addWidget(self.preset_combo)
-
+        prl.addWidget(self.preset_combo)
         preset_row = QHBoxLayout()
         preset_row.setSpacing(6)
         self.preset_load_btn = QPushButton("Load")
@@ -683,19 +980,20 @@ class ModelPreviewPanel(QWidget):
         self.preset_save_btn.setToolTip("Save the parts that are checked now as a named preset.\n"
                                         "Use an existing name to overwrite that preset.")
         self.preset_del_btn = QPushButton("Delete")
+        self.preset_del_btn.setObjectName("mpv_danger_ghost")
         self.preset_del_btn.setToolTip("Delete the selected preset")
         for b in (self.preset_load_btn, self.preset_save_btn, self.preset_del_btn):
             b.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Fixed)
             b.setMinimumWidth(0)
+            b.setCursor(Qt.PointingHandCursor)
             preset_row.addWidget(b, 1)
-        side.addLayout(preset_row)
+        prl.addLayout(preset_row)
         self.preset_load_btn.clicked.connect(self._load_preset)
         self.preset_save_btn.clicked.connect(self._save_preset)
         self.preset_del_btn.clicked.connect(self._delete_preset)
-        self._refresh_presets()
-
         self.save_btn = QPushButton("Save selection")
         self.save_btn.setObjectName("mpv_save")
+        self.save_btn.setCursor(Qt.PointingHandCursor)
         self.save_btn.setToolTip(
             "Remember which parts are shown for this model.\n"
             "Nothing is saved until you press this button.")
@@ -703,52 +1001,58 @@ class ModelPreviewPanel(QWidget):
         self.save_btn.setMinimumWidth(0)
         self.save_btn.setEnabled(False)
         self.save_btn.clicked.connect(self._save_selection)
-        side.addWidget(self.save_btn)
+        prl.addWidget(self.save_btn)
+        pb.addWidget(self.presets_box)
+        self._refresh_presets()
 
         self._keywords: list[str] = []
         self.search = QLineEdit()
-        self.search.setPlaceholderText("Type a keyword, press Enter to add it")
+        self.search.setPlaceholderText("🔍  Type a keyword, press Enter to add it")
         self.search.setToolTip(
             "Type a word and press Enter to add it as a keyword.\n"
             "Only parts whose name contains ALL keywords are listed.\n"
             "Click a keyword below to remove it. Backspace on an empty box removes the last one.")
         self.search.setClearButtonEnabled(True)
-        self.search.textChanged.connect(lambda _t: self._apply_filter())
+        self.search.textChanged.connect(lambda _t_: self._apply_filter())
         self.search.returnPressed.connect(self._commit_keyword)
         self.search.installEventFilter(self)
-        side.addWidget(self.search)
+        pb.addWidget(self.search)
 
         self.keyword_label = _WrapLabel("")
         self.keyword_label.setTextFormat(Qt.RichText)
         self.keyword_label.setOpenExternalLinks(False)
         self.keyword_label.linkActivated.connect(self._on_keyword_link)
         self.keyword_label.setVisible(False)
-        side.addWidget(self.keyword_label)
+        pb.addWidget(self.keyword_label)
 
         self.match_label = _WrapLabel("")
         self.match_label.setProperty("muted", True)
-        side.addWidget(self.match_label)
+        pb.addWidget(self.match_label)
 
         self.list_widget = QListWidget()
-        self.list_widget.setMinimumHeight(180)
+        self.list_widget.setObjectName("mpv_parts_list")
+        self.list_widget.setMinimumHeight(200)
         self.list_widget.setTextElideMode(Qt.ElideMiddle)
         self.list_widget.setWordWrap(False)
         self.list_widget.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
         self.list_widget.setVerticalScrollMode(QListWidget.ScrollPerPixel)
         self.list_widget.setUniformItemSizes(True)
         self.list_widget.itemChanged.connect(self._on_item_changed)
-        side.addWidget(self.list_widget, 1)
+        pb.addWidget(self.list_widget, 1)
+        self.parts_card.body.addWidget(self.parts_body, 1)
+        side.addWidget(self.parts_card, 2)
+        side.addStretch(0)
 
-        self.renderer_label = _WrapLabel("")
-        self.renderer_label.setProperty("muted", True)
-        side.addWidget(self.renderer_label)
-
-        self.status = _WrapLabel("")
-        self.status.setProperty("muted", True)
-        side.addWidget(self.status)
+        self._configs: list = []
+        self._config_images: dict = {}
+        self._configs_car: tuple | None = None
+        self._config_entry = None
+        self._pending_source = None
+        self._config_rows: dict = {}
 
         self._update_texture_visibility()
         self.apply_theme()
+        self._apply_mode_ui()
 
         self._pref_cb = self._on_renderer_pref_changed
         renderers.add_listener(self._pref_cb)
@@ -756,9 +1060,9 @@ class ModelPreviewPanel(QWidget):
         self._rebuild_viewport()
 
     def _heading(self, text: str) -> QLabel:
-        lbl = QLabel(text)
+        lbl = QLabel(text.upper())
         lbl.setProperty("heading", True)
-        lbl.setFont(font(13, "bold"))
+        lbl.setFont(font(10, "bold"))
         return lbl
 
     def apply_theme(self):
@@ -767,53 +1071,291 @@ class ModelPreviewPanel(QWidget):
             self._loading.restyle()
         if self.viewport3d is not None:
             self.viewport3d.set_background(QColor(c.get("app_bg", "#18181c")))
-        self.setStyleSheet(f"""
-            QWidget#mpv_root {{ background:{c['app_bg']}; }}
-            QWidget#mpv_side {{ background:{c['app_bg']}; }}
-            QScrollArea {{ background:transparent; border:none; }}
-            QSplitter::handle {{ background:transparent; }}
-            QLabel {{ color:{c['text']}; background:transparent; }}
-            QLabel[heading="true"] {{ color:{c['text']}; }}
-            QLabel[muted="true"] {{ color:{c['text_secondary']}; font-size:11px; }}
-            QPushButton {{
-                background:{c['card_bg']}; color:{c['text']};
-                border:1px solid {c['border']}; border-radius:6px; padding:6px 10px;
-            }}
-            QPushButton:hover {{ background:{c['card_hover']}; }}
-            QPushButton:disabled {{ color:{c['text_muted']}; }}
-            QPushButton#mpv_save {{
-                background:{c['accent']}; color:{c['accent_text']};
-                border:none; font-weight:bold;
-            }}
-            QPushButton#mpv_save:hover {{ background:{c['accent_hover']}; }}
-            QPushButton#mpv_save:disabled {{
-                background:{c['card_bg']}; color:{c['text_muted']};
-                border:1px solid {c['border']};
-            }}
-            QComboBox, QLineEdit {{
-                background:{c['card_bg']}; color:{c['text']};
-                border:1px solid {c['border']}; border-radius:4px; padding:3px 6px;
-            }}
-            QComboBox QAbstractItemView {{
-                background:{c['card_bg']}; color:{c['text']};
-                selection-background-color:{c['accent']};
-                selection-color:{c['accent_text']};
-            }}
-            QListWidget {{
-                background:{c['frame_bg']}; color:{c['text']};
-                border:1px solid {c['border']}; border-radius:6px;
-            }}
-            QListWidget::item {{ padding:2px 2px; }}
-            QListWidget::item:hover {{ background:{c['card_hover']}; }}
-            QCheckBox {{ color:{c['text']}; background:transparent; spacing:6px; }}
-            QCheckBox::indicator, QListWidget::indicator {{
-                width:15px; height:15px; border:1px solid {c['border']};
-                border-radius:3px; background:{c['card_bg']};
-            }}
-            QCheckBox::indicator:checked, QListWidget::indicator:checked {{
-                background:{c['accent']}; border-color:{c['accent']};
-            }}
-        """)
+        self.setStyleSheet(panel_stylesheet(c))
+
+        self._style_paint_buttons()
+
+    def _configs_mode(self) -> bool:
+        return self._mode == "configs"
+
+    def _apply_mode_ui(self):
+        configs = self._configs_mode()
+        self.config_card.setVisible(configs)
+        self.model_card.setVisible(not configs and bool(self._sources))
+        legacy_only = (self.load_beamng_parts_btn, self.exporter_setup_btn, self.presets_box)
+        for w in legacy_only:
+            w.setVisible(not configs)
+        if not configs:
+            self.beamng_parts_status.setVisible(bool(self.beamng_parts_status.text()))
+        else:
+            self.beamng_parts_status.setVisible(False)
+        open_ = (not configs) or self._parts_open
+        self.parts_body.setVisible(open_)
+        self.parts_toggle_btn.setVisible(configs)
+        self.parts_toggle_btn.setText(("Hide ▴" if self._parts_open else "Show ▾") if configs else "")
+        self.parts_label.setText((_t("model_preview.parts_config", "Parts of this config") if configs
+                                  else _t("model_preview.parts", "Visible parts")).upper())
+        side = self.parts_card.parentWidget().layout() if self.parts_card.parentWidget() else None
+        if side is not None:
+            side.setStretchFactor(self.parts_card, 2 if open_ else 0)
+            side.setStretchFactor(self.config_card, 3 if configs else 0)
+
+    def _toggle_parts(self):
+        self._parts_open = not self._parts_open
+        store.set_option("config_parts_open", self._parts_open)
+        self._apply_mode_ui()
+
+    def _on_mode_clicked(self, index: int):
+        mode = "configs" if index == 0 else "legacy"
+        if mode == self._mode:
+            return
+        self._mode = mode
+        store.set_option("preview_mode", mode)
+        self._apply_mode_ui()
+        if not self._carid:
+            return
+        if self._configs_mode():
+            if self._configs_car != self._configs_key():
+                self._pending_source = self._current_source()
+                self._submit_configs_job()
+                return
+            if self._config_entry is None:
+                self._config_entry = self._initial_config()
+                self._mark_active_config()
+        source = self._current_source()
+        if source is not None:
+            self._start_load(source)
+
+    def _current_source(self) -> PreviewSource | None:
+        i = self.model_combo.currentIndex()
+        if 0 <= i < len(self._sources):
+            return self._sources[i]
+        return self._sources[0] if self._sources else None
+
+    def _configs_key(self):
+        return (self._carid or "", self._variant or "")
+
+    def _submit_configs_job(self, force: bool = False):
+        if not self._carid:
+            return
+        if force:
+            self._configs_car = None
+        from core.model_preview.preview_jobs import configs_job
+        carid, variant = self._carid, self._variant or ""
+        thumb = _ConfigRow.THUMB
+        ratio = max(1.0, self.devicePixelRatioF() or 1.0)
+        size = (int(thumb.width() * ratio), int(thumb.height() * ratio))
+        self.config_info.setText(_t("model_preview.finding_configs", "Looking for configurations…"))
+        self._jobs.submit("configs", lambda: configs_job(carid, size, variant), side=True)
+
+    def _on_configs(self, token: int, result, error: str):
+        if not self._jobs.is_current("configs", token):
+            return
+        if error or result is None:
+            self.config_info.setText(
+                "The configurations couldn\u2019t be listed. " + (error or "Nothing was found."))
+            self._configs_car = self._configs_key()
+            self._configs = []
+        else:
+            carid, entries, images = result
+            if carid != self._carid:
+                return
+            self._configs_car = self._configs_key()
+            self._configs = list(entries)
+            self._config_images = dict(images)
+            keep = self._config_entry.key if self._config_entry is not None else None
+            self._config_entry = next((e for e in self._configs if e.key == keep), None)
+        self._fill_configs()
+        pending, self._pending_source = self._pending_source, None
+        if pending is not None and self._configs_mode():
+            if self._config_entry is None:
+                self._config_entry = self._initial_config()
+                self._mark_active_config()
+            self._start_load(pending)
+
+    def _initial_config(self):
+        if not self._configs:
+            return None
+        saved = store.get_option(f"config:{self._store_id}", "")
+        hit = next((e for e in self._configs if e.key == saved), None)
+        if hit is not None:
+            return hit
+        vanilla = [e for e in self._configs if e.origin == "vanilla"]
+        if self._variant:
+            key = self._variant.strip().casefold()
+            shipped = vanilla + sorted((e for e in self._configs if e.origin == "mod"),
+                                       key=lambda e: e.stem.casefold())
+            for e in shipped:
+                if e.stem.casefold() == key:
+                    return e
+            for e in sorted(shipped, key=lambda e: (e.origin != "vanilla", e.stem.casefold())):
+                if e.stem.casefold().startswith(key + "_"):
+                    return e
+            for e in shipped:
+                if key in e.stem.casefold().split("_"):
+                    return e
+        return next((e for e in vanilla if e.is_default), None) or (vanilla or self._configs)[0]
+
+    def _fill_configs(self):
+        self.config_list.clear()
+        self._config_rows = {}
+        for entry in self._configs:
+            item = QListWidgetItem()
+            item.setData(Qt.UserRole, entry.key)
+            row = _ConfigRow(entry, self._config_images.get(entry.key))
+            item.setSizeHint(QSize(10, row.sizeHint().height()))
+            self.config_list.addItem(item)
+            self.config_list.setItemWidget(item, row)
+            self._config_rows[entry.key] = item
+        counts = {}
+        for e in self._configs:
+            counts[e.origin] = counts.get(e.origin, 0) + 1
+        for btn, origin, label in zip(self._origin_btns[1:], ("vanilla", "mod", "custom"),
+                                      ("Vanilla", "Mods", "Custom")):
+            n = counts.get(origin, 0)
+            btn.setText(f"{label} {n}" if n else label)
+            btn.setEnabled(bool(n))
+        self._origin_btns[0].setText(f"All {len(self._configs)}" if self._configs else "All")
+        self._filter_configs()
+        self._mark_active_config()
+        if not self._configs:
+            self.config_info.setText(_t(
+                "model_preview.no_configs",
+                "No configurations found for this car. The model is shown with its default parts."))
+
+    def _filter_configs(self):
+        terms = self.config_search.text().casefold().split()
+        origin = {1: "vanilla", 2: "mod", 3: "custom"}.get(self._origin_group.checkedId())
+        by_key = {e.key: e for e in self._configs}
+        shown = 0
+        for i in range(self.config_list.count()):
+            item = self.config_list.item(i)
+            e = by_key.get(item.data(Qt.UserRole))
+            if e is None:
+                continue
+            hay = " ".join((e.name, e.stem, e.config_type, e.source_label)).casefold()
+            hide = (origin is not None and e.origin != origin) or not all(t in hay for t in terms)
+            item.setHidden(hide)
+            shown += 0 if hide else 1
+        if self._configs and shown == 0:
+            self.config_info.setText(_t("model_preview.no_config_match", "No configuration matches."))
+        elif self._configs:
+            self._update_config_info()
+
+    def _mark_active_config(self):
+        active = self._config_entry.key if self._config_entry is not None else None
+        for key, item in self._config_rows.items():
+            row = self.config_list.itemWidget(item)
+            if isinstance(row, _ConfigRow):
+                row.set_active(key == active)
+        if active in self._config_rows:
+            self.config_list.setCurrentItem(self._config_rows[active])
+            self.config_list.scrollToItem(self._config_rows[active])
+        self._update_config_info()
+
+    def _update_config_info(self, extra: str = ""):
+        e = self._config_entry
+        if e is None:
+            self.config_info.setText(extra)
+            return
+        where = {"vanilla": "BeamNG", "custom": _t("model_preview.your_config", "your saved config")}.get(
+            e.origin, f"mod {e.source_label}")
+        text = f"{e.name}  ·  {e.stem}.pc ({where})"
+        if extra:
+            text += f"\n{extra}"
+        self.config_info.setText(text)
+
+    def _on_config_clicked(self, item):
+        key = item.data(Qt.UserRole) if item is not None else None
+        entry = next((e for e in self._configs if e.key == key), None)
+        if entry is None or not self._carid:
+            return
+        if self._config_entry is not None and entry.key == self._config_entry.key and self._model is not None:
+            return
+        self._config_entry = entry
+        store.set_option(f"config:{self._store_id}", entry.key)
+        self._mark_active_config()
+        source = self._current_source()
+        if source is not None:
+            self._start_load(source)
+
+    def _on_env_changed(self, _index: int):
+        env_id = self.env_combo.currentData()
+        if not env_id or env_id == self._env_id:
+            return
+        self._env_id = env_id
+        env_mod.set_preference(env_id)
+        if hasattr(self.viewport3d, "set_environment"):
+            self.viewport3d.set_environment(env_id)
+
+    def _update_exposure_label(self):
+        ev = self.exposure_slider.value() / 10.0
+        self.exposure_value.setText(f"{ev:+.1f} EV")
+        self.exposure_reset_btn.setEnabled(self.exposure_slider.value() != 0)
+        auto = self.auto_exposure_check.isChecked()
+        self.exposure_slider.setToolTip(
+            "Brightness on top of the automatic exposure (EV stops)" if auto else
+            "Locked brightness, in EV stops from the last automatic exposure")
+
+    def _apply_exposure(self, vp=None):
+        vp = vp or self.viewport3d
+        if hasattr(vp, "set_auto_exposure"):
+            vp.set_auto_exposure(self.auto_exposure_check.isChecked())
+        if hasattr(vp, "set_exposure_compensation"):
+            vp.set_exposure_compensation(self.exposure_slider.value() / 10.0)
+
+    def _on_exposure_changed(self, *_):
+        store.set_option("preview_auto_exposure", bool(self.auto_exposure_check.isChecked()))
+        store.set_option("preview_exposure_ev", self.exposure_slider.value() / 10.0)
+        self._update_exposure_label()
+        self._apply_exposure()
+
+    def _update_sidebar_btn(self):
+        self.sidebar_btn.setText("Hide menu  ›" if self._sidebar_open else "‹  Show menu")
+        self.sidebar_btn.setToolTip("Slide the menu away to give the 3D view the whole width"
+                                    if self._sidebar_open else "Bring the menu back")
+
+    def set_sidebar_open(self, open_: bool, animate: bool = True):
+        open_ = bool(open_)
+        side = self._side_scroll
+        self._side_anim.stop()
+        if open_ == self._sidebar_open and (side.isVisible() == open_ or not self.isVisible()):
+            self._update_sidebar_btn()
+            return
+        self._sidebar_open = open_
+        store.set_option("preview_sidebar_hidden", not open_)
+        self._update_sidebar_btn()
+        if open_:
+            target = max(340, min(self.SIDEBAR_MAX_WIDTH, self._side_width or 340))
+            side.setMinimumWidth(0)
+            if not animate or not self.isVisible():
+                side.setMaximumWidth(self.SIDEBAR_MAX_WIDTH)
+                side.setMinimumWidth(340)
+                side.show()
+                return
+            side.setMaximumWidth(0)
+            side.show()
+            self._side_anim.setStartValue(0)
+            self._side_anim.setEndValue(target)
+        else:
+            if side.isVisible() and side.width() > 0:
+                self._side_width = side.width()
+            side.setMinimumWidth(0)
+            if not animate or not self.isVisible():
+                side.hide()
+                return
+            self._side_anim.setStartValue(side.width())
+            self._side_anim.setEndValue(0)
+        self._side_anim.start()
+
+    def _sidebar_anim_done(self):
+        side = self._side_scroll
+        if self._sidebar_open:
+            side.setMaximumWidth(self.SIDEBAR_MAX_WIDTH)
+            side.setMinimumWidth(340)
+        else:
+            side.hide()
+            side.setMaximumWidth(self.SIDEBAR_MAX_WIDTH)
 
     def _on_renderer_pref_changed(self):
         self._rebuild_viewport()
@@ -834,8 +1376,10 @@ class ModelPreviewPanel(QWidget):
         if kind == "gl":
             from gui.components.model_viewport import ModelViewport
             return ModelViewport()
-        from gui.components.wgpu_viewport import WgpuViewport
-        return WgpuViewport(backend=backend)
+        from gui.components.wgpu_viewport import WgpuViewport, warm_up
+        viewport = WgpuViewport(backend=backend)
+        warm_up(backend, self._env_id)
+        return viewport
 
     def _activate(self, pos: int, note: str = ""):
         last_error = ""
@@ -875,6 +1419,12 @@ class ModelPreviewPanel(QWidget):
         self._loading.raise_()
         self.viewport3d = vp
         vp.set_background(QColor(COLORS.get("app_bg", "#18181c")))
+        exact = hasattr(vp, "set_layered_materials")
+        self.env_row.setVisible(exact)
+        if exact:
+            vp.set_environment(self._env_id)
+        self.exposure_row.setVisible(hasattr(vp, "set_auto_exposure"))
+        self._apply_exposure(vp)
         if self._model is not None:
             vp.set_model(self._model)
             vp.set_unskinned_groups({g.name for g in self._model.groups if _is_glass(g.name)})
@@ -883,7 +1433,12 @@ class ModelPreviewPanel(QWidget):
             vp.set_variant_material(
                 self._cur_variant_material, self._variant_skin_group_names(self._model),
                 full_res=self._cur_full)
-            vp.set_surface_materials(self._surface_materials)
+            if exact or not getattr(self._surface_materials, "partial", False):
+                vp.set_surface_materials(self._surface_materials)
+            else:
+                vp.set_surface_materials({k: v for k, v in self._surface_materials.items() if v is not None})
+            if exact:
+                vp.set_layered_materials(self._layered_materials)
             vp.set_surface_assignments(self._surface_assignments(self._model))
             vp.set_visible_groups(self._checked(), refit=True)
         if self._cur_material is not None:
@@ -892,6 +1447,12 @@ class ModelPreviewPanel(QWidget):
         elif self._cur_image is not None:
             vp.set_texture_image(self._cur_image, full_res=self._cur_full)
         self._gl_error = ""
+        if (exact and self._model is not None and self._surface_materials
+                and not self._layered_loaded and not self._surface_busy):
+            self._submit_surface_job(self._model)
+        elif (not exact and self._model is not None and getattr(self._surface_materials, "partial", False)
+                and not self._surface_busy):
+            self._submit_surface_job(self._model)
 
     def _on_renderer_info(self, description: str, software: bool, vp):
         if vp is not self.viewport3d:
@@ -925,13 +1486,14 @@ class ModelPreviewPanel(QWidget):
                 print(f"[WARNING] model preview: {renderers.spec_name(spec)} failed ({message}); trying next renderer")
                 QTimer.singleShot(0, lambda i=later[0], n=note: self._activate(i, n))
                 return
-        hint = ("  Pick another renderer in Settings > Advanced > 3D preview renderer."
+        hint = ("Pick another renderer in Settings \u203a Advanced \u203a 3D preview renderer."
                 if self._forced else
-                "  Install 'wgpu' (pip install wgpu) or pick a renderer in Settings > Advanced.")
+                "Try another renderer in Settings \u203a Advanced \u203a 3D preview renderer, or reinstall "
+                "BeamSkin Studio.")
         if spec is not None:
-            self.renderer_label.setText(f"Renderer: {renderers.spec_name(spec)} (not available)")
+            self.renderer_label.setText(f"Renderer: {renderers.spec_name(spec)} \u2014 couldn\u2019t start")
         renderers.set_active("")
-        self.status.setText(f"3D preview error: {message.rstrip('.')}.{hint}")
+        self.status.setText(f"The 3D preview couldn\u2019t start. {_describe_error_text(message)} {hint}")
 
     def _style_paint_buttons(self):
         for col, btn in zip(self._paint_colors, self.paint_btns):
@@ -961,6 +1523,24 @@ class ModelPreviewPanel(QWidget):
             self.viewport3d.set_material(None)
             self.viewport3d.set_variant_material(None, set())
             self.viewport3d.set_texture_image(image, full_res=full)
+            self._push_surface_assignments()
+
+    def _push_variant_texture(self, image, full: bool):
+        self.paint_row.setVisible(False)
+        self._cur_image, self._cur_full = image, full
+        self._cur_material = None
+        self._cur_variant_material = (
+            material_mod.PreviewMaterial(albedo=image) if image is not None else None
+        )
+        self._update_surface_paint(None)
+        if self.viewport3d is not None:
+            self.viewport3d.set_material(None)
+            self.viewport3d.set_texture_image(None, full_res=full)
+            self.viewport3d.set_variant_material(
+                self._cur_variant_material,
+                self._variant_skin_group_names(self._model),
+                full_res=full,
+            )
             self._push_surface_assignments()
 
     def _push_material(self, material, full: bool):
@@ -1019,12 +1599,20 @@ class ModelPreviewPanel(QWidget):
 
     def _stop_surface_busy(self):
         self._surface_busy = False
-        if not self._tex_busy:
+        if not self._tex_busy and not self._win_busy:
             self._hide_badge()
 
     def _submit_surface_job(self, model: PreviewModel):
         self._jobs.cancel("surfaces")
         self._surface_materials = {}
+        self._layered_materials = {}
+        self._layered_loaded = False
+        if hasattr(self.viewport3d, "set_skin_template_materials"):
+            self.viewport3d.set_skin_template_materials({})
+        if hasattr(self.viewport3d, "set_window_materials") and self._win_model is not model:
+            self._jobs.cancel("windows")
+            self._win_busy, self._win_sig, self._win_model = False, None, None
+            self.viewport3d.set_window_materials(())
         defs, vfs = getattr(model, "material_defs", None), getattr(model, "material_vfs", None)
         used = {g.material.casefold() for g in model.groups if g.active}
         defs = {key: value for key, value in (defs or {}).items() if key in used}
@@ -1035,14 +1623,24 @@ class ModelPreviewPanel(QWidget):
         self._surface_busy = True
         self._show_badge("load")
         self.status.setText("Loading textures…")
-        self._jobs.submit("surfaces", lambda: surface_job(model, defs, vfs, loader, getattr(self, "_surface_paint", None)))
+        layered = hasattr(self.viewport3d, "set_layered_materials")
+        paint, full = getattr(self, "_surface_paint", None), bool(self._cur_full)
+        template = (self._carid or "", self._variant or "",
+                    tuple(getattr(model, "variant_skin_materials", ()) or ())) if self._carid else None
+        self._submit_window_job(force=False)
+        self._jobs.submit("surfaces", lambda: surface_job(
+            model, defs, vfs, loader, paint, layered=layered, full=full, skin_template=template))
 
     def _clear_car_texture_state(self):
         self._tex_debounce.stop()
         self._jobs.cancel("texture")
         self._jobs.cancel("surfaces")
+        self._jobs.cancel("windows")
         self._surface_busy = False
+        self._win_busy, self._win_sig, self._win_model = False, None, None
         self._surface_materials = {}
+        self._layered_materials = {}
+        self._layered_loaded = False
         self._tex_busy = False
         self._plain_key = None
         self._submitted_stamp = None
@@ -1080,6 +1678,15 @@ class ModelPreviewPanel(QWidget):
             self._extra_roots = ()
         if car_changed:
             self._clear_car_texture_state()
+            self._jobs.cancel("configs")
+            self._configs, self._config_images, self._config_rows = [], {}, {}
+            self._configs_car = None
+            self._config_entry = None
+            self._pending_source = None
+            self.config_list.clear()
+            self.config_info.setText("")
+        elif variant_changed:
+            self._config_entry = None
         if not carid:
             self._clear_beamng_part_selection()
             self._carid = None
@@ -1118,9 +1725,11 @@ class ModelPreviewPanel(QWidget):
         self._show_model(None)
         self._begin_loading("Looking for models…")
         self.status.setText("Looking for models…")
+        if self._configs_mode() and self._configs_car != self._configs_key():
+            self._submit_configs_job()
         self._jobs.submit(
             "sources",
-            lambda: sources_job(carid, extra_roots),
+            lambda: sources_job(carid, extra_roots, variant),
         )
 
     def _mods_folder(self, ask: bool = False) -> str:
@@ -1145,14 +1754,15 @@ class ModelPreviewPanel(QWidget):
 
     def _load_beamng_parts(self):
         if not self._carid:
-            QMessageBox.information(
+            showinfo(
                 self,
                 _t("model_preview.no_vehicle_title", "No vehicle selected"),
                 _t("model_preview.no_vehicle", "Load a vehicle model first."),
+                COLORS,
             )
             return
         try:
-            from core.model_preview.beamng_parts import read_part_export
+            from core.model_preview.beamng_parts import placements_for, read_part_export
             from core.settings import get_mods_folder_path
 
             mods_folder = get_mods_folder_path()
@@ -1175,27 +1785,37 @@ class ModelPreviewPanel(QWidget):
             )
             if not selected_path:
                 return
-            model_id, mesh_names, part_count, _chosen = read_part_export(selected_path)
+            model_id, mesh_names, part_count, chosen = read_part_export(selected_path)
+            game_placements = placements_for(mesh_names)
         except (OSError, ValueError, json.JSONDecodeError) as e:
-            QMessageBox.warning(self, "Could not load BeamNG parts", str(e))
+            showwarning(
+                self,
+                _t("uv_exporter.parts_load_failed", "Could not load BeamNG parts"),
+                _describe_error(e),
+                COLORS,
+            )
             return
 
         if model_id and model_id.casefold() != self._carid.casefold():
-            answer = QMessageBox.question(
+            if not askyesno(
                 self,
-                "Vehicle model does not match",
-                f"The export is for '{model_id}', but the preview is '{self._carid}'. "
-                "Try matching the mesh names anyway?",
-            )
-            if answer != QMessageBox.Yes:
+                _t("uv_exporter.model_mismatch_title", "Vehicle model does not match"),
+                _t("uv_exporter.model_mismatch",
+                   "The export is for '{model}', but this is '{carid}'. "
+                   "Try matching the mesh names anyway?",
+                   model=model_id, carid=self._carid),
+                COLORS,
+            ):
                 return
 
         self._beamng_mesh_names = mesh_names
+        self._beamng_chosen_parts = chosen
+        self._beamng_game_placements = game_placements
         self._beamng_export_path = selected_path
         self._beamng_export_model = model_id
         self._beamng_part_count = part_count
-        if self._model is not None:
-            self._apply_beamng_part_selection(self._model)
+        if self._active_source is not None:
+            self._start_load(self._active_source, keep_uv=True)
         else:
             self.beamng_parts_status.setText(
                 f"Loaded {len(mesh_names)} mesh names; they will be matched when the model loads."
@@ -1205,10 +1825,12 @@ class ModelPreviewPanel(QWidget):
     def _beamng_visible_groups(self, model: PreviewModel) -> set[str]:
         if self._beamng_mesh_names is None:
             return set()
-        mesh_names = {name.casefold() for name in self._beamng_mesh_names}
+        matched_nodes = set(match_mesh_names(
+            self._beamng_mesh_names, (group.node for group in model.groups)
+        ).values())
         return {
             group.name for group in model.groups
-            if group.node.casefold() in mesh_names
+            if group.node in matched_nodes
         }
 
     def _apply_beamng_part_selection(self, model: PreviewModel) -> bool:
@@ -1237,6 +1859,9 @@ class ModelPreviewPanel(QWidget):
 
     def _clear_beamng_part_selection(self):
         self._beamng_mesh_names = None
+        self._beamng_chosen_parts = None
+        self._beamng_game_placements = None
+        self._beamng_game_placements = None
         self._beamng_export_path = ""
         self._beamng_export_model = ""
         self._beamng_part_count = 0
@@ -1256,7 +1881,7 @@ class ModelPreviewPanel(QWidget):
             return
         if error or sources is None:
             self._end_loading()
-            self.status.setText(f"Model search failed: {error}")
+            self.status.setText(f"The vehicle\u2019s model files couldn\u2019t be found. {error}")
             return
         self._sources = list(sources)
         selected_model_key = (
@@ -1281,6 +1906,7 @@ class ModelPreviewPanel(QWidget):
         self.model_combo.blockSignals(False)
         self.model_combo.setVisible(len(self._sources) > 1)
         self._update_model_label()
+        self._apply_mode_ui()
 
         if not self._sources:
             self._show_model(None)
@@ -1290,6 +1916,13 @@ class ModelPreviewPanel(QWidget):
                 "to point to the mod."
             )
             return
+        if self._configs_mode():
+            if self._configs_car != self._configs_key():
+                self._pending_source = self._sources[index]
+                return
+            if self._config_entry is None:
+                self._config_entry = self._initial_config()
+                self._mark_active_config()
         self._start_load(self._sources[index])
 
     def _update_model_label(self):
@@ -1299,7 +1932,7 @@ class ModelPreviewPanel(QWidget):
             self.model_label.setToolTip(self._sources[i].label)
         else:
             self.model_label.setText("")
-        self.model_label.setVisible(bool(self.model_label.text()))
+        self.model_label.setVisible(bool(self.model_label.text()) and len(self._sources) <= 1)
 
     def _update_texture_visibility(self):
         n = len(self._texture_entries)
@@ -1324,6 +1957,56 @@ class ModelPreviewPanel(QWidget):
     def _on_full_res_toggled(self, checked: bool):
         store.set_option("full_res_textures", bool(checked))
         self._apply_texture()
+        self._submit_window_job(force=False)
+
+    _WINDOW_FILE_KEYS = ("dds_path", "opacity_map_path", "roughness_map_path", "metallic_map_path",
+                         "normal_map_path", "opacity_detail_map_path", "roughness_detail_map_path",
+                         "metallic_detail_map_path", "inside_dds_path", "inside_opacity_map_path",
+                         "inside_roughness_map_path", "inside_metallic_map_path",
+                         "inside_normal_map_path")
+
+    def set_window_layers(self, layers: list | None):
+        layers = [dict(layer) for layer in (layers or []) if layer.get("apply_to_glass")]
+        if layers == self._window_layers:
+            return
+        self._window_layers = layers
+        self._submit_window_job()
+
+    def _window_files(self) -> list[str]:
+        return [layer[k] for layer in self._window_layers for k in self._WINDOW_FILE_KEYS
+                if isinstance(layer.get(k), str) and layer.get(k)]
+
+    def _submit_window_job(self, force: bool = True):
+        vp = self.viewport3d
+        if vp is None or not hasattr(vp, "set_window_materials"):
+            return
+        model = self._model
+        if model is None or not self._window_layers:
+            self._jobs.cancel("windows")
+            self._win_busy, self._win_sig, self._win_model = False, None, None
+            vp.set_window_materials(())
+            self._finish_badge_if_idle()
+            return
+        full = bool(self.full_res_check.isChecked())
+        sig = (id(model), repr(self._window_layers), full)
+        if not force and sig == self._win_sig:
+            return
+        self._win_sig = sig
+        self._win_busy = True
+        if not self._tex_busy and not self._surface_busy:
+            self._show_badge("load", "Loading window artwork")
+        from core.model_preview.window_layers import build_window_materials
+        layers, loader, cache = copy.deepcopy(self._window_layers), self._load_image, self._window_image_cache
+        self._jobs.submit("windows", lambda: (model, build_window_materials(
+            model, layers, lambda path: loader(path, full), 4096 if full else 2048,
+            image_cache=cache)), priority=1)
+
+    def _finish_badge_if_idle(self):
+        if self._tex_busy or self._surface_busy or self._win_busy or not hasattr(self, "_badge"):
+            return
+        if getattr(self, "_badge_kind", "") in ("load", "update", "reload") and self._badge.isVisible():
+            verb = "updated" if getattr(self, "_tex_reason", "load") in ("update", "reload") else "loaded"
+            self._show_badge("done", f"Textures {verb}  \u2713")
 
     def set_material_stage(self, stage: dict | None, resolve: Callable[[str], str | None] | None = None):
         self._stage = stage or None
@@ -1335,7 +2018,7 @@ class ModelPreviewPanel(QWidget):
         self._apply_texture()
 
     def _skin_group_names(self, model: PreviewModel | None) -> set[str] | None:
-        if not self._stage or model is None or model.skin_materials is None:
+        if not self._active_stage() or model is None or model.skin_materials is None:
             return None
         return {group.name for group in model.groups if _takes_skin(model, group)}
 
@@ -1353,11 +2036,96 @@ class ModelPreviewPanel(QWidget):
             if group.material.casefold() in model.variant_skin_materials and not _lacks_skin_uv(group)
         }
 
+    def _stack_active(self) -> bool:
+        if not self._custom_layers or not hasattr(self.viewport3d, "set_skin_template_materials"):
+            return False
+        from core.model_preview.skin_template import placeholder_of
+        return any(placeholder_of(t) is not None for t in (getattr(self, "_skin_templates", None) or {}).values()
+                   if getattr(t, "material", None) is not None)
+
+    def _active_stage(self) -> dict | None:
+        return None if self._stack_active() else self._stage
+
+    def set_custom_layers(self, layers: list | None):
+        layers = [dict(l) for l in (layers or []) if isinstance(l, dict)]
+        sig = repr(layers)
+        if sig == self._layers_sig:
+            return
+        self._layers_sig = sig
+        old_files = set(_stack_files(self._custom_layers))
+        self._custom_layers = layers
+        if set(_stack_files(layers)) - set(self._layer_images) or old_files != set(_stack_files(layers)):
+            self._submit_layers_job()
+        else:
+            self._refresh_stack()
+
+    def _submit_layers_job(self):
+        layers = copy.deepcopy(self._custom_layers)
+        if not layers:
+            self._jobs.cancel("layers")
+            self._layer_images = {}
+            self._refresh_stack()
+            return
+        from core.model_preview.layer_stack import load_stack_images
+        loader, full = self._load_image, bool(self.full_res_check.isChecked())
+        self._jobs.submit("layers", lambda: (layers, load_stack_images(layers, lambda p: loader(p, full))),
+                          priority=1)
+
+    def _refresh_stack(self):
+        self._push_skin_templates()
+        mode = self._stack_active()
+        if mode != self._stack_mode:
+            self._stack_mode = mode
+            if self.viewport3d is not None:
+                self.viewport3d.set_skin_groups(self._viewport_skin_group_names(self._model))
+                self._push_surface_assignments()
+            self._follow_stage_uv()
+            self._material_cache = None
+            self._apply_texture()
+
+    def set_material_overrides(self, props: dict | None):
+        props = dict(props or {})
+        if props == getattr(self, "_mat_overrides", {}):
+            return
+        self._mat_overrides = props
+        self._push_skin_templates()
+
+    def _push_skin_templates(self):
+        if hasattr(self.viewport3d, "set_skin_template_materials"):
+            templates = _templates_with_overrides(getattr(self, "_skin_templates", None) or {},
+                                                  getattr(self, "_mat_overrides", None) or {})
+            if self._stack_active():
+                from core.model_preview.layer_stack import apply_layers
+                try:
+                    templates = apply_layers(templates, self._custom_layers, self._layer_images)
+                except Exception as e:
+                    print(f"[WARNING] model preview: custom layers as stages failed: {type(e).__name__}: {e}")
+            self.viewport3d.set_skin_template_materials(templates)
+
+    def _template_uv(self):
+        templates = getattr(self, "_skin_templates", None) or {}
+        try:
+            from core.model_preview import bng_material as bm
+            from core.model_preview.skin_template import SKIN_VPATH, VARIANT_VPATH
+        except ImportError:
+            return None
+        votes = []
+        for loaded in templates.values():
+            for layer in getattr(getattr(loaded, "material", None), "layers", ()):
+                if layer.maps.get(bm.BASECOLOR) in (SKIN_VPATH, VARIANT_VPATH):
+                    votes.append(1 if layer.uv1 & (1 << bm.BASECOLOR) else 0)
+        if not votes:
+            return None
+        return 1 if votes.count(1) >= votes.count(0) else 0
+
     def _wanted_uv(self):
-        if not self._stage or "diffuseMapUseUV" not in self._stage:
+        stage = self._active_stage()
+        if not stage:
+            return self._template_uv()
+        if "diffuseMapUseUV" not in stage:
             return None
         try:
-            return 1 if int(self._stage["diffuseMapUseUV"]) else 0
+            return 1 if int(stage["diffuseMapUseUV"]) else 0
         except (TypeError, ValueError):
             return None
 
@@ -1455,7 +2223,12 @@ class ModelPreviewPanel(QWidget):
         self._tex_reason = reason
         full = self.full_res_check.isChecked()
         path = self.texture_combo.currentData()
-        stage = copy.deepcopy(self._stage) if self._stage else None
+        active = self._active_stage()
+        stage = copy.deepcopy(active) if active else None
+        variant_texture = (
+            not stage
+            and self.texture_combo.currentText().casefold().endswith("(variant)")
+        )
         self._submitted_stamp = self._files_stamp()
         self._plain_key = None
 
@@ -1467,15 +2240,16 @@ class ModelPreviewPanel(QWidget):
                 self._push_texture(None, full)
                 self._applied_stamp, self._pending_stamp = self._submitted_stamp, None
                 return
-            key = self._plain_cache_key(path, full)
-            if key is not None and key in self._texture_cache:
-                self._jobs.cancel("texture")
-                self._tex_busy = False
-                self._hide_badge()
-                self._push_texture(self._texture_cache[key], full)
-                self._applied_stamp, self._pending_stamp = self._submitted_stamp, None
-                return
-            self._plain_key = key
+            if not variant_texture:
+                key = self._plain_cache_key(path, full)
+                if key is not None and key in self._texture_cache:
+                    self._jobs.cancel("texture")
+                    self._tex_busy = False
+                    self._hide_badge()
+                    self._push_texture(self._texture_cache[key], full)
+                    self._applied_stamp, self._pending_stamp = self._submitted_stamp, None
+                    return
+                self._plain_key = key
 
         resolve = self._stage_resolve or (lambda value: value)
         loader = self._load_image
@@ -1485,11 +2259,16 @@ class ModelPreviewPanel(QWidget):
         self.status.setText({"load": "Loading textures…", "update": "Texture files changed, updating…",
                              "reload": "Reloading textures…"}.get(reason, "Loading textures…"))
         self._jobs.submit(
-            "texture", lambda: texture_job(stage, resolve, path, full, loader, cached))
+            "texture",
+            lambda: texture_job(
+                stage, resolve, path, full, loader, cached, variant_texture))
 
     def _on_job_done(self, kind: str, token: int, result, error: str):
         if kind == "sources":
             self._on_sources(token, result, error)
+            return
+        if kind == "configs":
+            self._on_configs(token, result, error)
             return
         if kind == "surfaces":
             if not self._jobs.is_current(kind, token):
@@ -1498,31 +2277,74 @@ class ModelPreviewPanel(QWidget):
                 print(f"[WARNING] model preview: stock materials failed: {error or 'no result'}")
                 self._stop_surface_busy()
                 return
-            model, materials = result
+            model, materials, layered, templates = result
             if model is not self._model:
                 self._stop_surface_busy()
                 return
             self._surface_materials = materials
-            self.viewport3d.set_surface_materials(materials)
+            self._layered_materials = layered or {}
+            self._layered_loaded = bool(layered)
+            if getattr(materials, "partial", False) and not hasattr(self.viewport3d, "set_layered_materials"):
+                self.viewport3d.set_surface_materials({k: v for k, v in materials.items() if v is not None})
+                QTimer.singleShot(0, lambda m=model: self._submit_surface_job(m) if m is self._model else None)
+            else:
+                self.viewport3d.set_surface_materials(materials)
+            if hasattr(self.viewport3d, "set_layered_materials"):
+                self.viewport3d.set_layered_materials(self._layered_materials)
+            self._skin_templates = templates or {}
+            self._refresh_stack()
+            self._push_skin_templates()
             self._push_surface_assignments()
+            self._follow_stage_uv()
+            self._submit_window_job(force=False)
             self._surface_busy = False
-            if not self._tex_busy:
-                self._show_badge("done", "Textures loaded  \u2713")
+            self._finish_badge_if_idle()
+            return
+        if kind == "layers":
+            if not self._jobs.is_current(kind, token):
+                return
+            if error or result is None:
+                print(f"[WARNING] model preview: custom layer maps failed: {error or 'no result'}")
+                return
+            layers, images = result
+            if repr(layers) == self._layers_sig:
+                self._layer_images = images
+                self._refresh_stack()
+            return
+        if kind == "windows":
+            if not self._jobs.is_current(kind, token):
+                return
+            self._win_busy = False
+            if error or result is None:
+                print(f"[WARNING] model preview: window artwork failed: {error or 'no result'}")
+                self._win_sig = None
+            else:
+                model, panes = result
+                if model is self._model and hasattr(self.viewport3d, "set_window_materials"):
+                    self.viewport3d.set_window_materials(panes)
+                    self._win_model = model
+            if self._tex_busy or self._surface_busy:
+                return
+            if getattr(self, "_badge_kind", "") in ("load", "update", "reload") and self._badge.isVisible():
+                self._finish_badge_if_idle()
             return
         if kind != "texture" or not self._jobs.is_current(kind, token):
             return
         self._tex_busy = False
         if error or result is None:
-            if self._surface_busy:
+            if self._surface_busy or self._win_busy:
                 self._show_badge("load")
             else:
                 self._hide_badge()
-            self.status.setText(f"Texture update failed: {error or 'no texture could be read'}")
+            self.status.setText("The textures couldn\u2019t be updated. "
+                                + (error or "None of the texture files could be read."))
             return
         what, payload, stamp, full = result
         if what == "material":
             self._material_cache = (stamp, full, payload)
             self._push_material(payload, full)
+        elif what == "variant-image":
+            self._push_variant_texture(payload, full)
         else:
             key = self._plain_key
             if key is not None:
@@ -1531,7 +2353,7 @@ class ModelPreviewPanel(QWidget):
             self._push_texture(payload, full)
         self._applied_stamp, self._pending_stamp = self._submitted_stamp, None
         verb = "updated" if self._tex_reason in ("update", "reload") else "loaded"
-        if self._surface_busy:
+        if self._surface_busy or self._win_busy:
             self._show_badge("load")
         else:
             self._show_badge("done", f"Textures {verb}  \u2713")
@@ -1542,8 +2364,10 @@ class ModelPreviewPanel(QWidget):
             self.status.setText(f"Textures {verb}")
 
     def _watched_files(self) -> list[str]:
-        paths = [p for _, p in self._texture_entries]
-        if self._stage:
+        paths = [p for _, p in self._texture_entries] + self._window_files()
+        if self._stack_active():
+            paths += _stack_files(self._custom_layers)
+        elif self._stage:
             try:
                 resolve = self._stage_resolve or (lambda value: value)
                 paths += list(material_mod.stage_files(self._stage, resolve).values())
@@ -1578,8 +2402,12 @@ class ModelPreviewPanel(QWidget):
     def _reload_textures(self, auto: bool = False):
         self._texture_cache.clear()
         self._material_cache = None
+        self._window_image_cache = {}
+        if self._custom_layers:
+            self._submit_layers_job()
         self._tex_debounce.stop()
         self._submit_texture_job("update" if auto else "reload")
+        self._submit_window_job()
 
     def showEvent(self, event):
         super().showEvent(event)
@@ -1592,6 +2420,283 @@ class ModelPreviewPanel(QWidget):
 
     def _invalidate_load(self):
         self._token += 1
+
+    def _build_showcase_card(self, side):
+        self._showcase_run = None
+        self._showcase_last = None
+        self.showcase_card, sc, self.h_showcase = _card(_t("model_preview.showcase", "Showcase"))
+
+        btn_row = QHBoxLayout()
+        btn_row.setSpacing(6)
+        self.snapshot_btn = QPushButton(_t("model_preview.snapshot", "📷 Snapshot"))
+        self.snapshot_btn.setToolTip(_t(
+            "model_preview.snapshot_tip",
+            "Save a picture of the view as it is now, at the photo size below."))
+        self.photo_set_btn = QPushButton(_t("model_preview.photo_set", "🖼 Photo set"))
+        self.photo_set_btn.setToolTip(_t(
+            "model_preview.photo_set_tip",
+            "Save 9 photos around the vehicle (front, sides, rear, corners and top),\n"
+            "each framed to fill the picture, in a folder of their own."))
+        self.turntable_btn = QPushButton(_t("model_preview.turntable", "🔄 360°"))
+        self.turntable_btn.setToolTip(_t(
+            "model_preview.turntable_tip",
+            "Save one full turn around the vehicle as an animation, starting from the view\n"
+            "as it is now (same height and zoom)."))
+        for b, slot in ((self.snapshot_btn, "snapshot"), (self.photo_set_btn, "photos"),
+                        (self.turntable_btn, "turntable")):
+            b.setCursor(Qt.PointingHandCursor)
+            b.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Fixed)
+            b.setMinimumWidth(0)
+            b.clicked.connect(lambda _=False, slot=slot: self._start_showcase(slot))
+            btn_row.addWidget(b, 1)
+        sc.addLayout(btn_row)
+
+        opt_grid = QGridLayout()
+        opt_grid.setHorizontalSpacing(6)
+        opt_grid.setVerticalSpacing(6)
+        photo_lbl = QLabel(_t("model_preview.showcase_photos", "Photos"))
+        photo_lbl.setProperty("muted", True)
+        self.photo_size_combo = QComboBox()
+        for label, w, h in showcase_mod.PHOTO_SIZES:
+            self.photo_size_combo.addItem(f"{label}  {w}×{h}", (w, h))
+        self.photo_size_combo.setToolTip(_t("model_preview.photo_size_tip",
+                                            "Size of the snapshot and of the photo set"))
+        anim_lbl = QLabel(_t("model_preview.showcase_360", "360°"))
+        anim_lbl.setProperty("muted", True)
+        self.anim_size_combo = QComboBox()
+        for label, w, h in showcase_mod.ANIM_SIZES:
+            self.anim_size_combo.addItem(f"{w}×{h}", (w, h))
+        self.anim_size_combo.setToolTip(_t("model_preview.anim_size_tip", "Size of the 360° animation"))
+        self.anim_format_combo = QComboBox()
+        self.anim_format_combo.addItem("GIF", "gif")
+        self.anim_format_combo.addItem("WebP", "webp")
+        self.anim_format_combo.setToolTip(_t(
+            "model_preview.anim_format_tip",
+            "GIF: plays everywhere (256 colors, larger file).\n"
+            "WebP: full color and a much smaller file; Discord and browsers play it."))
+        for combo in (self.photo_size_combo, self.anim_size_combo, self.anim_format_combo):
+            combo.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Fixed)
+            combo.setMinimumWidth(0)
+        opt_grid.addWidget(photo_lbl, 0, 0)
+        opt_grid.addWidget(self.photo_size_combo, 0, 1, 1, 2)
+        opt_grid.addWidget(anim_lbl, 1, 0)
+        opt_grid.addWidget(self.anim_size_combo, 1, 1)
+        opt_grid.addWidget(self.anim_format_combo, 1, 2)
+        opt_grid.setColumnStretch(1, 3)
+        opt_grid.setColumnStretch(2, 2)
+        sc.addLayout(opt_grid)
+        for combo, option, default in ((self.photo_size_combo, "showcase_photo_size", 1),
+                                       (self.anim_size_combo, "showcase_anim_size", 1),
+                                       (self.anim_format_combo, "showcase_anim_format", 0)):
+            try:
+                idx = int(store.get_option(option, default))
+            except (TypeError, ValueError):
+                idx = default
+            combo.setCurrentIndex(idx if 0 <= idx < combo.count() else default)
+            combo.currentIndexChanged.connect(lambda i, option=option: store.set_option(option, int(i)))
+
+        self.showcase_progress_row = QFrame()
+        self.showcase_progress_row.setObjectName("mpv_field")
+        self.showcase_progress_row.setAttribute(Qt.WA_StyledBackground, True)
+        pcol = QVBoxLayout(self.showcase_progress_row)
+        pcol.setContentsMargins(10, 6, 6, 8)
+        pcol.setSpacing(6)
+        ptop = QHBoxLayout()
+        ptop.setContentsMargins(0, 0, 0, 0)
+        ptop.setSpacing(6)
+        self.showcase_status = QLabel("")
+        ptop.addWidget(self.showcase_status, 1)
+        self.showcase_count = QLabel("")
+        self.showcase_count.setObjectName("mpv_field_value")
+        ptop.addWidget(self.showcase_count)
+        self.showcase_cancel_btn = QPushButton(_t("model_preview.cancel", "Cancel"))
+        self.showcase_cancel_btn.setObjectName("mpv_link_btn")
+        self.showcase_cancel_btn.setCursor(Qt.PointingHandCursor)
+        self.showcase_cancel_btn.clicked.connect(self._cancel_showcase)
+        ptop.addWidget(self.showcase_cancel_btn)
+        pcol.addLayout(ptop)
+        self.showcase_progress = QProgressBar()
+        self.showcase_progress.setTextVisible(False)
+        self.showcase_progress.setFixedHeight(6)
+        pcol.addWidget(self.showcase_progress)
+        self.showcase_progress_row.setVisible(False)
+        sc.addWidget(self.showcase_progress_row)
+
+        foot = QHBoxLayout()
+        foot.setSpacing(8)
+        self.showcase_info = ElidedLabel(_t("model_preview.showcase_where",
+                                            "Saved in Pictures › BeamSkin Studio › Showcase"))
+        self.showcase_info.setProperty("muted", True)
+        foot.addWidget(self.showcase_info, 1)
+        self.showcase_open_btn = QPushButton(_t("model_preview.open_folder", "📂 Open folder"))
+        self.showcase_open_btn.setToolTip(_t("model_preview.open_folder_tip",
+                                             "Open the Showcase folder (with the last saved file selected)"))
+        self.showcase_open_btn.setCursor(Qt.PointingHandCursor)
+        self.showcase_open_btn.clicked.connect(self._open_showcase_folder)
+        foot.addWidget(self.showcase_open_btn, 0, Qt.AlignVCenter)
+        sc.addLayout(foot)
+        side.addWidget(self.showcase_card)
+
+    def _showcase_name(self) -> str:
+        car = self._carid or "vehicle"
+        try:
+            from gui.state import state
+            names = {**(getattr(state, "vehicle_ids", None) or {}),
+                     **(getattr(state, "added_vehicles", None) or {})}
+            name = names.get(car)
+            car = name if isinstance(name, str) and name else car
+        except Exception:
+            pass
+        entry = self._config_entry if self._mode == "configs" else None
+        config = getattr(entry, "name", "") or ""
+        return showcase_mod.safe_name(f"{car} - {config}" if config else car)
+
+    def _start_showcase(self, kind: str):
+        if self._showcase_run is not None:
+            return
+        vp = self.viewport3d
+        if self._model is None or not hasattr(vp, "render_still"):
+            notify(self.window(), _t("model_preview.showcase_no_vehicle",
+                                     "Load a vehicle first, then take the pictures."), "warning")
+            return
+        if self._loading.isVisible():
+            notify(self.window(), _t("model_preview.showcase_wait",
+                                     "The vehicle is still loading. Try again when it's shown."), "info")
+            return
+        name = self._showcase_name()
+        root = showcase_mod.output_root()
+        stamp = time.strftime("%Y-%m-%d %H.%M.%S")
+        photo_size = self.photo_size_combo.currentData() or (1920, 1080)
+        animation = None
+        own_folder = False
+        if kind == "snapshot":
+            folder, size = root, photo_size
+            shots = showcase_mod.plan_snapshot(vp, size, folder, name)
+        elif kind == "photos":
+            folder, size = os.path.join(root, f"{name} {stamp}"), photo_size
+            while os.path.exists(folder):
+                folder += "+"
+            own_folder = True
+            shots = showcase_mod.plan_photo_set(vp, size, folder)
+        else:
+            folder, size = root, self.anim_size_combo.currentData() or (640, 360)
+            fmt = self.anim_format_combo.currentData() or "gif"
+            animation = os.path.join(root, f"{name} 360 {stamp}.{fmt}")
+            n = 2
+            while os.path.exists(animation):
+                animation = os.path.join(root, f"{name} 360 {stamp} ({n}).{fmt}")
+                n += 1
+            shots = showcase_mod.plan_turntable(vp, size)
+        if not shots:
+            notify(self.window(), _t("model_preview.showcase_no_parts",
+                                     "Nothing is shown to take pictures of. Show some parts first."), "warning")
+            return
+        model = self._model
+        run = showcase_mod.ShowcaseRun(
+            vp, shots, size, folder, animation=animation, own_folder=own_folder,
+            still_valid=lambda: self.viewport3d is vp and self._model is model, parent=self)
+        run.progress.connect(self._on_showcase_progress)
+        run.finished.connect(lambda paths, folder, kind=kind: self._on_showcase_done(kind, paths, folder))
+        run.failed.connect(self._on_showcase_failed)
+        run.cancelled.connect(lambda: self._end_showcase())
+        self._showcase_run = run
+        for b in (self.snapshot_btn, self.photo_set_btn, self.turntable_btn):
+            b.setEnabled(False)
+        self._showcase_kind = (kind, len(shots))
+        self._on_showcase_progress(0, run.total)
+        self.showcase_progress_row.setVisible(True)
+        print(f"[DEBUG] showcase: {kind} {size[0]}x{size[1]}, {len(shots)} renders -> {animation or folder}")
+        try:
+            run.start()
+        except OSError as e:
+            self._on_showcase_failed(f"{type(e).__name__}: {e}")
+
+    def _on_showcase_progress(self, done: int, total: int):
+        self.showcase_progress.setRange(0, max(1, total))
+        self.showcase_progress.setValue(done)
+        kind, renders = getattr(self, "_showcase_kind", ("", 0))
+        shown = max(0, renders - (1 if kind == "photos" else 0))
+        if done < renders:
+            frame = max(0, done - (renders - shown))
+            if kind == "turntable":
+                status = _t("model_preview.showcase_rendering_frames", "Rendering frames")
+            elif kind == "photos":
+                status = _t("model_preview.showcase_rendering_photos", "Taking photos")
+            else:
+                status = _t("model_preview.showcase_rendering_snapshot", "Taking the snapshot")
+            self.showcase_status.setText(status)
+            self.showcase_count.setText(f"{frame} / {shown}" if shown > 1 else "")
+        else:
+            if kind == "turntable":
+                fmt = (self.anim_format_combo.currentText() or "GIF")
+                status = _t("model_preview.showcase_encoding", "Making the {format}…", format=fmt)
+            else:
+                status = _t("model_preview.showcase_saving", "Saving…")
+            self.showcase_status.setText(status)
+            self.showcase_count.setText("")
+
+    def _end_showcase(self):
+        run, self._showcase_run = self._showcase_run, None
+        if run is not None:
+            run.deleteLater()
+        self.showcase_progress_row.setVisible(False)
+        for b in (self.snapshot_btn, self.photo_set_btn, self.turntable_btn):
+            b.setEnabled(True)
+
+    def _on_showcase_done(self, kind: str, paths: list, folder: str):
+        self._end_showcase()
+        name = self._showcase_name()
+        if kind == "photos":
+            self._showcase_last = (folder, None)
+            text = _t("model_preview.showcase_photos_saved", "Saved {count} photos of \u201c{name}\u201d.",
+                      count=len(paths), name=name)
+        elif kind == "snapshot":
+            self._showcase_last = (folder, paths[0] if paths else None)
+            text = _t("model_preview.showcase_snapshot_saved", "Saved a snapshot of \u201c{name}\u201d.",
+                      name=name)
+        else:
+            self._showcase_last = (folder, paths[0] if paths else None)
+            size_mb = os.path.getsize(paths[0]) / (1024 * 1024) if paths and os.path.isfile(paths[0]) else 0.0
+            text = _t("model_preview.showcase_anim_saved", "Saved the 360° animation of \u201c{name}\u201d ({size} MB).",
+                      name=name, size=f"{size_mb:.1f}")
+        print(f"[DEBUG] showcase: saved {len(paths)} file(s) in {folder}")
+        self.showcase_info.setText(_t("model_preview.showcase_last", "Last saved: {file}",
+                                      file=os.path.basename(self._showcase_last[1] or folder)))
+        self.showcase_info.setToolTip(self._showcase_last[1] or folder)
+        notify(self.window(), text, "success")
+
+    def _on_showcase_failed(self, reason: str):
+        self._end_showcase()
+        if reason == "changed":
+            text = _t("model_preview.showcase_changed",
+                      "The pictures were stopped because the vehicle changed. Take them again.")
+            kind = "warning"
+        else:
+            print(f"[ERROR] showcase: {reason}")
+            text = _t("model_preview.showcase_failed",
+                      "The pictures couldn't be saved. Turn on Log to File in Settings to see why.")
+            kind = "error"
+        notify(self.window(), text, kind)
+
+    def _cancel_showcase(self):
+        if self._showcase_run is not None:
+            self._showcase_run.cancel()
+
+    def _open_showcase_folder(self):
+        folder, file = self._showcase_last or (showcase_mod.output_root(), None)
+        try:
+            os.makedirs(folder, exist_ok=True)
+            if file and os.path.isfile(file) and os.name == "nt":
+                import subprocess
+                subprocess.Popen(["explorer", "/select,", os.path.normpath(file)])
+            elif os.name == "nt":
+                os.startfile(folder)
+            else:
+                from PySide6.QtCore import QUrl
+                from PySide6.QtGui import QDesktopServices
+                QDesktopServices.openUrl(QUrl.fromLocalFile(folder))
+        except OSError as e:
+            print(f"[WARNING] showcase: cannot open {folder}: {type(e).__name__}: {e}")
 
     def _begin_loading(self, detail: str = ""):
         self._loading_hide_timer.stop()
@@ -1627,10 +2732,25 @@ class ModelPreviewPanel(QWidget):
             self.uv_combo.blockSignals(False)
         self._model_key = source.key
         self._show_model(None)
-        self._begin_loading(source.label)
-        self.status.setText("Loading model…")
+        config = self._config_entry if self._configs_mode() else None
+        self._begin_loading(config.name if config is not None else source.label)
+        self.status.setText(f"Loading {config.name}…" if config is not None else "Loading model…")
+        chosen_parts = self._beamng_chosen_parts
+        game_placements = self._beamng_game_placements
+        if (
+            self._beamng_export_model
+            and source.carid
+            and self._beamng_export_model.casefold() != source.carid.casefold()
+        ):
+            chosen_parts = None
+            game_placements = None
+        mesh_names = self._beamng_mesh_names
+        if config is not None:
+            chosen_parts, mesh_names, game_placements = None, None, None
         worker = _LoadWorker(
-            self._token, source, self.uv_combo.currentIndex(), None, None, self._variant, self)
+            self._token, source, self.uv_combo.currentIndex(),
+            chosen_parts, mesh_names, self._variant, self,
+            game_placements=game_placements, config_entry=config)
         worker.done.connect(self._on_loaded)
         worker.finished.connect(worker.deleteLater)
         self._worker = worker
@@ -1643,14 +2763,14 @@ class ModelPreviewPanel(QWidget):
             self._handle_loaded(model, error)
         except Exception as e:
             self._end_loading()
-            self.status.setText(f"Preview error: {type(e).__name__}: {e}")
+            self.status.setText(f"The preview couldn\u2019t show this model. {_describe_error(e)}")
             print(f"[ERROR] model preview: {type(e).__name__}: {e}")
 
     def _handle_loaded(self, model, error: str):
         if model is None:
             self._show_model(None)
             self._end_loading()
-            self.status.setText(error or "Could not load the model.")
+            self.status.setText(error or "The model couldn\u2019t be loaded.")
             return
         if model.uv_set_count < 2 and self.uv_combo.currentIndex() != 0:
             self.uv_combo.blockSignals(True)
@@ -1662,7 +2782,14 @@ class ModelPreviewPanel(QWidget):
         self._show_model(model)
         self.uv_combo.setVisible(model.uv_set_count > 1)
         visible = self._default_visible_groups(model)
-        if self._beamng_mesh_names is not None:
+        if self._configs_mode():
+            self._fill_list(model, visible)
+            self.viewport3d.set_visible_groups(visible, refit=True)
+            active = sum(1 for g in model.groups if g.active)
+            parts = len({g.part for g in model.groups if g.active and g.part})
+            self._update_config_info(f"{parts} parts, {active} meshes"
+                                     + (f"  ·  {len(model.warnings)} note(s)" if model.warnings else ""))
+        elif self._beamng_mesh_names is not None:
             if not self._apply_beamng_part_selection(model):
                 self._fill_list(model, visible)
                 self.viewport3d.set_visible_groups(visible, refit=True)
@@ -1677,6 +2804,8 @@ class ModelPreviewPanel(QWidget):
         self._end_loading()
 
     def _default_visible_groups(self, model: PreviewModel) -> set[str]:
+        if self._configs_mode():
+            return _auto_names(model)
         selection = (
             store.get_selection(self._store_id, self._model_key, _AUTO_RULES)
             if self._store_id else None
@@ -1720,6 +2849,13 @@ class ModelPreviewPanel(QWidget):
 
     def _show_model(self, model: PreviewModel | None):
         self._model = model
+        if model is not None and self._carid and model.template_skin_bases is None:
+            try:
+                from core.uv_exporter.config_mesh import template_skin_bases
+                bases = template_skin_bases(self._carid, self._variant or "")
+                model.template_skin_bases = frozenset(bases) if bases else None
+            except Exception as e:
+                print(f"[WARNING] model preview: skin template materials: {type(e).__name__}: {e}")
         self.viewport3d.set_model(model)
         self.viewport3d.set_unskinned_groups(
             {g.name for g in model.groups if _is_glass(g.name)} if model is not None else set()
@@ -1732,10 +2868,14 @@ class ModelPreviewPanel(QWidget):
             self._cur_variant_material, self._variant_skin_group_names(model),
             full_res=self._cur_full)
         self._surface_materials = {}
+        self._layered_materials = {}
+        self._layered_loaded = False
         self._jobs.cancel("surfaces")
         if self._surface_busy:
             self._stop_surface_busy()
         self.viewport3d.set_surface_materials({})
+        if hasattr(self.viewport3d, "set_layered_materials"):
+            self.viewport3d.set_layered_materials({})
         self.viewport3d.set_surface_assignments({})
         if model is not None:
             self._submit_surface_job(model)
@@ -1771,7 +2911,7 @@ class ModelPreviewPanel(QWidget):
             if _is_plain(g.name):
                 tip += "\nInterior: drawn plain, the skin is not applied"
             if (
-                self._stage
+                self._active_stage()
                 and model.skin_materials is not None
                 and skin_groups is not None
                 and g.name not in skin_groups
@@ -1916,6 +3056,10 @@ class ModelPreviewPanel(QWidget):
             text += f"  ·  interior: {n_plain} parts (drawn without skin)"
         if self._gl_error:
             text = f"[3D error: {self._gl_error}]  " + text
+        summary = self._model.assembly_summary
+        self.status.setToolTip(summary)
+        if summary:
+            text += "\n" + summary
         self.status.setText(text)
 
     def _set_dirty(self, dirty: bool):
@@ -2029,7 +3173,7 @@ def _find_host() -> QWidget | None:
 class _OpeningPopup(QWidget):
 
     def __init__(self, parent: QWidget | None = None):
-        super().__init__(parent, Qt.Tool | Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint)
+        super().__init__(parent, Qt.Tool | Qt.FramelessWindowHint)
         self.setAttribute(Qt.WA_ShowWithoutActivating, True)
         self.setAttribute(Qt.WA_StyledBackground, True)
         self.setObjectName("mpv_opening")
@@ -2070,14 +3214,18 @@ class _OpeningPopup(QWidget):
 class ModelPreviewWindow(QWidget):
     closed = Signal()
 
-    DEFAULT_SIZE = (1460, 1000)
-    _GEOMETRY_OPTION = "window_geometry"
+    DEFAULT_SIZE = (1100, 760)
+    _GEOMETRY_OPTION = "window_geometry_v2"
 
     def __init__(self, texture_loader: Callable[[str], QImage | None], parent: QWidget | None = None):
         host = parent or _find_host()
         host = host.window() if host is not None else None
-        super().__init__(host, Qt.Window | Qt.WindowTitleHint | Qt.CustomizeWindowHint)
+        super().__init__(None, Qt.Window | Qt.WindowTitleHint | Qt.CustomizeWindowHint
+                         | Qt.WindowMinimizeButtonHint)
         self._host = host
+        self._minimised_with_host = False
+        if host is not None and not host.windowIcon().isNull():
+            self.setWindowIcon(host.windowIcon())
         self._geometry_restored = False
         self.setObjectName("modelPreviewWindow")
         self.setAttribute(Qt.WA_StyledBackground, True)
@@ -2087,27 +3235,45 @@ class ModelPreviewWindow(QWidget):
             host.installEventFilter(self)
 
         lay = QVBoxLayout(self)
-        lay.setContentsMargins(12, 10, 12, 12)
-        lay.setSpacing(8)
+        lay.setContentsMargins(0, 0, 0, 0)
+        lay.setSpacing(0)
 
-        header = QHBoxLayout()
-        header.setContentsMargins(0, 0, 0, 0)
-        self._title = QLabel("3D Preview")
-        self._title.setFont(font(14, "bold"))
+        bar = QFrame()
+        bar.setObjectName("mpv_topbar")
+        bar.setAttribute(Qt.WA_StyledBackground, True)
+        bar.setFixedHeight(54)
+        header = QHBoxLayout(bar)
+        header.setContentsMargins(16, 0, 12, 0)
+        header.setSpacing(10)
+        marker = QFrame()
+        marker.setObjectName("mpv_top_marker")
+        marker.setFixedSize(4, 20)
+        header.addWidget(marker)
+        self._title = QLabel("3D PREVIEW")
+        self._title.setObjectName("mpv_top_title")
+        self._title.setFont(font(13, "bold"))
         header.addWidget(self._title)
+        self._subtitle = QLabel("")
+        self._subtitle.setObjectName("mpv_top_sub")
+        header.addWidget(self._subtitle)
         header.addStretch(1)
         self.close_btn = QPushButton("✕  Close")
         self.close_btn.setObjectName("mpv_close")
         self.close_btn.setCursor(Qt.PointingHandCursor)
-        self.close_btn.setFixedHeight(32)
+        self.close_btn.setFixedHeight(34)
         self.close_btn.setMinimumWidth(100)
         self.close_btn.setToolTip("Close the 3D preview  (Esc)")
         self.close_btn.clicked.connect(self.close_preview)
         header.addWidget(self.close_btn)
-        lay.addLayout(header)
+        lay.addWidget(bar)
+
+        body = QVBoxLayout()
+        body.setContentsMargins(12, 12, 12, 12)
+        body.setSpacing(0)
+        lay.addLayout(body, 1)
 
         self.panel = ModelPreviewPanel(texture_loader)
-        lay.addWidget(self.panel, 1)
+        body.addWidget(self.panel, 1)
 
         self._awaiting = False
         self._popup: _OpeningPopup | None = None
@@ -2123,9 +3289,15 @@ class ModelPreviewWindow(QWidget):
         c = COLORS
         self.setStyleSheet(f"""
             QWidget#modelPreviewWindow {{ background:{c.get('app_bg', '#18181c')}; }}
+            QFrame#mpv_topbar {{
+                background:{c.get('topbar_bg', '#181818')}; border:none;
+                border-bottom:1px solid {c.get('border', '#3a3a42')};
+            }}
+            QFrame#mpv_top_marker {{ background:{c.get('accent', '#ff6600')}; border:none; border-radius:2px; }}
             QLabel {{ color:{c.get('text', '#ffffff')}; background:transparent; }}
+            QLabel#mpv_top_sub {{ color:{c.get('text_secondary', '#999999')}; font-size:13px; }}
             QPushButton#mpv_close {{
-                background:{c.get('card_bg', '#26262c')}; color:{c.get('text', '#ffffff')};
+                background:transparent; color:{c.get('text_secondary', '#999999')};
                 border:1px solid {c.get('border', '#3a3a42')}; border-radius:8px; padding:0 14px;
                 font-weight:bold;
             }}
@@ -2181,7 +3353,9 @@ class ModelPreviewWindow(QWidget):
 
     def setWindowTitle(self, title: str):
         super().setWindowTitle(title)
-        self._title.setText(title)
+        head, sep, rest = title.partition(" - ")
+        self._title.setText(head.upper())
+        self._subtitle.setText(_car_display_name(rest) if sep else "")
 
     def _restore_geometry(self):
         self._geometry_restored = True
@@ -2194,14 +3368,17 @@ class ModelPreviewWindow(QWidget):
         except Exception as e:
             print(f"[WARNING] model preview: could not restore window geometry: {type(e).__name__}: {e}")
         if not restored and self._host is not None:
-            size = self._host.size()
             screen = self._host.screen() or QApplication.primaryScreen()
+            size = QSize(*self.DEFAULT_SIZE)
+            host_geo = self._host.frameGeometry()
             if screen is not None:
                 avail = screen.availableGeometry()
+                size = QSize(max(760, min(int(avail.width() * 0.52), 1200)),
+                             max(560, min(int(avail.height() * 0.72), 860)))
                 size = size.boundedTo(avail.size() - QSize(40, 80))
             self.resize(size)
-            top_left = self._host.frameGeometry().topLeft()
-            x, y = top_left.x() + 60, top_left.y() + 60
+            x = host_geo.right() - size.width() - 24
+            y = host_geo.top() + 90
             if screen is not None:
                 avail = screen.availableGeometry()
                 x = max(avail.left(), min(x, avail.right() - size.width() - 20))
@@ -2225,8 +3402,18 @@ class ModelPreviewWindow(QWidget):
         self.close_preview()
 
     def eventFilter(self, obj, event):
-        if obj is self._host and event.type() == QEvent.Close and self.isVisible():
-            self.close_preview()
+        if obj is self._host:
+            if event.type() == QEvent.Close and self.isVisible():
+                self.close_preview()
+            elif event.type() == QEvent.WindowStateChange:
+                if self._host.isMinimized():
+                    if self.isVisible() and not self.isMinimized():
+                        self._minimised_with_host = True
+                        self.showMinimized()
+                elif self._minimised_with_host:
+                    self._minimised_with_host = False
+                    if self.isVisible() and self.isMinimized():
+                        self.showNormal()
         return super().eventFilter(obj, event)
 
     def showEvent(self, event):

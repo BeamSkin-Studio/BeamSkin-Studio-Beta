@@ -46,6 +46,8 @@ a = Analysis(
     hiddenimports=[
         "PySide6.QtSvg",
         "PySide6.QtNetwork",
+        "PIL.GifImagePlugin",      # 3D preview Showcase: 360° GIF
+        "PIL.WebPImagePlugin",     # 3D preview Showcase: 360° WebP
     ] + extra_hidden,
     hookspath=[],
     hooksconfig={},

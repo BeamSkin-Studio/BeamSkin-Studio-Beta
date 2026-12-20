@@ -9,8 +9,7 @@
         "ambientOcclusionMap": "/vehicles/wendover/wendover_main_ao.data.png",
         "baseColorMap": "/vehicles/wendover/wendover_main_b.color.png",
         "metallicMap": "/vehicles/wendover/wendover_main_m.data.png",
-        "metallicFactor": 0,
-        "roughnessFactor": 0.15,
+        "metallicFactor": 1,
         "normalMap": "/vehicles/wendover/wendover_n.normal.png",
         "roughnessMap": "/vehicles/wendover/wendover_main_r.data.png",
         "useAnisotropic": true

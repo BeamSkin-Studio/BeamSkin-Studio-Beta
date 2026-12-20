@@ -9,8 +9,7 @@
         "ambientOcclusionMap": "/vehicles/wigeon/wigeon_main_ao.data.png",
         "baseColorMap": "/vehicles/wigeon/wigeon_main_b.color.png",
         "metallicMap": "/vehicles/wigeon/wigeon_main_m.data.png",
-        "metallicFactor": 0,
-        "roughnessFactor": 0.15,
+        "metallicFactor": 1,
         "normalMap": "vehicles/wigeon/wigeon_main_n.normal.png",
         "roughnessMap": "/vehicles/wigeon/wigeon_main_r.data.png",
         "useAnisotropic": true

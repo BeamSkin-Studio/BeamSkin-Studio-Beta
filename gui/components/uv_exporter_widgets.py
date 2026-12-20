@@ -4,6 +4,7 @@ from __future__ import annotations
 from PySide6.QtCore import QTimer, QSize, Qt, Signal
 from PySide6.QtGui import QColor, QPainter, QPixmap
 from PySide6.QtWidgets import (
+    QAbstractItemView,
     QColorDialog,
     QAbstractScrollArea,
     QHBoxLayout,
@@ -163,6 +164,9 @@ class GroupListWidget(QWidget):
 
         self.list_widget = CheckableListWidget()
         self.list_widget.setMinimumHeight(180)
+        self.list_widget.setSelectionMode(
+            QAbstractItemView.SelectionMode.NoSelection
+        )
         layout.addWidget(self.list_widget, 1)
 
         self.match_label = QLabel("")

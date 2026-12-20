@@ -10,7 +10,7 @@ from PySide6.QtWidgets import QMainWindow, QWidget, QLabel, QVBoxLayout, QHBoxLa
 from gui.theme import COLORS, APP_QSS, font
 from gui.state   import state
 from gui.icon_helper import set_window_icon
-from gui.widgets import Toast, FadeStack
+from gui.widgets import Toast, FadeStack, notify
 
 from gui.components.navigation import Topbar, Sidebar
 from gui.components.preview    import HoverPreviewManager, create_preview_overlay
@@ -214,6 +214,7 @@ class BeamSkinStudioApp(QMainWindow):
         idx = self._stack.indexOf(self.tabs[view_name])
         self._stack.setCurrentIndex(idx)
         self.current_tab = view_name
+        self._push_discord_activity()
 
 
     def _generate_mod(self):
@@ -234,9 +235,6 @@ class BeamSkinStudioApp(QMainWindow):
             gen.add_car_to_project(carid, display_name, variant)
             if hasattr(self, "preview_manager"):
                 self.preview_manager.hide_hover_preview(force=True)
-            self.show_notification(
-                f"Added {display_name} to project", type="success"
-            )
 
 
     def _refresh_vehicle_list(self):
@@ -268,14 +266,7 @@ class BeamSkinStudioApp(QMainWindow):
     def show_notification(
         self, message: str, type: str = "info", duration: int = 3000
     ):
-        cw = self.centralWidget() or self
-        toast = Toast(cw, message, kind=type, duration=duration)
-        toast.move(
-            cw.width()  - toast.width()  - 20,
-            cw.height() - toast.height() - 20,
-        )
-        toast.show()
-        toast.raise_()
+        notify(self, message, kind=type, duration=duration)
 
 
     def _load_logo_pixmap(self) -> Optional[QPixmap]:
@@ -287,7 +278,77 @@ class BeamSkinStudioApp(QMainWindow):
 
 
     def _post_init(self):
-        pass
+        self._start_discord_presence()
+
+    _DISCORD_TAB_TEXT = {
+        "carlist":      ("discord.car_list",     "Browsing the car list"),
+        "uv_exporter":  ("discord.uv_exporter",  "Exporting UV maps"),
+        "add_vehicles": ("discord.add_vehicles", "Adding vehicles"),
+        "online_tab":   ("discord.online",       "Browsing online skins"),
+        "howto":        ("discord.howto",        "Reading the guide"),
+        "settings":     ("discord.settings",     "Changing settings"),
+        "about":        ("discord.about",        "Looking around"),
+    }
+
+    def _start_discord_presence(self):
+        try:
+            from core.discord_presence import presence
+            from core.settings import is_discord_presence_enabled
+            self._discord = presence()
+            self._discord.start(is_discord_presence_enabled())
+        except Exception as e:
+            print(f"[WARNING] Discord presence unavailable: {type(e).__name__}: {e}")
+            self._discord = None
+            return
+        self._discord_timer = QTimer(self)
+        self._discord_timer.setInterval(3000)
+        self._discord_timer.timeout.connect(self._push_discord_activity)
+        self._discord_timer.start()
+        QApplication.instance().aboutToQuit.connect(self._discord.stop)
+        self._push_discord_activity()
+
+    def _project_car_text(self) -> str:
+        gen = self.tabs.get("generator")
+        cars = getattr(gen, "project_data", {}).get("cars", {}) if gen else {}
+        if not cars:
+            return ""
+        key = getattr(gen, "selected_car_for_skin", None)
+        car = cars.get(key) or next(iter(cars.values()))
+        name = car.get("display_name") or car.get("base_carid") or ""
+        if len(cars) > 1:
+            return t("discord.more_cars", name=name, count=len(cars) - 1)
+        return name
+
+    def discord_activity(self) -> dict:
+        tab = getattr(self, "current_tab", "generator")
+        if tab == "generator":
+            car = self._project_car_text()
+            details = (t("discord.making_skin", default="Making a skin") if car
+                       else t("discord.starting_project", default="Starting a skin project"))
+        else:
+            key, default = self._DISCORD_TAB_TEXT.get(tab, ("discord.about", "Looking around"))
+            details, car = t(key, default=default), ""
+        activity = {
+            "details": details[:128],
+            "timestamps": {"start": self._discord.started_at},
+            "buttons": [
+                {"label": t("discord.button_get", default="Get BeamSkin Studio")[:32],
+                 "url": "https://beamskin-studio.github.io/BeamSkin-Studio-Beta/"},
+                {"label": t("discord.button_discord", default="Join the Discord")[:32],
+                 "url": "https://discord.gg/mbr3YxZzrr"},
+            ],
+        }
+        if len(car) >= 2:
+            activity["state"] = car[:128]
+        return activity
+
+    def _push_discord_activity(self):
+        if getattr(self, "_discord", None) is None:
+            return
+        try:
+            self._discord.update(self.discord_activity())
+        except Exception as e:
+            print(f"[WARNING] _push_discord_activity: {type(e).__name__}: {e}")
 
     def _apply_language_early(self):
         try:
@@ -357,7 +418,7 @@ class BeamSkinStudioApp(QMainWindow):
                 print(f"[WARNING] _done: could not apply wizard language: {e}")
             self._refresh_all_tabs()
             if paths.get("beamng_install") or paths.get("mods_folder"):
-                self.show_notification("Setup complete! Paths saved.", type="success")
+                self.show_notification(t("project.notification.setup_complete"), type="success")
             QTimer.singleShot(400, self.show_startup_warning)
 
         show_setup_wizard(self, state.colors, _done)
@@ -396,20 +457,25 @@ class BeamSkinStudioApp(QMainWindow):
         QTimer.singleShot(100, lambda: self.show_legacy_migration_prompt(_after_legacy_check))
 
 
-    def closeEvent(self, event):
-        print("[DEBUG] closeEvent: application closing")
+    _close_confirmed = False
 
+    def confirm_close(self) -> bool:
         gen = self.tabs.get("generator")
         if gen is not None and getattr(gen, "_project_dirty", False):
-            print("[DEBUG] closeEvent: unsaved project changes detected, confirming with user")
-            proceed = gen._confirm_discard_if_dirty(
+            print("[DEBUG] confirm_close: unsaved project changes detected, confirming with user")
+            return gen._confirm_discard_if_dirty(
                 "project.unsaved.close_message",
                 "project.unsaved.close_title",
             )
-            if not proceed:
-                print("[DEBUG] closeEvent: user cancelled close due to unsaved changes")
-                event.ignore()
-                return
+        return True
+
+    def closeEvent(self, event):
+        print("[DEBUG] closeEvent: application closing")
+
+        if not self._close_confirmed and not self.confirm_close():
+            print("[DEBUG] closeEvent: user cancelled close due to unsaved changes")
+            event.ignore()
+            return
 
         print("[DEBUG] Shutting down BeamSkin Studio...")
         event.accept()

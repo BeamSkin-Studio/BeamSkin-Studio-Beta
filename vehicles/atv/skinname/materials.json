@@ -6,10 +6,9 @@
     "persistentId": "8b9862de-3ff8-4d88-a908-ce3c867baf8a",
     "Stages": [
       {
-        "roughnessFactor": 0.15,
         "ambientOcclusionMap": "/vehicles/atv/atv_body_ao.data.png",
         "baseColorMap": "/vehicles/atv/atv_body_b.color.png",
-        "metallicFactor": 0,
+        "metallicFactor": 1,
         "metallicMap": "/vehicles/atv/atv_body_m.data.png",
         "normalMap": "/vehicles/atv/atv_body_nm.normal.png",
 		"opacityMapUseUV": 1,

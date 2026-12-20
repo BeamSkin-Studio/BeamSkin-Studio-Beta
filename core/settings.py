@@ -411,7 +411,9 @@ def _reload_added_vehicles() -> None:
             return
     try:
         with open(path, "r", encoding="utf-8") as f:
-            added_vehicles = json.load(f)
+            raw = json.load(f)
+        added_vehicles = {k: v for k, v in (raw or {}).items()
+                          if not str(k).startswith("__") and isinstance(v, str)}
         print(f"[DEBUG] _reload_added_vehicles: loaded {len(added_vehicles)} vehicle(s)")
     except Exception as e:
         print(f"[DEBUG] _reload_added_vehicles: ERROR reading {path!r}: {e} — using empty dict")
@@ -485,4 +487,14 @@ def get_preview_renderer() -> str:
 def set_preview_renderer(value: str):
     print(f"[DEBUG] set_preview_renderer: {value!r}")
     app_settings["preview_renderer"] = str(value or "auto")
+    save_settings()
+
+
+def is_discord_presence_enabled() -> bool:
+    return bool(app_settings.get("discord_presence", True))
+
+
+def set_discord_presence_enabled(enabled: bool):
+    print(f"[DEBUG] set_discord_presence_enabled: {bool(enabled)}")
+    app_settings["discord_presence"] = bool(enabled)
     save_settings()

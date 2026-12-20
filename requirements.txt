@@ -7,6 +7,12 @@ PySide6>=6.5.0
 Pillow>=10.0.0
 imageio>=2.28.0
 
+# ── 3D preview ────────────────────────────────────────────────────────────────
+numpy>=1.24
+wgpu>=0.32,<0.33          # game-accurate renderer (D3D12 / Vulkan / Metal); OpenGL is the fallback
+msgpack>=1.0             # compiled game meshes (.cdae / .cached.dts) of mods that ship no .dae
+zstandard>=0.21          # zstd-compressed compiled meshes
+
 # ── HTTP Requests (update checker, online tab) ────────────────────────────────
 requests>=2.31.0
 deep-translator>=1.11.4

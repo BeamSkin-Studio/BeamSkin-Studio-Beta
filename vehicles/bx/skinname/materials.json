@@ -10,10 +10,9 @@
         "baseColorMap": "/vehicles/bx/bx_main_b.color.png",
         "clearCoatFactor": 1,
         "diffuseMapUseUV": null,
-        "metallicFactor": 0,
+        "metallicFactor": 1,
         "metallicMap": "/vehicles/bx/bx_main_m.data.png",
         "normalMap": "/vehicles/bx/bx_main_nm.normal.png",
-        "roughnessFactor": 0.15,
         "roughnessMap": "/vehicles/bx/bx_main_r.data.png"
       },
       {
@@ -50,8 +49,7 @@
         "ambientOcclusionMap": "/vehicles/bx/bx_aftermarket_ao.data.png",
         "baseColorMap": "/vehicles/bx/bx_aftermarket_b.color.png",
         "metallicMap": "/vehicles/bx/bx_aftermarket_m.data.png",
-        "metallicFactor": 0,
-        "roughnessFactor": 0.15,
+        "metallicFactor": 1,
         "normalMap": "vehicles/bx/bx_aftermarket_nm.normal.png",
         "roughnessMap": "/vehicles/bx/bx_aftermarket_r.data.png",
         "useAnisotropic": true

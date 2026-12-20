@@ -9,8 +9,7 @@
         "ambientOcclusionMap": "/vehicles/common/cargobox_ao.data.png",
         "baseColorMap": "/vehicles/common/cargobox_b.color.png",
         "metallicMap": "/vehicles/common/cargobox_m.data.png",
-        "metallicFactor": 0,
-        "roughnessFactor": 0.15,
+        "metallicFactor": 1,
         "normalMap": "vehicles/common/cargobox_n.dds",
         "roughnessMap": "/vehicles/common/cargobox_r.data.png",
         "useAnisotropic": true
@@ -51,8 +50,7 @@
         "ambientOcclusionMap": "/vehicles/common/pickup/pickup_main_ao.color.dds",
         "baseColorMap": "/vehicles/common/pickup/pickup_main_b.color.dds",
         "metallicMap": "/vehicles/common/pickup/pickup_main_m.data.dds",
-        "metallicFactor": 0,
-        "roughnessFactor": 0.15,
+        "metallicFactor": 1,
         "normalMap": "vehicles/common/pickup/pickup_n.dds",
         "roughnessMap": "/vehicles/common/pickup/pickup_main_r.data.dds",
         "useAnisotropic": true

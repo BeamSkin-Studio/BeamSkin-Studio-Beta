@@ -9,8 +9,7 @@
         "ambientOcclusionMap": "/vehicles/etki/etki_main_ao.data.png",
         "baseColorMap": "/vehicles/etki/etki_main_alt_b.color.png",
         "metallicMap": "/vehicles/etki/etki_main_alt_m.data.png",
-        "metallicFactor": 0,
-        "roughnessFactor": 0.15,
+        "metallicFactor": 1,
         "normalMap": "vehicles/etki/etki_main_n.normal.png",
         "roughnessMap": "/vehicles/etki/etki_main_alt_r.data.png",
         "useAnisotropic": true

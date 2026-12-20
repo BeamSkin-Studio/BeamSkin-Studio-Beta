@@ -6,13 +6,16 @@ import traceback
 import numpy as np
 from PySide6.QtCore import QPoint, Qt, QTimer, Signal
 from PySide6.QtGui import QColor, QImage, QMatrix4x4, QSurfaceFormat, QVector2D, QVector3D, QVector4D
-from PySide6.QtOpenGL import QOpenGLBuffer, QOpenGLShader, QOpenGLShaderProgram, QOpenGLTexture
+from PySide6.QtOpenGL import (QOpenGLBuffer, QOpenGLFramebufferObject, QOpenGLFramebufferObjectFormat,
+                               QOpenGLShader, QOpenGLShaderProgram, QOpenGLTexture)
 from PySide6.QtOpenGLWidgets import QOpenGLWidget
 
 from core.model_preview.dae_geometry import PreviewModel
 from gui.components.viewport_common import (
     DEFAULT_PITCH, DEFAULT_YAW, TEX_CAP_FULL, TEX_CAP_NORMAL,
-    build_ranges, build_surface_ranges, compute_fit, group_bounds, looks_like_software, pot,
+    build_ranges, build_surface_groups, build_surface_ranges, compute_fit, fit_box,
+    fit_texture_size, group_bounds, log_render_groups, looks_like_software,
+    surface_material_mode,
 )
 
 GL_FLOAT = 0x1406
@@ -26,6 +29,7 @@ GL_VENDOR_INFO_RENDERER = 0x1F01
 GL_BLEND = 0x0BE2
 GL_SRC_ALPHA = 0x0302
 GL_ONE_MINUS_SRC_ALPHA = 0x0303
+GL_POLYGON_OFFSET_FILL = 0x8037
 
 _VERTEX = """
 attribute vec3 aPos;
@@ -79,6 +83,10 @@ uniform vec2 uDetailScale;
 uniform vec4 uMat;        // roughness, metallic, clearcoat, retroreflectivity
 uniform float uCoatRough;
 uniform float uAlpha;
+uniform float uAlphaRef;
+uniform int uAlphaTest;
+uniform int uStockTranslucent;
+uniform int uStockMat;
 varying vec3 vN;
 varying vec2 vUv;
 varying vec2 vUv0;
@@ -95,10 +103,10 @@ void main() {
     if (uHasTex == 1) {
         vec4 t = texture2D(uTex, vUv);
         c = t.rgb;
-        if (uMatMode == 1) cover = t.a;
+        if (uMatMode == 1 && uStockMat == 0) cover = t.a;
     }
     // opacity mask kept in its own image: BeamNG reads it on UV 0 while the livery colour is on UV 1
-    if (uMatMode == 1 && uHasMask == 1) {
+    if (uMatMode == 1 && uStockMat == 0 && uHasMask == 1) {
         cover = texture2D(uMask, uMaskUv0 == 1 ? vUv0 : vUv).r;
     }
     if (uMatMode == 0) {
@@ -172,12 +180,18 @@ void main() {
     // mask the layers below / the car paint are drawn untouched
     vec3 lit = mix(below * light, c * light * (1.0 - 0.6 * metal), cover);
     vec3 col = lit + spec + vec3(coat * cover) + retro;
+    if (uStockMat == 1) {
+        float alpha = uHasTex == 1 ? texture2D(uTex, vUv).a : 1.0;
+        if (uAlphaTest == 1 && alpha < uAlphaRef) discard;
+        gl_FragColor = vec4(clamp(col, 0.0, 1.0),
+                            uStockTranslucent == 1 ? alpha : 1.0);
+        return;
+    }
     gl_FragColor = vec4(clamp(col, 0.0, 1.0), uAlpha);
 }
 """
 
 
-_pot = pot
 _TEX_CAP_NORMAL = TEX_CAP_NORMAL
 _TEX_CAP_FULL = TEX_CAP_FULL
 
@@ -198,6 +212,7 @@ class ModelViewport(QOpenGLWidget):
         self.setMouseTracking(False)
 
         self._model: PreviewModel | None = None
+        self._still_size = None
         self._model_dirty = False
         self._group_bounds: list[tuple[np.ndarray, np.ndarray]] = []
         self._visible: set[str] = set()
@@ -234,6 +249,7 @@ class ModelViewport(QOpenGLWidget):
         self._smat_textures: dict[str, dict[str, QOpenGLTexture]] = {}
         self._smat_assign: dict[str, str] = {}
         self._smat_ranges: dict[str, list[tuple[int, int]]] = {}
+        self._smat_group_ranges: dict[str, list[tuple[str, int, int]]] = {}
         self._smat_dirty = False
         self._palette_colors = [(1.0, 0.0, 0.0), (0.0, 1.0, 0.0), (0.0, 0.0, 1.0)]
         self._paint = QVector3D(0.92, 0.92, 0.93)
@@ -292,6 +308,7 @@ class ModelViewport(QOpenGLWidget):
     def set_visible_groups(self, names: set[str], refit: bool = False):
         self._visible = set(names)
         self._rebuild_ranges()
+        log_render_groups(self._model, self._visible, self._ranges, self._group_bounds, "OpenGL")
         if refit or (not self._fitted and self._visible):
             self.fit_view()
         self.update()
@@ -299,9 +316,9 @@ class ModelViewport(QOpenGLWidget):
     def set_texture_image(self, image: QImage | None, full_res: bool = False):
         if image is not None and not image.isNull():
             cap = _TEX_CAP_FULL if full_res else _TEX_CAP_NORMAL
-            w, h = _pot(image.width(), cap), _pot(image.height(), cap)
+            w, h = fit_texture_size(image.width(), image.height(), cap)
             if (w, h) != (image.width(), image.height()):
-                image = image.scaled(w, h, Qt.IgnoreAspectRatio, Qt.SmoothTransformation)
+                image = image.scaled(w, h, Qt.KeepAspectRatio, Qt.SmoothTransformation)
             image = image.convertToFormat(QImage.Format_RGBA8888)
         else:
             image = None
@@ -316,10 +333,10 @@ class ModelViewport(QOpenGLWidget):
             if material.albedo is not None:
                 self.set_texture_image(material.albedo, full_res=full_res)
             if material.detail is not None and not material.detail.isNull():
-                w, h = _pot(material.detail.width(), 1024), _pot(material.detail.height(), 1024)
+                w, h = fit_texture_size(material.detail.width(), material.detail.height(), 1024)
                 detail = material.detail
                 if (w, h) != (detail.width(), detail.height()):
-                    detail = detail.scaled(w, h, Qt.IgnoreAspectRatio, Qt.SmoothTransformation)
+                    detail = detail.scaled(w, h, Qt.KeepAspectRatio, Qt.SmoothTransformation)
                 detail = detail.convertToFormat(QImage.Format_RGBA8888)
         self._detail_image = detail
         self._detail_dirty = True
@@ -327,9 +344,9 @@ class ModelViewport(QOpenGLWidget):
         if material is not None and material.palette is not None and not material.palette.isNull():
             cap = _TEX_CAP_FULL if full_res else _TEX_CAP_NORMAL
             palette = material.palette
-            w, h = _pot(palette.width(), cap), _pot(palette.height(), cap)
+            w, h = fit_texture_size(palette.width(), palette.height(), cap)
             if (w, h) != (palette.width(), palette.height()):
-                palette = palette.scaled(w, h, Qt.IgnoreAspectRatio, Qt.SmoothTransformation)
+                palette = palette.scaled(w, h, Qt.KeepAspectRatio, Qt.SmoothTransformation)
             palette = palette.convertToFormat(QImage.Format_RGBA8888)
         self._palette_image = palette
         self._palette_dirty = True
@@ -337,9 +354,9 @@ class ModelViewport(QOpenGLWidget):
         if material is not None and material.surface is not None and not material.surface.isNull():
             cap = _TEX_CAP_FULL if full_res else _TEX_CAP_NORMAL
             surface = material.surface
-            w, h = _pot(surface.width(), cap), _pot(surface.height(), cap)
+            w, h = fit_texture_size(surface.width(), surface.height(), cap)
             if (w, h) != (surface.width(), surface.height()):
-                surface = surface.scaled(w, h, Qt.IgnoreAspectRatio, Qt.SmoothTransformation)
+                surface = surface.scaled(w, h, Qt.KeepAspectRatio, Qt.SmoothTransformation)
             surface = surface.convertToFormat(QImage.Format_RGBA8888)
         self._surface_image = surface
         self._surface_dirty = True
@@ -347,9 +364,9 @@ class ModelViewport(QOpenGLWidget):
         if material is not None and getattr(material, "under", None) is not None and not material.under.isNull():
             cap = _TEX_CAP_FULL if full_res else _TEX_CAP_NORMAL
             under = material.under
-            uw, uh = _pot(under.width(), cap), _pot(under.height(), cap)
+            uw, uh = fit_texture_size(under.width(), under.height(), cap)
             if (uw, uh) != (under.width(), under.height()):
-                under = under.scaled(uw, uh, Qt.IgnoreAspectRatio, Qt.SmoothTransformation)
+                under = under.scaled(uw, uh, Qt.KeepAspectRatio, Qt.SmoothTransformation)
             under = under.convertToFormat(QImage.Format_RGBA8888)
         self._under_image = under
         self._under_dirty = True
@@ -357,9 +374,9 @@ class ModelViewport(QOpenGLWidget):
         if material is not None and getattr(material, "mask", None) is not None and not material.mask.isNull():
             cap = _TEX_CAP_FULL if full_res else _TEX_CAP_NORMAL
             mask = material.mask
-            mw, mh = _pot(mask.width(), cap), _pot(mask.height(), cap)
+            mw, mh = fit_texture_size(mask.width(), mask.height(), cap)
             if (mw, mh) != (mask.width(), mask.height()):
-                mask = mask.scaled(mw, mh, Qt.IgnoreAspectRatio, Qt.SmoothTransformation)
+                mask = mask.scaled(mw, mh, Qt.KeepAspectRatio, Qt.SmoothTransformation)
             mask = mask.convertToFormat(QImage.Format_RGBA8888)
         self._mask_image = mask
         self._mask_dirty = True
@@ -381,9 +398,9 @@ class ModelViewport(QOpenGLWidget):
             ):
                 if image is None or image.isNull():
                     continue
-                width, height = _pot(image.width(), image_cap), _pot(image.height(), image_cap)
+                width, height = fit_texture_size(image.width(), image.height(), image_cap)
                 if (width, height) != (image.width(), image.height()):
-                    image = image.scaled(width, height, Qt.IgnoreAspectRatio, Qt.SmoothTransformation)
+                    image = image.scaled(width, height, Qt.KeepAspectRatio, Qt.SmoothTransformation)
                 self._variant_images[name] = image.convertToFormat(QImage.Format_RGBA8888)
         self._variant_dirty = True
         self._rebuild_ranges()
@@ -397,9 +414,9 @@ class ModelViewport(QOpenGLWidget):
             for name, image in (("albedo", material.albedo), ("surface", material.surface)):
                 if image is None or image.isNull():
                     continue
-                w, h = _pot(image.width(), 1024), _pot(image.height(), 1024)
+                w, h = fit_texture_size(image.width(), image.height(), 1024)
                 if (w, h) != (image.width(), image.height()):
-                    image = image.scaled(w, h, Qt.IgnoreAspectRatio, Qt.SmoothTransformation)
+                    image = image.scaled(w, h, Qt.KeepAspectRatio, Qt.SmoothTransformation)
                 entry[name] = image.convertToFormat(QImage.Format_RGBA8888)
             images[key] = entry
         self._smat_images = images
@@ -420,6 +437,8 @@ class ModelViewport(QOpenGLWidget):
         assign = {g: k for g, k in self._smat_assign.items() if k in self._smat_images}
         surface = frozenset(assign)
         self._smat_ranges = build_surface_ranges(self._model, self._visible, self._unskinned, assign)
+        self._smat_group_ranges = build_surface_groups(
+            self._model, self._visible, self._unskinned, assign)
         self._ranges = build_ranges(
             self._model, self._visible, self._unskinned, self._plain, self._skin_groups, surface
         )
@@ -444,6 +463,52 @@ class ModelViewport(QOpenGLWidget):
         self._yaw = DEFAULT_YAW
         self._pitch = DEFAULT_PITCH
         self.fit_view()
+
+    def camera(self) -> dict:
+        t = self._target
+        return {"yaw": float(self._yaw), "pitch": float(self._pitch), "distance": float(self._distance),
+                "target": np.array([t.x(), t.y(), t.z()], dtype=np.float64)}
+
+    def framing_box(self):
+        return fit_box(self._model, self._group_bounds, self._visible)
+
+    def render_still(self, width: int, height: int, camera: dict | None = None,
+                     meter: bool = True, supersample: float = 1.0) -> QImage | None:
+        if self._failed or self._model is None or not self._gl_ready:
+            return None
+        w, h = max(1, int(width)), max(1, int(height))
+        saved = (self._yaw, self._pitch, self._distance, self._target)
+        self.makeCurrent()
+        fbo = None
+        try:
+            if camera:
+                self._yaw = float(camera.get("yaw", self._yaw))
+                self._pitch = max(-89.0, min(89.0, float(camera.get("pitch", self._pitch))))
+                self._distance = float(camera.get("distance", self._distance))
+                if camera.get("target") is not None:
+                    c = camera["target"]
+                    self._target = QVector3D(float(c[0]), float(c[1]), float(c[2]))
+            fmt = QOpenGLFramebufferObjectFormat()
+            fmt.setAttachment(QOpenGLFramebufferObject.CombinedDepthStencil)
+            fmt.setSamples(4)
+            fbo = QOpenGLFramebufferObject(w, h, fmt)
+            if not fbo.isValid() or not fbo.bind():
+                return None
+            self._still_size = (w, h)
+            self.paintGL()
+            fbo.release()
+            img = fbo.toImage()
+            return None if img.isNull() else img.convertToFormat(QImage.Format_RGB32)
+        finally:
+            self._still_size = None
+            self._yaw, self._pitch, self._distance, self._target = saved
+            if fbo is not None:
+                fbo.release()
+                del fbo
+            self.doneCurrent()
+
+    def release_stills(self):
+        self.update()
 
     def initializeGL(self):
         try:
@@ -636,7 +701,7 @@ class ModelViewport(QOpenGLWidget):
             if img.width() <= 256:
                 break
             print(f"[WARNING] model preview: texture {img.width()}x{img.height()} failed, retrying at half size")
-            img = img.scaled(img.width() // 2, img.height() // 2, Qt.IgnoreAspectRatio, Qt.SmoothTransformation)
+            img = img.scaled(img.width() // 2, img.height() // 2, Qt.KeepAspectRatio, Qt.SmoothTransformation)
         return None
 
     def paintGL(self):
@@ -654,8 +719,11 @@ class ModelViewport(QOpenGLWidget):
         if self._buffer is None or not self._ranges or self._program is None:
             return
 
-        dpr = self.devicePixelRatioF()
-        w, h = max(1, int(self.width() * dpr)), max(1, int(self.height() * dpr))
+        if self._still_size is not None:
+            w, h = self._still_size
+        else:
+            dpr = self.devicePixelRatioF()
+            w, h = max(1, int(self.width() * dpr)), max(1, int(self.height() * dpr))
         gl.glViewport(0, 0, w, h)
         gl.glEnable(GL_DEPTH_TEST)
         gl.glDepthFunc(GL_LEQUAL)
@@ -676,7 +744,7 @@ class ModelViewport(QOpenGLWidget):
         glass = [(f, c) for f, c, mode in self._ranges if mode == 0]
 
         self._buffer.bind()
-        stride = 10 * 4
+        stride = 12 * 4
         locs = []
         for name, size, offset in (("aPos", 3, 0), ("aNrm", 3, 12), ("aUv", 2, 24), ("aUv2", 2, 32)):
             loc = prog.attributeLocation(name)
@@ -686,38 +754,69 @@ class ModelViewport(QOpenGLWidget):
                 locs.append(loc)
 
         prog.setUniformValue(prog.uniformLocation("uStockUv"), 0)
-        if self._smat_ranges:
+        prog.setUniformValue(prog.uniformLocation("uStockMat"), 0)
+        surface_blended = []
+        if self._smat_group_ranges:
             prog.setUniformValue(prog.uniformLocation("uStockUv"), 1)
             prog.setUniformValue("uBase", self._plain_base)
             prog.setUniformValue("uPaint", self._paint)
-            prog.setUniformValue("uAlpha", 1.0)
+            prog.setUniformValue1f(prog.uniformLocation("uAlpha"), 1.0)
             for name in ("uMatMode", "uHasDetail", "uHasPalette", "uHasUnder",
                          "uHasMask", "uMaskUv0", "uSurfUv0", "uUnderUv0", "uDetailUv0"):
                 prog.setUniformValue(prog.uniformLocation(name), 1 if name == "uMatMode" else 0)
             prog.setUniformValue("uDetailScale", QVector2D(1.0, 1.0))
-            for key, key_ranges in self._smat_ranges.items():
+            group_depths = {}
+            if self._model is not None:
+                for group, (low, high) in zip(self._model.groups, self._group_bounds):
+                    if np.isfinite(low).all() and np.isfinite(high).all():
+                        center = (low + high) * 0.5
+                        group_depths[group.name] = view.map(
+                            QVector3D(float(center[0]), float(center[1]), float(center[2]))
+                        ).z()
+            for key, key_ranges in self._smat_group_ranges.items():
                 material = self._smat_materials.get(key)
                 textures = self._smat_textures.get(key, {})
                 if material is None:
                     continue
+                mode = surface_material_mode(material)
                 albedo, surface = textures.get("albedo"), textures.get("surface")
                 prog.setUniformValue(prog.uniformLocation("uHasTex"), 1 if albedo is not None else 0)
                 prog.setUniformValue(prog.uniformLocation("uHasSurface"), 1 if surface is not None else 0)
+                prog.setUniformValue(prog.uniformLocation("uStockMat"), 1)
+                prog.setUniformValue(prog.uniformLocation("uAlphaTest"),
+                                     1 if mode == "alpha_test" else 0)
+                prog.setUniformValue(prog.uniformLocation("uStockTranslucent"),
+                                     1 if mode == "blend" else 0)
+                prog.setUniformValue1f(prog.uniformLocation("uAlphaRef"), float(getattr(material, "alpha_ref", 0.5)))
                 prog.setUniformValue("uMat", QVector4D(material.roughness, material.metallic,
                                                        material.clearcoat, 0.0))
-                prog.setUniformValue("uCoatRough", float(material.clearcoat_roughness))
+                prog.setUniformValue1f(prog.uniformLocation("uCoatRough"), float(material.clearcoat_roughness))
                 if albedo is not None:
                     albedo.bind(0)
                     prog.setUniformValue(prog.uniformLocation("uTex"), 0)
                 if surface is not None:
                     surface.bind(3)
                     prog.setUniformValue(prog.uniformLocation("uSurface"), 3)
-                for first, count in key_ranges:
-                    gl.glDrawArrays(GL_TRIANGLES, first, count)
+                for name, first, count in key_ranges:
+                    if mode == "blend":
+                        surface_blended.append((
+                            group_depths.get(name, 0.0), key, first, count,
+                            bool(getattr(material, "decal", False)),
+                        ))
+                    else:
+                        if getattr(material, "decal", False):
+                            gl.glEnable(GL_POLYGON_OFFSET_FILL)
+                            gl.glPolygonOffset(-1.0, -1.0)
+                        gl.glDrawArrays(GL_TRIANGLES, first, count)
+                        if getattr(material, "decal", False):
+                            gl.glDisable(GL_POLYGON_OFFSET_FILL)
                 if albedo is not None:
                     albedo.release(0)
                 if surface is not None:
                     surface.release(3)
+            prog.setUniformValue(prog.uniformLocation("uStockMat"), 0)
+            prog.setUniformValue(prog.uniformLocation("uAlphaTest"), 0)
+            prog.setUniformValue(prog.uniformLocation("uStockTranslucent"), 0)
             prog.setUniformValue(prog.uniformLocation("uStockUv"), 0)
 
         mat = self._material if self._texture is not None else None
@@ -725,14 +824,14 @@ class ModelViewport(QOpenGLWidget):
         if skinned:
             prog.setUniformValue("uBase", self._base)
             prog.setUniformValue("uPaint", self._paint)
-            prog.setUniformValue("uAlpha", 1.0)
+            prog.setUniformValue1f(prog.uniformLocation("uAlpha"), 1.0)
             prog.setUniformValue(prog.uniformLocation("uMatMode"), 1 if mat is not None else 0)
             prog.setUniformValue(prog.uniformLocation("uHasDetail"), 1 if has_detail else 0)
             if mat is not None:
                 prog.setUniformValue("uDetailScale", QVector2D(float(mat.detail_scale[0]), float(mat.detail_scale[1])))
                 prog.setUniformValue("uMat", QVector4D(mat.roughness, mat.metallic,
                                                        mat.clearcoat, mat.retroreflectivity))
-                prog.setUniformValue("uCoatRough", float(mat.clearcoat_roughness))
+                prog.setUniformValue1f(prog.uniformLocation("uCoatRough"), float(mat.clearcoat_roughness))
             if has_detail:
                 self._detail_texture.bind(1)
                 prog.setUniformValue(prog.uniformLocation("uDetail"), 1)
@@ -774,13 +873,24 @@ class ModelViewport(QOpenGLWidget):
             for first, count in skinned:
                 gl.glDrawArrays(GL_TRIANGLES, first, count)
 
+        if plain:
+            prog.setUniformValue("uBase", self._plain_base)
+            prog.setUniformValue1f(prog.uniformLocation("uAlpha"), 1.0)
+            prog.setUniformValue(prog.uniformLocation("uHasTex"), 0)
+            prog.setUniformValue(prog.uniformLocation("uMatMode"), 0)
+            prog.setUniformValue(prog.uniformLocation("uHasDetail"), 0)
+            prog.setUniformValue(prog.uniformLocation("uHasPalette"), 0)
+            prog.setUniformValue(prog.uniformLocation("uHasUnder"), 0)
+            for first, count in plain:
+                gl.glDrawArrays(GL_TRIANGLES, first, count)
+
         variant_mat = self._variant_material
         variant_textures = self._variant_textures
         variant_albedo = variant_textures.get("albedo")
         if variant_mat is not None and variant_albedo is not None and self._variant_ranges:
             prog.setUniformValue("uBase", self._base)
             prog.setUniformValue("uPaint", self._paint)
-            prog.setUniformValue("uAlpha", 1.0)
+            prog.setUniformValue1f(prog.uniformLocation("uAlpha"), 1.0)
             prog.setUniformValue(prog.uniformLocation("uMatMode"), 1)
             prog.setUniformValue(prog.uniformLocation("uHasTex"), 1)
             prog.setUniformValue(prog.uniformLocation("uHasDetail"),
@@ -790,7 +900,7 @@ class ModelViewport(QOpenGLWidget):
             prog.setUniformValue("uMat", QVector4D(
                 variant_mat.roughness, variant_mat.metallic,
                 variant_mat.clearcoat, variant_mat.retroreflectivity))
-            prog.setUniformValue("uCoatRough", float(variant_mat.clearcoat_roughness))
+            prog.setUniformValue1f(prog.uniformLocation("uCoatRough"), float(variant_mat.clearcoat_roughness))
             prog.setUniformValue(prog.uniformLocation("uHasSurface"),
                                  1 if variant_textures.get("surface") else 0)
             prog.setUniformValue(prog.uniformLocation("uHasUnder"),
@@ -822,20 +932,52 @@ class ModelViewport(QOpenGLWidget):
             for first, count in self._variant_ranges:
                 gl.glDrawArrays(GL_TRIANGLES, first, count)
 
-        if plain:
-            prog.setUniformValue("uBase", self._plain_base)
-            prog.setUniformValue("uAlpha", 1.0)
-            prog.setUniformValue(prog.uniformLocation("uHasTex"), 0)
-            prog.setUniformValue(prog.uniformLocation("uMatMode"), 0)
-            prog.setUniformValue(prog.uniformLocation("uHasDetail"), 0)
-            prog.setUniformValue(prog.uniformLocation("uHasPalette"), 0)
-            prog.setUniformValue(prog.uniformLocation("uHasUnder"), 0)
-            for first, count in plain:
+        if surface_blended:
+            gl.glEnable(GL_BLEND)
+            gl.glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA)
+            gl.glDepthMask(False)
+            for _depth, key, first, count, decal in sorted(surface_blended):
+                material = self._smat_materials[key]
+                textures = self._smat_textures.get(key, {})
+                albedo, surface = textures.get("albedo"), textures.get("surface")
+                prog.setUniformValue(prog.uniformLocation("uStockUv"), 1)
+                prog.setUniformValue(prog.uniformLocation("uStockMat"), 1)
+                prog.setUniformValue(prog.uniformLocation("uAlphaTest"),
+                                     1 if getattr(material, "alpha_test", False) else 0)
+                prog.setUniformValue(prog.uniformLocation("uStockTranslucent"), 1)
+                prog.setUniformValue1f(prog.uniformLocation("uAlphaRef"), float(getattr(material, "alpha_ref", 0.5)))
+                prog.setUniformValue1f(prog.uniformLocation("uAlpha"), 1.0)
+                prog.setUniformValue(prog.uniformLocation("uHasTex"), 1 if albedo is not None else 0)
+                prog.setUniformValue(prog.uniformLocation("uHasSurface"), 1 if surface is not None else 0)
+                prog.setUniformValue("uMat", QVector4D(material.roughness, material.metallic,
+                                                       material.clearcoat, 0.0))
+                prog.setUniformValue1f(prog.uniformLocation("uCoatRough"), float(material.clearcoat_roughness))
+                if albedo is not None:
+                    albedo.bind(0)
+                    prog.setUniformValue(prog.uniformLocation("uTex"), 0)
+                if surface is not None:
+                    surface.bind(3)
+                    prog.setUniformValue(prog.uniformLocation("uSurface"), 3)
+                if decal:
+                    gl.glEnable(GL_POLYGON_OFFSET_FILL)
+                    gl.glPolygonOffset(-1.0, -1.0)
                 gl.glDrawArrays(GL_TRIANGLES, first, count)
+                if decal:
+                    gl.glDisable(GL_POLYGON_OFFSET_FILL)
+                if albedo is not None:
+                    albedo.release(0)
+                if surface is not None:
+                    surface.release(3)
+            prog.setUniformValue(prog.uniformLocation("uStockUv"), 0)
+            prog.setUniformValue(prog.uniformLocation("uStockMat"), 0)
+            prog.setUniformValue(prog.uniformLocation("uAlphaTest"), 0)
+            prog.setUniformValue(prog.uniformLocation("uStockTranslucent"), 0)
+            gl.glDepthMask(True)
+            gl.glDisable(GL_BLEND)
 
         if glass:
             prog.setUniformValue("uBase", self._glass_base)
-            prog.setUniformValue("uAlpha", 0.38)
+            prog.setUniformValue1f(prog.uniformLocation("uAlpha"), 0.38)
             prog.setUniformValue(prog.uniformLocation("uHasTex"), 0)
             prog.setUniformValue(prog.uniformLocation("uMatMode"), 0)
             prog.setUniformValue(prog.uniformLocation("uHasDetail"), 0)

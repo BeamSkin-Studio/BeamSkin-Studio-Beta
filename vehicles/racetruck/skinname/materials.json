@@ -6,10 +6,9 @@
     "persistentId": "8b9862de-3ff8-4d88-a908-ce3c867baf8a",
     "Stages": [
       {
-        "roughnessFactor": 0.15,
         "ambientOcclusionMap": "/vehicles/racetruck/racetruck_body_o.data.png",
         "baseColorMap": "/vehicles/racetruck/racetruck_body_d.color.png",
-        "metallicFactor": 0,
+        "metallicFactor": 1,
         "metallicMap": "/vehicles/racetruck/racetruck_body_m.data.png",
         "normalMap": "vehicles/racetruck/racetruck_body_n.normal.png",
         "roughnessMap": "/vehicles/racetruck/racetruck_body_r.data.png"

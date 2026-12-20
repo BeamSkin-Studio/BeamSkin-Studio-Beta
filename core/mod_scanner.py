@@ -56,6 +56,9 @@ class DiscoveredVariant:
     temp_dir:     Optional[str] = None
     warnings:     List[str] = field(default_factory=list)
     info_json_path: Optional[str] = None
+    kind:         str = "variant"
+    single_layer: bool = False
+    new_materials: List[str] = field(default_factory=list)
 
     @property
     def ready(self) -> bool:
@@ -63,7 +66,7 @@ class DiscoveredVariant:
 
     @property
     def folder_preview(self) -> str:
-        return f"vehicles/{self.carid}/SKINNAME_{self.suffix}/"
+        return f"vehicles/{self.carid}/SKINNAME{self.suffix.upper()}/"
 
 
 ScanResult = Tuple[List[DiscoveredVehicle], List[DiscoveredVariant], Optional[str]]
@@ -143,6 +146,9 @@ def scan_mod_for_multiselect(
             "from_zip":     var.from_zip,
             "temp_dir":     var.temp_dir,
             "info_json_path": var.info_json_path,
+            "kind":         var.kind,
+            "single_layer": var.single_layer,
+            "new_materials": list(var.new_materials),
         })
 
     all_items   = vehicles_out + variants_out
@@ -221,6 +227,10 @@ def _scan_folder(
 
         if is_known:
             found = _scan_for_variants(carid, car_dir)
+            have = {v.suffix.lower() for v in found}
+            found += [v for v in _scan_for_addon_variants(carid, car_dir)
+                      if v.suffix.lower() not in have]
+            found += _scan_for_slot_variants(carid, car_dir, taken={v.suffix for v in found})
             print(f"[mod_scanner] _scan_folder: {carid!r} is known -> "
                   f"{len(found)} variant(s) found")
             variants.extend(found)
@@ -230,6 +240,7 @@ def _scan_folder(
                 print(f"[mod_scanner] _scan_folder: {carid!r} -> vehicle discovered "
                       f"(json={bool(v.json_path)}, jbeam={bool(v.jbeam_path)}, warnings={v.warnings})")
                 vehicles.append(v)
+                variants.extend(_scan_for_slot_variants(carid, car_dir))
             else:
                 print(f"[mod_scanner] _scan_folder: {carid!r} -> no usable JSON/JBEAM, skipped entirely")
 
@@ -250,6 +261,10 @@ def _scan_vehicle_dir(carid: str, car_dir: str) -> Optional[DiscoveredVehicle]:
     print(f"[DEBUG] _scan_vehicle_dir: carid={carid!r} car_dir={car_dir!r}")
     json_path    = _find_skin_json(car_dir, carid)
     jbeam_path   = _find_skin_jbeam(car_dir, carid)
+    main_slot = _skin_slot_sets(car_dir).get(_MAIN_SKIN_SLOT)
+    if main_slot:
+        jbeam_path = main_slot["jbeam"]
+        json_path = _skin_json_for_names(car_dir, main_slot["names"]) or json_path
     image_path   = _find_preview_image(car_dir)
     uv_map_paths = _find_uv_maps(car_dir)
     display      = _read_display_name(car_dir, carid)
@@ -322,6 +337,10 @@ def _scan_for_variants(carid: str, car_dir: str) -> List[DiscoveredVariant]:
             print(f"[DEBUG] _scan_for_variants: skipping suffix {suffix!r} "
                   f"(in skip list or too short)")
             continue
+        if suffix not in jbeam_by_suffix and _skins_only_own_materials(carid, json_by_suffix[suffix]):
+            print(f"[DEBUG] _scan_for_variants: skipping suffix {suffix!r} "
+                  f"(skin materials of the car's own body, no skin jbeam)")
+            continue
         results.append(DiscoveredVariant(
             carid=carid, suffix=suffix,
             display_name=suffix.replace("_", " ").title(),
@@ -335,6 +354,205 @@ def _scan_for_variants(carid: str, car_dir: str) -> List[DiscoveredVariant]:
 
     print(f"[DEBUG] _scan_for_variants: {carid!r} -> {len(results)} variant(s)")
     return results
+
+
+_PAINT_SKIN_RE = re.compile(r"^(.+?)\.skin\.(.+)$", re.IGNORECASE)
+_SKIN_MAP_KEYS = ("colorPaletteMap", "baseColorMap", "diffuseMap", "colorMap")
+
+
+def _read_json_lenient(path: str):
+    try:
+        with open(path, "r", encoding="utf-8-sig", errors="replace") as f:
+            text = f.read()
+    except OSError as e:
+        print(f"[DEBUG] _read_json_lenient: {path!r}: {e}")
+        return None
+    for candidate in (text, re.sub(r",(\s*[}\]])", r"\1", re.sub(r"(?<![:\"])//[^\n]*", "", text)),
+                      _strip_json_comments(text)):
+        try:
+            return json.loads(candidate, strict=False)
+        except ValueError:
+            continue
+    return None
+
+
+def _paint_skin_entries(path: str) -> dict:
+    data = _read_json_lenient(path)
+    if isinstance(data, dict):
+        return {str(k): v for k, v in data.items()
+                if _PAINT_SKIN_RE.match(str(k)) and isinstance(v, dict)}
+    try:
+        with open(path, "r", encoding="utf-8", errors="replace") as f:
+            text = f.read()
+    except OSError:
+        return {}
+    return {k: {} for k in re.findall(r'^\s*"([^"]+\.skin\.[^"]+)"\s*:', text, re.M)}
+
+
+def _template_skin_bases(carid: str) -> set:
+    roots = []
+    try:
+        from core.settings import get_vehicles_dir, get_bundle_path
+        roots = [get_vehicles_dir(), os.path.join(get_bundle_path(), "vehicles")]
+    except Exception as e:
+        print(f"[WARNING] _template_skin_bases: {type(e).__name__}: {e}")
+    bases: set = set()
+    for root in roots:
+        folder = os.path.join(root, carid)
+        try:
+            entries = os.listdir(folder)
+        except OSError:
+            continue
+        hit = next((e for e in entries if e.lower() == "skinname"), None)
+        if not hit:
+            continue
+        for dirpath, _dirs, files in os.walk(os.path.join(folder, hit)):
+            for fn in files:
+                if fn.lower().endswith("materials.json"):
+                    for name in _paint_skin_entries(os.path.join(dirpath, fn)):
+                        bases.add(_PAINT_SKIN_RE.match(name).group(1).casefold())
+        if bases:
+            break
+    return bases
+
+
+def _skins_only_own_materials(carid: str, json_path: str) -> bool:
+    entries = _paint_skin_entries(json_path)
+    if not entries:
+        return True
+    own = _template_skin_bases(carid)
+    if not own:
+        return False
+    return {_PAINT_SKIN_RE.match(n).group(1).casefold() for n in entries} <= own
+
+
+def _skin_textures(entries: dict) -> dict:
+    out: dict = {}
+    for name, definition in entries.items():
+        match = _PAINT_SKIN_RE.match(name)
+        base, skin = match.group(1).casefold(), match.group(2).casefold()
+        textures = out.setdefault(skin, {}).setdefault(base, set())
+        stages = definition.get("Stages") if isinstance(definition, dict) else None
+        for stage in stages if isinstance(stages, list) else []:
+            if not isinstance(stage, dict):
+                continue
+            for key in _SKIN_MAP_KEYS:
+                value = stage.get(key)
+                if isinstance(value, str) and "skin" in os.path.basename(value).lower():
+                    textures.add(value.strip().lstrip("/").casefold())
+    return out
+
+
+def _is_single_layer(entries: dict, own_bases: set) -> bool:
+    verdicts = []
+    for per_base in _skin_textures(entries).values():
+        own = set().union(*[t for b, t in per_base.items() if b in own_bases] or [set()])
+        new = set().union(*[t for b, t in per_base.items() if b not in own_bases] or [set()])
+        if own and new:
+            verdicts.append(bool(own & new))
+    return bool(verdicts) and all(verdicts)
+
+
+def _config_stems(car_dir: str) -> List[str]:
+    try:
+        return sorted(f[:-3] for f in os.listdir(car_dir) if f.lower().endswith(".pc"))
+    except OSError:
+        return []
+
+
+def _scan_for_addon_variants(carid: str, car_dir: str) -> List[DiscoveredVariant]:
+    try:
+        subdirs = sorted(e for e in os.listdir(car_dir) if os.path.isdir(os.path.join(car_dir, e)))
+    except OSError as e:
+        print(f"[DEBUG] _scan_for_addon_variants: cannot list {car_dir!r}: {e}")
+        return []
+    if not subdirs:
+        return []
+    own_bases = _template_skin_bases(carid)
+    stems = _config_stems(car_dir)
+    results: List[DiscoveredVariant] = []
+    for sub in subdirs:
+        group_dir = os.path.join(car_dir, sub)
+        daes, skin_jsons, skin_jbeams = [], [], []
+        for dirpath, _dirs, files in os.walk(group_dir):
+            for fn in sorted(files):
+                low = fn.lower()
+                path = os.path.join(dirpath, fn)
+                if low.endswith(".dae"):
+                    daes.append(path)
+                elif low.endswith("materials.json"):
+                    entries = _paint_skin_entries(path)
+                    if entries:
+                        skin_jsons.append((path, entries))
+                elif low.endswith(".jbeam") and _jbeam_is_skin(path):
+                    skin_jbeams.append(path)
+        if not daes or not skin_jsons:
+            print(f"[DEBUG] _scan_for_addon_variants: {sub!r}: daes={len(daes)} "
+                  f"skin_jsons={len(skin_jsons)} -> not an add-on body")
+            continue
+
+        def new_bases(entries):
+            return sorted({_PAINT_SKIN_RE.match(n).group(1).casefold() for n in entries} - own_bases)
+
+        json_path, entries = max(skin_jsons, key=lambda item: (len(new_bases(item[1])), len(item[1])))
+        added = new_bases(entries)
+        if not added:
+            print(f"[DEBUG] _scan_for_addon_variants: {sub!r}: skins only the car's own "
+                  f"materials {sorted(own_bases)} -> a skin pack, not an add-on body")
+            continue
+        single_layer = _is_single_layer(entries, own_bases)
+
+        suffix = re.sub(r"[^a-z0-9_]", "", sub.lower()) or "addon"
+        jbeam_path = next((p for p in skin_jbeams if "skin" in os.path.basename(p).lower()),
+                          skin_jbeams[0] if skin_jbeams else None)
+        warnings: List[str] = []
+        if not jbeam_path:
+            warnings.append("No skin JBEAM (paint_design part) found in the add-on folder")
+
+        key = suffix.replace("_", "")
+        matching = [s for s in stems if key in s.lower().replace("_", "")]
+        image_path = info_json_path = None
+        for stem in matching + stems:
+            for ext in (".jpg", ".jpeg"):
+                candidate = os.path.join(car_dir, stem + ext)
+                if image_path is None and os.path.isfile(candidate):
+                    image_path = candidate
+            info = os.path.join(car_dir, f"info_{stem}.json")
+            if info_json_path is None and os.path.isfile(info):
+                info_json_path = info
+            if image_path and info_json_path:
+                break
+
+        label = sub.replace("_", " ").strip().title() or suffix.title()
+        print(f"[DEBUG] _scan_for_addon_variants: {carid!r}+{suffix!r} json={json_path!r} "
+              f"jbeam={jbeam_path!r} new_materials={added} single_layer={single_layer} "
+              f"skins={len(_skin_textures(entries))}")
+        results.append(DiscoveredVariant(
+            carid=carid, suffix=suffix, display_name=label,
+            json_path=json_path, jbeam_path=jbeam_path,
+            image_path=image_path, uv_map_paths=_find_uv_maps(group_dir),
+            warnings=warnings, info_json_path=info_json_path,
+            kind="addon", single_layer=single_layer, new_materials=added,
+        ))
+    return results
+
+
+def scan_config_packs(root: str, known_carids: Optional[set]) -> dict:
+    vehicles_dir = _find_vehicles_dir(root) if root and os.path.isdir(root) else None
+    out: dict = {}
+    if not vehicles_dir:
+        return out
+    try:
+        entries = os.listdir(vehicles_dir)
+    except OSError:
+        return out
+    for carid in entries:
+        if known_carids is not None and carid not in known_carids:
+            continue
+        count = len(_config_stems(os.path.join(vehicles_dir, carid)))
+        if count:
+            out[carid] = count
+    return out
 
 
 def _list_vehicle_files(car_dir: str, suffix: str) -> List[str]:
@@ -476,6 +694,159 @@ def _jbeam_is_skin(path: str) -> bool:
         return False
 
 
+_MAIN_SKIN_SLOT = "paint_design"
+
+
+def _skin_parts(path: str) -> List[Tuple[str, str, str]]:
+    try:
+        from core.window_parts import parse_sjson
+        with open(path, "r", encoding="utf-8", errors="replace") as f:
+            data = parse_sjson(f.read())
+    except Exception as e:
+        print(f"[DEBUG] _skin_parts: cannot parse {path!r}: {type(e).__name__}: {e}")
+        return []
+    out: List[Tuple[str, str, str]] = []
+    if not isinstance(data, dict):
+        return out
+    for part in data.values():
+        if not isinstance(part, dict):
+            continue
+        name = part.get("globalSkin") or part.get("skinName")
+        slot = part.get("slotType")
+        if isinstance(name, str) and name and isinstance(slot, str) and slot:
+            skin_type = part.get("skinType") if isinstance(part.get("skinType"), str) else ""
+            out.append((slot, skin_type, name))
+    return out
+
+
+def _is_paint_slot(slot: str, skin_type: str) -> bool:
+    low = slot.lower()
+    return (low == _MAIN_SKIN_SLOT or low.startswith(("paint_design_", "skin_design_"))
+            or skin_type.lower() == _MAIN_SKIN_SLOT)
+
+
+def _skin_slot_sets(car_dir: str) -> dict:
+    by_slot: dict = {}
+    for path in _list_vehicle_files(car_dir, ".jbeam"):
+        try:
+            with open(path, "r", encoding="utf-8", errors="replace") as f:
+                head = f.read()
+        except OSError:
+            continue
+        if "globalSkin" not in head and "skinName" not in head:
+            continue
+        per_file: dict = {}
+        for slot, skin_type, name in _skin_parts(path):
+            if _is_paint_slot(slot, skin_type):
+                entry = per_file.setdefault(slot, {"names": set(), "skin_type": skin_type})
+                entry["names"].add(name.casefold())
+        for slot, entry in per_file.items():
+            best = by_slot.get(slot)
+            if best is None or len(entry["names"]) > len(best["names"]):
+                by_slot[slot] = {"jbeam": path, "names": entry["names"],
+                                 "skin_type": entry["skin_type"]}
+    return by_slot
+
+
+def _skin_json_for_names(car_dir: str, names: set) -> Optional[str]:
+    best, best_hits = None, 0
+    for path in _list_vehicle_files(car_dir, ".materials.json"):
+        hits = sum(1 for key in _paint_skin_entries(path)
+                   if _PAINT_SKIN_RE.match(key).group(2).casefold() in names)
+        if hits > best_hits:
+            best, best_hits = path, hits
+    return best
+
+
+def _slot_suffix(carid: str, slot: str) -> str:
+    low = slot.lower()
+    for prefix in ("skin_design_", "paint_design_", f"{carid.lower()}_", "skin_"):
+        if low.startswith(prefix):
+            low = low[len(prefix):]
+    return re.sub(r"[^a-z0-9_]", "", low).strip("_")
+
+
+def _slot_owner_label(car_dir: str, slot: str, suffix: str, car_name: str = "") -> str:
+    names: List[str] = []
+    pattern = re.compile(r'\[\s*"' + re.escape(slot) + r'"\s*,')
+    for path in _list_vehicle_files(car_dir, ".jbeam"):
+        try:
+            with open(path, "r", encoding="utf-8", errors="replace") as f:
+                text = f.read()
+        except OSError:
+            continue
+        if not pattern.search(text):
+            continue
+        try:
+            from core.window_parts import parse_sjson
+            data = parse_sjson(text)
+        except Exception:
+            continue
+        for part in (data.values() if isinstance(data, dict) else ()):
+            if not isinstance(part, dict):
+                continue
+            rows = part.get("slots2") or part.get("slots") or []
+            if any(isinstance(r, list) and r and r[0] == slot for r in rows):
+                info = part.get("information") if isinstance(part.get("information"), dict) else {}
+                if isinstance(info.get("name"), str) and info["name"].strip():
+                    names.append(re.sub(r"\s*\([^)]*\)\s*$", "", info["name"]).strip())
+    bases = sorted(set(n for n in names if n))
+    title = suffix.replace("_", " ").title()
+    if len(bases) == 1 and bases[0].casefold() not in car_name.casefold():
+        return f"{bases[0]} ({title})"
+    return title
+
+
+def _config_with_slot(car_dir: str, slot: str) -> Optional[str]:
+    for stem in _config_stems(car_dir):
+        data = _read_json_lenient(os.path.join(car_dir, stem + ".pc"))
+        parts = data.get("parts") if isinstance(data, dict) else None
+        if isinstance(parts, dict) and parts.get(slot):
+            return stem
+    return None
+
+
+def _scan_for_slot_variants(carid: str, car_dir: str, slot_sets: Optional[dict] = None,
+                            taken: Optional[set] = None) -> List[DiscoveredVariant]:
+    slot_sets = _skin_slot_sets(car_dir) if slot_sets is None else slot_sets
+    taken = {s.lower() for s in (taken or ())}
+    results: List[DiscoveredVariant] = []
+    for slot, entry in sorted(slot_sets.items()):
+        if slot.lower() == _MAIN_SKIN_SLOT:
+            continue
+        suffix = _slot_suffix(carid, slot)
+        if len(suffix) < 2 or suffix in taken:
+            continue
+        json_path = _skin_json_for_names(car_dir, entry["names"])
+        if not json_path:
+            print(f"[DEBUG] _scan_for_slot_variants: {carid!r} slot {slot!r}: no skin materials")
+            continue
+        taken.add(suffix)
+        stem = _config_with_slot(car_dir, slot)
+        image_path = info_json_path = None
+        if stem:
+            for ext in (".jpg", ".jpeg", ".png"):
+                candidate = os.path.join(car_dir, stem + ext)
+                if os.path.isfile(candidate):
+                    image_path = candidate
+                    break
+            candidate = os.path.join(car_dir, f"info_{stem}.json")
+            if os.path.isfile(candidate):
+                info_json_path = candidate
+        label = _slot_owner_label(car_dir, slot, suffix, _read_display_name(car_dir, carid))
+        print(f"[DEBUG] _scan_for_slot_variants: {carid!r}+{suffix!r} slot={slot!r} "
+              f"json={json_path!r} jbeam={entry['jbeam']!r} skins={len(entry['names'])}")
+        results.append(DiscoveredVariant(
+            carid=carid, suffix=suffix, display_name=label,
+            json_path=json_path, jbeam_path=entry["jbeam"],
+            image_path=image_path,
+            uv_map_paths=[p for p in _find_uv_maps(car_dir) if suffix in os.path.basename(p).lower()],
+            info_json_path=info_json_path,
+            kind="addon", single_layer=True,
+        ))
+    return results
+
+
 _UV_KEYWORDS = ("uv", "uvmap", "uv_map", "uv_layout", "uv1_layout")
 _UV_EXTS     = (".dds", ".png", ".jpg", ".jpeg", ".pdn")
 
@@ -497,6 +868,20 @@ _UV_FUNC_KEYWORDS = (
 _UV_MAX_UNDERSCORES = 3
 
 
+def is_uv_map_name(fn: str) -> bool:
+    lower = fn.lower()
+    if not any(lower.endswith(ext) for ext in _UV_EXTS):
+        return False
+    stem = os.path.splitext(lower)[0]
+    if not any(kw in stem for kw in _UV_KEYWORDS):
+        return False
+    if any(stem.endswith(q) or (q + ".") in stem for q in _UV_TYPE_QUALIFIERS):
+        return False
+    if any(kw in stem for kw in _UV_FUNC_KEYWORDS):
+        return False
+    return stem.count("_") <= _UV_MAX_UNDERSCORES
+
+
 def _find_uv_maps(car_dir: str) -> List[str]:
     print(f"[DEBUG] _find_uv_maps: walking {car_dir!r}")
     results: List[str] = []
@@ -504,23 +889,7 @@ def _find_uv_maps(car_dir: str) -> List[str]:
 
     for dirpath, _dirs, filenames in os.walk(car_dir):
         for fn in sorted(filenames):
-            lower = fn.lower()
-
-            if not any(lower.endswith(ext) for ext in _UV_EXTS):
-                continue
-
-            stem = os.path.splitext(lower)[0]
-
-            if not any(kw in stem for kw in _UV_KEYWORDS):
-                continue
-
-            if any(stem.endswith(q) or (q + ".") in stem for q in _UV_TYPE_QUALIFIERS):
-                continue
-
-            if any(kw in stem for kw in _UV_FUNC_KEYWORDS):
-                continue
-
-            if stem.count("_") > _UV_MAX_UNDERSCORES:
+            if not is_uv_map_name(fn):
                 continue
 
             full_path = os.path.join(dirpath, fn)
@@ -624,6 +993,37 @@ def _extract_brand_name_fallback(raw: str) -> Tuple[str, str]:
     return brand, name
 
 
+def _config_selector_name(car_dir: str, model_name: str) -> str:
+    counts: dict = {}
+    try:
+        names = os.listdir(car_dir)
+    except OSError:
+        return ""
+    for fname in names:
+        low = fname.lower()
+        if not (low.startswith("info_") and low.endswith(".json")):
+            continue
+        data = _read_json_lenient(os.path.join(car_dir, fname))
+        if not isinstance(data, dict):
+            continue
+        brand = data.get("Brand") or data.get("brand")
+        brand = brand.strip() if isinstance(brand, str) else ""
+        if not brand:
+            continue
+        sub = data.get("vehicleSelectorSubCluster")
+        sub = " ".join(sub.split()) if isinstance(sub, str) else ""
+        if sub:
+            label = sub if sub.casefold().startswith(brand.casefold()) else f"{brand} {sub}"
+        elif model_name:
+            label = f"{brand} {model_name}"
+        else:
+            label = brand
+        counts[label] = counts.get(label, 0) + 1
+    if not counts:
+        return ""
+    return max(sorted(counts), key=lambda k: counts[k])
+
+
 def _read_display_name(car_dir: str, carid: str) -> str:
     print(f"[DEBUG] _read_display_name: car_dir={car_dir!r} carid={carid!r}")
     candidates: List[str] = []
@@ -650,6 +1050,10 @@ def _read_display_name(car_dir: str, carid: str) -> str:
                 result = f"{brand} {name}"
                 print(f"[DEBUG] _read_display_name: -> {result!r}")
                 return result
+            selector = _config_selector_name(car_dir, name)
+            if selector:
+                print(f"[DEBUG] _read_display_name: -> {selector!r} (from config info files)")
+                return selector
             if name:
                 print(f"[DEBUG] _read_display_name: -> {name!r}")
                 return name

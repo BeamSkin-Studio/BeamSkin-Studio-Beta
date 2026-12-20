@@ -6,10 +6,9 @@
     "persistentId": "8b9862de-3ff8-4d88-a908-ce3c867baf8a",
     "Stages": [
       {
-        "roughnessFactor": 0.15,
         "ambientOcclusionMap": "/vehicles/rockbouncer/rockbouncer_main_ao.data.png",
         "baseColorMap": "/vehicles/rockbouncer/rockbouncer_main_b.color.png",
-        "metallicFactor": 0,
+        "metallicFactor": 1,
         "metallicMap": "/vehicles/rockbouncer/rockbouncer_main_m.data.png",
         "normalMap": "vehicles/rockbouncer/rockbouncer_main_nm.normal.png",
         "roughnessMap": "/vehicles/rockbouncer/rockbouncer_main_r.data.png"

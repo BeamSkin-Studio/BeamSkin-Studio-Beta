@@ -61,6 +61,7 @@ REQUIRED_PACKAGES = {
     "PySide6":        "PySide6",
     "PIL":            "Pillow",
     "requests":       "requests",
+    "numpy":          "numpy",
 }
 
 missing = []
@@ -90,6 +91,12 @@ if sys.platform == "win32":
 
 
 if __name__ == "__main__":
+
+    try:
+        from core.updater import finish_pending_update
+        finish_pending_update(sys.argv)
+    except Exception as e:
+        print(f"[WARNING] finish_pending_update failed: {e}")
 
     try:
         from utils.single_instance import check_single_instance, release_global_lock

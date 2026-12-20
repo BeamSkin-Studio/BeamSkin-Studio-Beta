@@ -6,13 +6,12 @@
     "persistentId": "70a9ba8a-00db-44c8-866c-d13dbf4447fe",
     "Stages": [
       {
-        "roughnessFactor": 0.15,
         "ambientOcclusionMap": "/vehicles/us_semi/cabover_main_ao.data.png",
         "baseColorMap": "/vehicles/us_semi/cabover_main_b.color.png",
         "clearCoatFactor": 1,
         "clearCoatRoughnessFactor": 0.05,
         "diffuseMapUseUV": null,
-        "metallicFactor": 0,
+        "metallicFactor": 1,
         "metallicMap": "/vehicles/us_semi/cabover_main_m.data.png",
         "normalMap": "vehicles/us_semi/cabover_main_nm.normal.png",
         "roughnessMap": "/vehicles/us_semi/cabover_main_r.data.png"
@@ -55,7 +54,7 @@
         "clearCoatFactor": 1,
         "clearCoatRoughnessFactor": 0.05,
         "diffuseMapUseUV": null,
-        "metallicFactor": 0,
+        "metallicFactor": 1,
         "metallicMap": "/vehicles/us_semi/longnose_main_m.data.png",
         "normalMap": "vehicles/us_semi/longnose_main_nm.normal.png",
         "roughnessMap": "/vehicles/us_semi/longnose_main_r.data.png"

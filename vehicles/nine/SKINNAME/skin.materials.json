@@ -5,13 +5,12 @@
     "class": "Material",
     "Stages": [
       {
-        "roughnessFactor": 0.15,
         "ambientOcclusionMap": "/vehicles/nine/nine_main_ao.data.png",
         "baseColorMap": "/vehicles/nine/nine_main_b.color.png",
         "clearCoatFactor": 1,
         "clearCoatRoughnessFactor": 0.05,
         "diffuseMapUseUV": null,
-        "metallicFactor": 0,
+        "metallicFactor": 1,
         "metallicMap": "/vehicles/nine/nine_main_m.data.png",
         "metallicMapUseUV": null,
         "normalMap": "/vehicles/nine/nine_main_nm.normal.png",

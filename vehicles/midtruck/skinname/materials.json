@@ -5,10 +5,9 @@
     "class": "Material",
     "Stages": [
       {
-        "roughnessFactor": 0.15,
         "ambientOcclusionMap": "/vehicles/midtruck/midtruck_main_ao.data.png",
         "baseColorMap": "/vehicles/midtruck/midtruck_main_b.color.png",
-        "metallicFactor": 0,
+        "metallicFactor": 1,
         "metallicMap": "/vehicles/midtruck/midtruck_main_m.data.png",
         "normalMap": "vehicles/midtruck/midtruck_main_nm.normal.png",
         "roughnessMap": "/vehicles/midtruck/midtruck_main_r.data.png"

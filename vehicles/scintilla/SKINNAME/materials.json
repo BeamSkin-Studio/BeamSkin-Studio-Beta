@@ -10,10 +10,9 @@
         "baseColorMap": "/vehicles/scintilla/scintilla_main_b.color.png",
         "clearCoatFactor": 1,
         "diffuseMapUseUV": null,
-        "metallicFactor": 0,
+        "metallicFactor": 1,
         "metallicMap": "/vehicles/scintilla/scintilla_main_m.data.png",
         "normalMap": "vehicles/scintilla/scintilla_main_nm.normal.png",
-        "roughnessFactor": 0.15,
         "roughnessMap": "/vehicles/scintilla/scintilla_main_r.data.png"
       },
       {

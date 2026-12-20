@@ -82,6 +82,8 @@ hiddenimports = [
     'core.localization',
     'core.localization.languages',
     'core.changelog',
+    'core.changelog_source',
+    'core.discord_presence',
     'core.colorable_ops',
     'core.add_vehicles',
 
@@ -106,10 +108,10 @@ hiddenimports = [
     'gui.tabs',
     'gui.tabs.car_list',
     'gui.tabs.generator',
-    'gui.tabs.settings',
+    'gui.tabs.settings_tab',
     'gui.tabs.howto',
     'gui.tabs.about',
-    'gui.tabs.add_vehicles',
+    'gui.tabs.add_vehicles_tab',
     'gui.tabs.online_tab',
 
     'utils',
@@ -134,6 +136,8 @@ hiddenimports = [
     'PIL.ImageFilter',
     'PIL.ImageDraw',
     'PIL.ImageFont',
+    'PIL.GifImagePlugin',      # 3D preview Showcase: 360° GIF
+    'PIL.WebPImagePlugin',     # 3D preview Showcase: 360° WebP
 
     # ── requests stack ────────────────────────────────────────────────────────  #
     'requests',
@@ -189,6 +193,9 @@ for _pkg in ['gui', 'gui.components', 'gui.tabs', 'core', 'utils']:
         print(f"[SPEC] Collected {len(_collected)} submodules from {_pkg}")
     except Exception as _e:
         print(f"[SPEC] Could not collect submodules from {_pkg}: {_e}")
+
+# compiled game meshes (.cdae / .cached.dts) are read with lazily imported packages
+hiddenimports += ['msgpack', 'zstandard']
 
 # Deduplicate
 hiddenimports = list(set(hiddenimports))

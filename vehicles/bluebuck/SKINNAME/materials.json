@@ -9,8 +9,7 @@
         "ambientOcclusionMap": "/vehicles/bluebuck/bluebuck_main_ao.data.png",
         "baseColorMap": "/vehicles/bluebuck/bluebuck_main_b.color.png",
         "metallicMap": "/vehicles/bluebuck/bluebuck_main_m.data.png",
-        "metallicFactor": 0,
-        "roughnessFactor": 0.15,
+        "metallicFactor": 1,
         "normalMap": "vehicles/bluebuck/bluebuck_main_n.normal.png",
         "roughnessMap": "/vehicles/bluebuck/bluebuck_main_r.data.png",
         "useAnisotropic": true

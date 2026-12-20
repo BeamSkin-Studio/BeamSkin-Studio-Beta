@@ -2,14 +2,19 @@ from __future__ import annotations
 import os, json, re, threading, tempfile, zipfile
 from typing import Dict, List, Optional, Any, Callable
 
-from PySide6.QtCore    import Qt, QTimer, Signal
-from PySide6.QtCore    import QPointF, QSize
-from PySide6.QtGui     import QPixmap, QKeySequence, QShortcut, QFontMetrics, QIcon, QPainter, QPen, QColor
-from PySide6.QtWidgets import QWidget, QFrame, QLabel, QPushButton, QLineEdit, QComboBox, QProgressBar, QScrollArea, QVBoxLayout, QHBoxLayout, QFileDialog, QDialog, QCheckBox, QGraphicsOpacityEffect, QSizePolicy
+from PySide6.QtCore    import Qt, QThread, QTimer, Signal
+from PySide6.QtCore    import QPointF, QSize, QObject, QEvent
+from PySide6.QtGui     import QPixmap, QKeySequence, QShortcut, QFontMetrics, QIcon, QPainter, QPen, QColor, QImage, QImageReader
+from PySide6.QtWidgets import QWidget, QFrame, QLabel, QPushButton, QLineEdit, QComboBox, QProgressBar, QScrollArea, QStackedWidget, QVBoxLayout, QHBoxLayout, QGridLayout, QFileDialog, QDialog, QCheckBox, QGraphicsOpacityEffect, QSizePolicy
 
 from gui.theme   import COLORS, font
 from gui.widgets import ToggleSwitch
 from gui.state   import state
+
+
+class NoWheelComboBox(QComboBox):
+    def wheelEvent(self, event):
+        event.ignore()
 
 
 def _muted() -> str:
@@ -22,11 +27,132 @@ def _label_qss(color_key: str = "text") -> str:
         f"QLabel:disabled {{ color:{_muted()}; }}"
     )
 
+
+class _WindowLayerLimitWorker(QThread):
+    capacity_ready = Signal(str, str, int)
+    failed = Signal(str, str, str)
+
+    def __init__(
+        self,
+        base_carid: str,
+        material_name: str,
+        parent=None,
+    ):
+        super().__init__(parent)
+        self._base_carid = base_carid
+        self._material_name = material_name
+
+    def run(self):
+        try:
+            from core.file_ops import get_max_window_custom_layers
+            capacity = get_max_window_custom_layers(
+                self._base_carid,
+                self._material_name or None,
+            )
+        except Exception as exc:
+            print(f"[WARNING] _WindowLayerLimitWorker: "
+                  f"{type(exc).__name__}: {exc}")
+            self.failed.emit(
+                self._base_carid,
+                self._material_name,
+                f"{type(exc).__name__}: {exc}",
+            )
+        else:
+            self.capacity_ready.emit(
+                self._base_carid,
+                self._material_name,
+                capacity,
+            )
+
+
+class _WindowMeshTargetsWorker(QThread):
+    targets_ready = Signal(str, object)
+    failed = Signal(str, str)
+
+    def __init__(self, base_carid: str, parent=None):
+        super().__init__(parent)
+        self._base_carid = base_carid
+
+    def run(self):
+        try:
+            from core.window_targets import discover_window_mesh_targets
+            targets = discover_window_mesh_targets(self._base_carid)
+        except Exception as exc:
+            print(f"[WARNING] _WindowMeshTargetsWorker: "
+                  f"{type(exc).__name__}: {exc}")
+            self.failed.emit(
+                self._base_carid, f"{type(exc).__name__}: {exc}"
+            )
+        else:
+            self.targets_ready.emit(self._base_carid, targets)
+
+
 try:
     from core.localization import t
 except ImportError:
     print("[DEBUG] generator: core.localization not available — using passthrough t()")
     def t(key, **kw): return key
+
+from core.user_errors import describe as describe_error, describe_text as describe_error_text
+
+
+def _tw(key: str, default: str, **kw) -> str:
+    try:
+        text = t(key, default=default, **kw)
+    except TypeError:
+        text = key
+    if not text or text == key:
+        try:
+            return default.format(**kw)
+        except Exception:
+            return default
+    return text
+
+
+_PREVIEW_H = 150
+
+
+class _FileFieldFilter(QObject):
+
+    def __init__(self, on_file, on_click, normal_qss: str, hover_qss: str, parent=None):
+        super().__init__(parent)
+        self._on_file = on_file
+        self._on_click = on_click
+        self._normal_qss = normal_qss
+        self._hover_qss = hover_qss
+
+    @staticmethod
+    def _local_paths(event):
+        md = event.mimeData()
+        if md is None or not md.hasUrls():
+            return []
+        return [u.toLocalFile() for u in md.urls() if u.isLocalFile()]
+
+    def eventFilter(self, obj, event):
+        et = event.type()
+        if et in (QEvent.DragEnter, QEvent.DragMove):
+            if self._local_paths(event):
+                event.acceptProposedAction()
+                if et == QEvent.DragEnter:
+                    obj.setStyleSheet(self._hover_qss)
+                return True
+            return False
+        if et == QEvent.DragLeave:
+            obj.setStyleSheet(self._normal_qss)
+            return False
+        if et == QEvent.Drop:
+            obj.setStyleSheet(self._normal_qss)
+            paths = self._local_paths(event)
+            if paths:
+                event.acceptProposedAction()
+                self._on_file(paths[0])
+                return True
+            return False
+        if (et == QEvent.MouseButtonRelease and event.button() == Qt.LeftButton
+                and obj.isEnabled() and obj.rect().contains(event.position().toPoint())):
+            self._on_click()
+            return True
+        return False
 
 
 def _wrapped_tooltip(text: str, max_width_px: int = 260) -> str:
@@ -554,13 +680,35 @@ def _make_cube_icon(color: str, size: int = 48) -> QIcon:
 
 
 def _preview_texture_image(path: str, full_res: bool = False):
-    if full_res:
-        pix = _load_pixmap_robust(path, 16384, 16384, uncapped=True)
+    cap = 16384 if full_res else 2048
+    reader = QImageReader(path)
+    reader.setAutoTransform(True)
+    native = reader.size()
+    if native.isValid():
+        target = native.scaled(cap, cap, Qt.KeepAspectRatio)
+        if target != native:
+            reader.setScaledSize(target)
+    image = reader.read()
+    if not image.isNull():
+        if max(image.width(), image.height()) > cap:
+            image = image.scaled(cap, cap, Qt.KeepAspectRatio, Qt.SmoothTransformation)
+        return image.convertToFormat(QImage.Format_RGBA8888)
+
+    if _PIL_OK:
+        try:
+            _PILImage.MAX_IMAGE_PIXELS = None
+            from core.model_preview.dds_compat import open_image as _open_dds
+            with _open_dds(path) as source:
+                source.thumbnail((cap, cap), _PILImage.Resampling.LANCZOS)
+                rgba = source.convert("RGBA")
+                data = rgba.tobytes("raw", "RGBA")
+                return QImage(data, rgba.width, rgba.height, rgba.width * 4,
+                              QImage.Format_RGBA8888).copy()
+        except Exception as e:
+            print(f"[WARNING] 3D preview: could not decode texture {path!r}: {type(e).__name__}: {e}")
     else:
-        pix = _load_pixmap_robust(path, 2048, 2048)
-    if pix is None or pix.isNull():
-        return None
-    return pix.toImage()
+        print(f"[WARNING] 3D preview: Qt could not decode texture {path!r}: {reader.errorString()}")
+    return None
 
 
 def _split_project_key(key: str):
@@ -580,6 +728,7 @@ class GeneratorTab(QWidget):
     _status_signal   = Signal(str)
     _progress_signal = Signal(int)
     _done_signal     = Signal(bool)
+    _notify_signal   = Signal(str, str, int)
 
     def __init__(self, parent: QWidget,
                  notification_callback: Callable[[str, str, int], None] = None,
@@ -613,6 +762,19 @@ class GeneratorTab(QWidget):
         self._custom_layers: List[Dict[str, Any]] = []
         self._custom_layer_cards: List[Dict[str, Any]] = []
         self._layer_add_in_progress = False
+        self._active_layer_target = False
+        self._window_layer_capacity_cache: Dict[tuple[str, str], int] = {}
+        self._window_layer_capacity_workers: Dict[
+            tuple[str, str], _WindowLayerLimitWorker
+        ] = {}
+        self._window_layer_capacity_errors: Dict[tuple[str, str], str] = {}
+        self._window_mesh_target_cache: Dict[str, List[Dict[str, Any]]] = {}
+        self._window_mesh_target_workers: Dict[str, _WindowMeshTargetsWorker] = {}
+        self._window_mesh_target_errors: Dict[str, str] = {}
+        self._active_window_mesh_target: Optional[str] = None
+        self._added_window_targets: List[str] = []
+        self._window_groups: Dict[str, Dict[str, Any]] = {}
+        self._pending_first_layers: set = set()
 
         self._pc_file_path   = ""
         self._jpg_file_path  = ""
@@ -634,9 +796,10 @@ class GeneratorTab(QWidget):
         self._apply_gen_sidebar_width()
         self._setup_project_shortcuts()
 
-        self._status_signal.connect(self._export_status.setText)
+        self._status_signal.connect(self._set_export_status)
         self._progress_signal.connect(self._progress_bar.setValue)
         self._done_signal.connect(self._on_generate_done)
+        self._notify_signal.connect(lambda m, k, d: self.show_notification(m, k, d))
         self._pending_generate_button = None
         print("[DEBUG] GeneratorTab.__init__: done, UI ready")
 
@@ -688,7 +851,10 @@ class GeneratorTab(QWidget):
             self._dimmed_toggles = []
 
         if dimmed:
-            for tog in self.findChildren(ToggleSwitch):
+            _targets = list(self.findChildren(ToggleSwitch))
+            _targets += self.findChildren(QComboBox, "windowMeshCombo")
+            _targets += self.findChildren(QLineEdit, "projectSearchEdit")
+            for tog in _targets:
                 try:
                     if tog.graphicsEffect() is not None:
                         continue
@@ -732,6 +898,9 @@ class GeneratorTab(QWidget):
 
     def _on_generate_done(self, success: bool):
         print(f"[DEBUG] _on_generate_done: success={success}")
+        if success:
+            self._guide_generated = True
+            self._refresh_empty_state()
 
         self._set_project_locked(False)
 
@@ -756,7 +925,7 @@ class GeneratorTab(QWidget):
                 print("[DEBUG] _on_generate_done: no topbar button and no pending_generate_button to re-enable")
         self._pending_generate_button = None
 
-        hide_delay = 2000 if success else 8000
+        hide_delay = 2000 if success else 12000
         QTimer.singleShot(hide_delay, lambda: self._export_overlay.setVisible(False))
 
     def _fallback_notification(self, msg: str, kind: str = "info", duration: int = 3000):
@@ -787,6 +956,11 @@ class GeneratorTab(QWidget):
         print("[DEBUG] set_sidebar_references: binding sidebar mod_name/author entries")
         self.mod_name_entry_sidebar = mod_name_entry
         self.author_entry_sidebar   = author_entry
+        for entry in (mod_name_entry, author_entry):
+            try:
+                entry.textChanged.connect(self._refresh_empty_state)
+            except Exception as exc:
+                print(f"[DEBUG] set_sidebar_references: cannot watch {entry!r}: {exc}")
         if self.project_data.get("mod_name"):
             _set_entry(mod_name_entry, self.project_data["mod_name"])
         if self.project_data.get("author"):
@@ -826,7 +1000,8 @@ class GeneratorTab(QWidget):
         label = QLabel(text.upper())
         label.setFont(font(10, "bold"))
         label.setStyleSheet(
-            f"color:{COLORS['text']};background:transparent;border:none;"
+            f"QLabel{{color:{COLORS['text']};background:transparent;border:none;}}"
+            f"QLabel:disabled{{color:{_muted()};}}"
         )
         row.addWidget(label)
         row.addStretch()
@@ -979,7 +1154,9 @@ class GeneratorTab(QWidget):
                 font-size:12px;
             }}
             QLineEdit:focus {{ border-color:{COLORS.get('border_focus', COLORS['accent'])}; }}
+            QLineEdit:disabled {{ color:{_muted()};border-color:{COLORS['border']}; }}
         """)
+        self._project_search.setObjectName("projectSearchEdit")
         self._project_search.textChanged.connect(self.refresh_project_display)
         veh_layout.addWidget(self._project_search)
 
@@ -1019,16 +1196,27 @@ class GeneratorTab(QWidget):
         self._right_col.setContentsMargins(20, 20, 20, 20)
         self._right_col.setSpacing(12)
 
+        self._guide_strip = self._build_guide_strip()
+        self._right_col.addWidget(self._guide_strip)
+
         self._add_skin_label = QLabel(t("project.add_skins_header"))
         self._add_skin_label.setFont(font(18, "bold"))
         self._add_skin_label.setStyleSheet(
             _label_qss()
         )
         self._add_skin_label.setVisible(False)
+        self._form_subtitle = QLabel("")
+        self._form_subtitle.setFont(font(11))
+        self._form_subtitle.setWordWrap(True)
+        self._form_subtitle.setStyleSheet(_label_qss("text_secondary"))
+        self._form_subtitle.setVisible(False)
+        _head_text = QVBoxLayout()
+        _head_text.setSpacing(2)
+        _head_text.addWidget(self._add_skin_label)
+        _head_text.addWidget(self._form_subtitle)
         _skin_head = QHBoxLayout()
         _skin_head.setContentsMargins(0, 0, 0, 0)
-        _skin_head.addWidget(self._add_skin_label)
-        _skin_head.addStretch()
+        _skin_head.addLayout(_head_text, 1)
         self._right_col.addLayout(_skin_head)
 
         self._preview3d_btn = None
@@ -1057,6 +1245,9 @@ class GeneratorTab(QWidget):
         self._right_col.addWidget(self._skin_card)
         self._build_skin_form(self._skin_card)
 
+        self._empty_state = self._build_empty_state()
+        self._right_col.addWidget(self._empty_state)
+
         self._right_col.addStretch()
         right_scroll.setWidget(right_inner)
 
@@ -1081,7 +1272,8 @@ class GeneratorTab(QWidget):
             t("project.add_skin"), self.add_skin_to_selected_car,
             "primary", height=40, font_size=13
         )
-        btn_row.addWidget(self.add_skin_btn, 1)
+        self.add_skin_btn.setFixedWidth(200)
+        btn_row.addWidget(self.add_skin_btn)
 
         self.cancel_edit_btn = self._mk_btn(
             t("project.cancel_edit"), self.cancel_skin_editing,
@@ -1090,10 +1282,18 @@ class GeneratorTab(QWidget):
         self.cancel_edit_btn.setVisible(False)
         btn_row.addWidget(self.cancel_edit_btn)
 
+        self._ready_lbl = QLabel("")
+        self._ready_lbl.setFont(font(11))
+        self._ready_lbl.setWordWrap(True)
+        self._ready_lbl.setStyleSheet(_label_qss("text_secondary"))
+        btn_row.addSpacing(8)
+        btn_row.addWidget(self._ready_lbl, 1)
+
         right_wrap_layout.addWidget(self._btn_row_widget)
         root.addWidget(right_wrapper, 1)
 
         self._build_export_overlay()
+        self._refresh_empty_state()
 
     def _build_export_overlay(self):
         self._export_overlay = QFrame(self)
@@ -1138,6 +1338,11 @@ class GeneratorTab(QWidget):
 
         self._reposition_export_overlay()
 
+    def _set_export_status(self, text: str):
+        self._export_status.setText(text)
+        if self._export_overlay.isVisible():
+            self._reposition_export_overlay()
+
     def _reposition_export_overlay(self):
         if not hasattr(self, "_export_overlay"):
             return
@@ -1152,69 +1357,406 @@ class GeneratorTab(QWidget):
         self._reposition_export_overlay()
 
 
+    def _remember_text(self, widget, key: str, default: str, method: str = "setText", **kw):
+        getattr(widget, method)(_tw(key, default, **kw))
+        if not hasattr(self, "_i18n_widgets"):
+            self._i18n_widgets = []
+        self._i18n_widgets.append((widget, key, default, method, kw))
+        return widget
+
+    def _segmented_qss(self) -> str:
+        return f"""
+            QPushButton {{
+                background:{COLORS['sidebar_bg']};
+                color:{COLORS['text_secondary']};
+                border:1px solid {COLORS['border']};
+                border-radius:6px;
+                padding:4px 12px;
+            }}
+            QPushButton:hover {{
+                background:{COLORS['card_hover']};
+            }}
+            QPushButton:checked {{
+                background:{COLORS['accent']};
+                color:{COLORS['accent_text']};
+                border-color:{COLORS['accent']};
+                font-weight:600;
+            }}
+            QPushButton:disabled {{
+                background:{COLORS['sidebar_bg']};
+                color:{_muted()};
+                border-color:{COLORS['border']};
+            }}
+            QPushButton:checked:disabled {{
+                background:{COLORS['border']};
+                color:{_muted()};
+                border-color:{COLORS['border']};
+            }}
+        """
+
+    def _mk_section(self, parent: QVBoxLayout, number: int, title_key: str,
+                    title_default: str, sub_key: str, sub_default: str) -> QVBoxLayout:
+        head = QHBoxLayout()
+        head.setContentsMargins(0, 0, 0, 0)
+        head.setSpacing(10)
+        badge = QLabel(str(number))
+        badge.setFixedSize(26, 26)
+        badge.setAlignment(Qt.AlignCenter)
+        badge.setFont(font(12, "bold"))
+        badge.setStyleSheet(
+            f"background:{COLORS['accent']};color:{COLORS['accent_text']};"
+            "border:none;border-radius:13px;"
+        )
+        head.addWidget(badge, 0, Qt.AlignTop)
+        text_col = QVBoxLayout()
+        text_col.setSpacing(0)
+        title = QLabel()
+        title.setFont(font(14, "bold"))
+        title.setStyleSheet(_label_qss())
+        self._remember_text(title, title_key, title_default)
+        text_col.addWidget(title)
+        sub = QLabel()
+        sub.setFont(font(10))
+        sub.setWordWrap(True)
+        sub.setStyleSheet(_label_qss("text_secondary"))
+        self._remember_text(sub, sub_key, sub_default)
+        text_col.addWidget(sub)
+        head.addLayout(text_col, 1)
+        parent.addLayout(head)
+
+        body = QVBoxLayout()
+        body.setContentsMargins(36, 2, 0, 0)
+        body.setSpacing(8)
+        parent.addLayout(body)
+        return body
+
+    def _mk_separator(self) -> QFrame:
+        line = QFrame()
+        line.setFixedHeight(1)
+        line.setStyleSheet(f"background:{COLORS['border']};border:none;")
+        return line
+
+    def _mk_option_row(self, title_lbl: QLabel, desc_key: str, desc_default: str,
+                       right: QWidget, remember: bool = True):
+        row = QFrame()
+        row.setObjectName("genOptionRow")
+        row.setStyleSheet(f"""
+            QFrame#genOptionRow {{
+                background:{COLORS['frame_bg']};
+                border:1px solid {COLORS['border']};
+                border-radius:8px;
+            }}
+        """)
+        h = QHBoxLayout(row)
+        h.setContentsMargins(12, 8, 12, 8)
+        h.setSpacing(12)
+        txt = QVBoxLayout()
+        txt.setSpacing(1)
+        title_lbl.setFont(font(12, "bold"))
+        title_lbl.setStyleSheet(_label_qss())
+        txt.addWidget(title_lbl)
+        desc = QLabel()
+        desc.setFont(font(10))
+        desc.setWordWrap(True)
+        desc.setStyleSheet(_label_qss("text_secondary"))
+        if remember:
+            self._remember_text(desc, desc_key, desc_default)
+        else:
+            desc.setText(_tw(desc_key, desc_default))
+        txt.addWidget(desc)
+        h.addLayout(txt, 1)
+        h.addWidget(right, 0, Qt.AlignVCenter)
+        return row, desc
+
+    def _mk_file_field(self, parent: QVBoxLayout, label: QLabel, entry_attr: str,
+                       browse_attr: str, browse_cmd, kind: str) -> None:
+        parent.addWidget(label)
+        row = QHBoxLayout()
+        entry = QLineEdit()
+        entry.setReadOnly(True)
+        entry.setFixedHeight(36)
+        entry.setFont(font(12))
+        entry.setStyleSheet(self._entry_style())
+        row.addWidget(entry)
+        btn = self._mk_btn(t("common.browse"), browse_cmd,
+                           "primary", width=100, height=36, font_size=11)
+        row.addWidget(btn)
+        parent.addLayout(row)
+        setattr(self, entry_attr, entry)
+        setattr(self, browse_attr, btn)
+        self._wire_file_field(entry, kind, browse_cmd)
+
+    def _wire_file_field(self, entry: QLineEdit, kind: str, browse_cmd) -> None:
+        entry.setCursor(Qt.PointingHandCursor)
+        entry.setPlaceholderText(
+            _tw("project.drop_or_browse", "Drop a file here or click to browse")
+        )
+        flt = _FileFieldFilter(
+            lambda path, k=kind: self._apply_file(k, path, check_ext=True),
+            browse_cmd, self._entry_style(), self._drop_hover_style(), entry,
+        )
+        entry.installEventFilter(flt)
+        self._file_entries.append(entry)
+
+        def _changed(text, e=entry):
+            if not text:
+                e.setToolTip("")
+            self._update_ready_state()
+        entry.textChanged.connect(_changed)
+
+    def _drop_hover_style(self) -> str:
+        return self._entry_style() + f"""
+            QLineEdit {{
+                border:2px dashed {COLORS['accent']};
+                background:{COLORS['card_hover']};
+            }}
+        """
+
+    def _mk_preview_label(self) -> QLabel:
+        lbl = QLabel()
+        lbl.setAlignment(Qt.AlignCenter)
+        lbl.setStyleSheet("background:transparent;border:none;")
+        lbl.setFixedHeight(_PREVIEW_H + 6)
+        lbl.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Fixed)
+        lbl.setWordWrap(True)
+        lbl.setVisible(False)
+        return lbl
+
     def _build_skin_form(self, card: QFrame):
+        self._i18n_widgets = getattr(self, "_i18n_widgets", [])
+        self._file_entries: List[QLineEdit] = []
         col = QVBoxLayout(card)
-        col.setContentsMargins(15, 15, 15, 15)
-        col.setSpacing(10)
+        col.setContentsMargins(18, 18, 18, 18)
+        col.setSpacing(12)
 
-        add_config_row = QHBoxLayout()
-        add_config_row.addStretch()
-        self._cfg_lbl = QLabel(t("project.add_config_data"))
-        self._cfg_lbl.setFont(font(11, "bold"))
-        self._cfg_lbl.setStyleSheet(_label_qss())
-        add_config_row.addWidget(self._cfg_lbl)
-        self._config_toggle = ToggleSwitch()
-        self._config_toggle.stateChanged.connect(self._toggle_config_data)
-        add_config_row.addWidget(self._config_toggle)
-        col.addLayout(add_config_row)
-
-        entry_row = QHBoxLayout()
-        entry_row.setSpacing(10)
-
-        skin_name_col = QVBoxLayout()
-        skin_name_col.setSpacing(4)
+        name_body = self._mk_section(
+            col, 1, "project.section_name", "Name",
+            "project.section_name_sub", "What the skin is called in the game's paint menu.",
+        )
         self._skin_name_lbl = QLabel(t("project.skin_name"))
         self._skin_name_lbl.setFont(font(12, "bold"))
         self._skin_name_lbl.setStyleSheet(_label_qss())
-        skin_name_col.addWidget(self._skin_name_lbl)
+        self._skin_name_lbl.setVisible(False)
+        name_body.addWidget(self._skin_name_lbl)
         self.skin_name_entry = QLineEdit()
         self.skin_name_entry.setPlaceholderText(t("project.skin_name_placeholder"))
         self.skin_name_entry.setFixedHeight(36)
         self.skin_name_entry.setFont(font(13))
         self.skin_name_entry.setStyleSheet(self._entry_style())
-        skin_name_col.addWidget(self.skin_name_entry)
-        entry_row.addLayout(skin_name_col, 1)
-
-        config_name_col = QVBoxLayout()
-        config_name_col.setSpacing(4)
-        self._config_name_lbl = QLabel(t("project.config_name"))
-        self._config_name_lbl.setFont(font(12, "bold"))
-        self._config_name_lbl.setStyleSheet(
-            _label_qss()
+        name_body.addWidget(self.skin_name_entry)
+        self._skin_name_hint = QLabel("")
+        self._skin_name_hint.setFont(font(10))
+        self._skin_name_hint.setWordWrap(True)
+        self._skin_name_hint.setStyleSheet(
+            f"color:{COLORS.get('error', '#e74c3c')};background:transparent;border:none;"
         )
-        self._config_name_lbl.setVisible(False)
-        config_name_col.addWidget(self._config_name_lbl)
+        self._skin_name_hint.setVisible(False)
+        name_body.addWidget(self._skin_name_hint)
+        self.skin_name_entry.textChanged.connect(self._on_skin_name_changed)
 
+        col.addWidget(self._mk_separator())
+
+        tex_body = self._mk_section(
+            col, 2, "project.section_texture", "Texture",
+            "project.section_texture_sub", "Choose how the skin is painted, then add the file(s).",
+        )
+
+        self._clr_lbl = QLabel(t("project.colorable"))
+        self._colorable_toggle = ToggleSwitch()
+        self._colorable_toggle.stateChanged.connect(self._toggle_colorable)
+        _hidden_clr = QWidget()
+        _hidden_clr_l = QHBoxLayout(_hidden_clr)
+        _hidden_clr_l.setContentsMargins(0, 0, 0, 0)
+        _hidden_clr_l.addWidget(self._clr_lbl)
+        _hidden_clr_l.addWidget(self._colorable_toggle)
+        _hidden_clr.setVisible(False)
+        tex_body.addWidget(_hidden_clr)
+
+        mode_row = QHBoxLayout()
+        mode_row.setSpacing(4)
+        self._tex_mode_dds_btn = QPushButton()
+        self._tex_mode_clr_btn = QPushButton()
+        self._remember_text(self._tex_mode_dds_btn, "project.tex_mode_dds", "Single texture (.dds)")
+        self._remember_text(self._tex_mode_clr_btn, "project.tex_mode_colorable", "Colorable (2 .png maps)")
+        for b in (self._tex_mode_dds_btn, self._tex_mode_clr_btn):
+            b.setCheckable(True)
+            b.setFixedHeight(34)
+            b.setFont(font(11))
+            b.setCursor(Qt.PointingHandCursor)
+            b.setStyleSheet(self._segmented_qss())
+            mode_row.addWidget(b, 1)
+        self._tex_mode_dds_btn.setChecked(True)
+        self._tex_mode_dds_btn.clicked.connect(lambda: self._set_texture_mode(False))
+        self._tex_mode_clr_btn.clicked.connect(lambda: self._set_texture_mode(True))
+        tex_body.addLayout(mode_row)
+
+        self._tex_mode_desc = QLabel("")
+        self._tex_mode_desc.setFont(font(10))
+        self._tex_mode_desc.setWordWrap(True)
+        self._tex_mode_desc.setStyleSheet(_label_qss("text_secondary"))
+        tex_body.addWidget(self._tex_mode_desc)
+
+        panel_qss = """
+            QWidget#{name} {{
+                background:{bg};
+                border:1px solid {border};
+                border-radius:10px;
+            }}
+        """
+
+        self._dds_widget = QWidget()
+        self._dds_widget.setObjectName("ddsPanel")
+        self._dds_widget.setStyleSheet(panel_qss.format(
+            name="ddsPanel", bg=COLORS['frame_bg'], border=COLORS['border']))
+        dds_col = QVBoxLayout(self._dds_widget)
+        dds_col.setContentsMargins(10, 10, 10, 10)
+        dds_col.setSpacing(4)
+        self._dds_label_1 = self._mk_label(t("project.dds_texture"), bold=True)
+        self._mk_file_field(dds_col, self._dds_label_1, "dds_entry", "_dds_browse",
+                            self.browse_dds, "dds")
+
+        self._dds_section_2 = QWidget()
+        self._dds_section_2.setStyleSheet("background:transparent;")
+        self._dds_section_2.setVisible(False)
+        dds_sec2_col = QVBoxLayout(self._dds_section_2)
+        dds_sec2_col.setContentsMargins(0, 6, 0, 0)
+        dds_sec2_col.setSpacing(4)
+        self._dds_label_2 = self._mk_label(t("project.dds_texture_variant_body"), bold=True)
+        self._mk_file_field(dds_sec2_col, self._dds_label_2, "dds_entry_2", "_dds_browse_2",
+                            self.browse_dds_2, "dds2")
+        dds_col.addWidget(self._dds_section_2)
+        tex_body.addWidget(self._dds_widget)
+
+        self._colorable_widget = QWidget()
+        self._colorable_widget.setObjectName("colorablePanel")
+        self._colorable_widget.setStyleSheet(panel_qss.format(
+            name="colorablePanel", bg=COLORS['frame_bg'], border=COLORS['border']))
+        self._colorable_widget.setVisible(False)
+        clr_col = QVBoxLayout(self._colorable_widget)
+        clr_col.setContentsMargins(10, 10, 10, 10)
+        clr_col.setSpacing(4)
+
+        self._clr_body1_lbl = QLabel(t("project.normal_body"))
+        self._clr_body1_lbl.setFont(font(11, "bold"))
+        self._clr_body1_lbl.setStyleSheet(
+            f"color:{COLORS['accent']};background:transparent;border:none;"
+        )
+        self._clr_body1_lbl.setVisible(False)
+        clr_col.addWidget(self._clr_body1_lbl)
+        self._base_color_map_lbl_1 = self._mk_label(t("project.base_Color_Map"), bold=True)
+        self._mk_file_field(clr_col, self._base_color_map_lbl_1, "data_map_entry", "_dm_browse",
+                            self._browse_data_map, "data")
+        self._color_palette_map_lbl_1 = self._mk_label(t("project.color_Palette_Map"), bold=True)
+        self._mk_file_field(clr_col, self._color_palette_map_lbl_1, "color_map_entry", "_cm_browse",
+                            self._browse_color_map, "color")
+
+        self._clr_body2_section = QWidget()
+        self._clr_body2_section.setStyleSheet("background:transparent;")
+        self._clr_body2_section.setVisible(False)
+        body2_col = QVBoxLayout(self._clr_body2_section)
+        body2_col.setContentsMargins(0, 6, 0, 0)
+        body2_col.setSpacing(4)
+        self._clr_body2_lbl = QLabel(t("project.variant_body"))
+        self._clr_body2_lbl.setFont(font(11, "bold"))
+        self._clr_body2_lbl.setStyleSheet(
+            f"color:{COLORS['accent']};background:transparent;border:none;"
+        )
+        body2_col.addWidget(self._clr_body2_lbl)
+        self._base_color_map_lbl_2 = self._mk_label(t("project.base_Color_Map"), bold=True)
+        self._mk_file_field(body2_col, self._base_color_map_lbl_2, "data_map_entry_2", "_dm2_browse",
+                            self._browse_data_map_2, "data2")
+        self._color_palette_map_lbl_2 = self._mk_label(t("project.color_Palette_Map"), bold=True)
+        self._mk_file_field(body2_col, self._color_palette_map_lbl_2, "color_map_entry_2", "_cm2_browse",
+                            self._browse_color_map_2, "color2")
+        clr_col.addWidget(self._clr_body2_section)
+        tex_body.addWidget(self._colorable_widget)
+
+        prev_grid = QGridLayout()
+        prev_grid.setContentsMargins(0, 0, 0, 0)
+        prev_grid.setHorizontalSpacing(8)
+        prev_grid.setVerticalSpacing(6)
+        self._dds_preview = self._mk_preview_label()
+        self._color_map_preview = self._mk_preview_label()
+        self._dds_preview_2 = self._mk_preview_label()
+        self._color_map_preview_2 = self._mk_preview_label()
+        prev_grid.addWidget(self._dds_preview, 0, 0)
+        prev_grid.addWidget(self._color_map_preview, 0, 1)
+        prev_grid.addWidget(self._dds_preview_2, 1, 0)
+        prev_grid.addWidget(self._color_map_preview_2, 1, 1)
+        tex_body.addLayout(prev_grid)
+
+        glow_row = QHBoxLayout()
+        self._glow_lbl = QLabel(t("project.glowing_skin"))
+        self._glow_lbl.setFont(font(11, "bold"))
+        self._glow_lbl.setStyleSheet(_label_qss())
+        glow_row.addWidget(self._glow_lbl)
+        self._glow_toggle = ToggleSwitch()
+        self._glow_toggle.stateChanged.connect(self._toggle_glow)
+        glow_row.addWidget(self._glow_toggle)
+        glow_row.addStretch()
+        self._glow_row_widget = QWidget()
+        self._glow_row_widget.setStyleSheet("background:transparent;")
+        self._glow_row_widget.setLayout(glow_row)
+        self._glow_row_widget.setVisible(False)
+        tex_body.addWidget(self._glow_row_widget)
+
+        self._glow_widget = QWidget()
+        self._glow_widget.setStyleSheet("background:transparent;")
+        self._glow_widget.setVisible(False)
+        glow_col = QVBoxLayout(self._glow_widget)
+        glow_col.setContentsMargins(0, 0, 0, 4)
+        glow_col.setSpacing(4)
+        self._emissive_lbl = self._mk_label(t("project.emissive_map"), bold=True)
+        self._mk_file_field(glow_col, self._emissive_lbl, "emissive_entry", "_emissive_browse",
+                            self._browse_emissive_dds, "emissive")
+        tex_body.addWidget(self._glow_widget)
+
+        col.addWidget(self._mk_separator())
+
+        extra_body = self._mk_section(
+            col, 3, "project.section_extras", "Optional extras",
+            "project.section_extras_sub", "Leave these off unless you need them.",
+        )
+
+        self._cfg_lbl = QLabel(t("project.add_config_data"))
+        self._config_toggle = ToggleSwitch()
+        self._config_toggle.stateChanged.connect(self._toggle_config_data)
+        extra_body.addWidget(self._mk_option_row(
+            self._cfg_lbl, "project.opt_config_desc",
+            "Adds a ready-made configuration with this skin to the game's vehicle "
+            "list. Needs a .pc file and a .jpg thumbnail.",
+            self._config_toggle,
+        )[0])
+
+        self._config_files_widget = QWidget()
+        self._config_files_widget.setObjectName("cfgPanel")
+        self._config_files_widget.setStyleSheet(panel_qss.format(
+            name="cfgPanel", bg=COLORS['frame_bg'], border=COLORS['border']))
+        self._config_files_widget.setVisible(False)
+        cfg_files_col = QVBoxLayout(self._config_files_widget)
+        cfg_files_col.setContentsMargins(10, 10, 10, 10)
+        cfg_files_col.setSpacing(6)
+
+        name_type_row = QHBoxLayout()
+        name_type_row.setSpacing(10)
+        cfg_name_col = QVBoxLayout()
+        cfg_name_col.setSpacing(4)
+        self._config_name_lbl = self._mk_label(t("project.config_name"), bold=True)
+        cfg_name_col.addWidget(self._config_name_lbl)
         self._config_name_entry = QLineEdit()
         self._config_name_entry.setPlaceholderText(t("project.config_name_placeholder"))
         self._config_name_entry.setFixedHeight(36)
         self._config_name_entry.setFont(font(13))
         self._config_name_entry.setStyleSheet(self._entry_style())
-        self._config_name_entry.setVisible(False)
-        config_name_col.addWidget(self._config_name_entry)
-        entry_row.addLayout(config_name_col, 1)
+        self._config_name_entry.textChanged.connect(self._update_ready_state)
+        cfg_name_col.addWidget(self._config_name_entry)
+        name_type_row.addLayout(cfg_name_col, 1)
 
-        config_type_col = QVBoxLayout()
-        config_type_col.setSpacing(4)
-        self._config_type_lbl = QLabel(t("project.type"))
-        self._config_type_lbl.setFont(font(12, "bold"))
-        self._config_type_lbl.setStyleSheet(
-            _label_qss()
-        )
-        self._config_type_lbl.setVisible(False)
-        config_type_col.addWidget(self._config_type_lbl)
-
-        self._config_type_combo = QComboBox()
+        cfg_type_col = QVBoxLayout()
+        cfg_type_col.setSpacing(4)
+        self._config_type_lbl = self._mk_label(t("project.type"), bold=True)
+        cfg_type_col.addWidget(self._config_type_lbl)
+        self._config_type_combo = NoWheelComboBox()
         self._config_type_combo.addItems(self.config_types)
         self._config_type_combo.setFixedHeight(36)
         self._config_type_combo.setFont(font(12))
@@ -1229,105 +1771,22 @@ class GeneratorTab(QWidget):
             QComboBox::drop-down {{ border:none; }}
             QComboBox:disabled {{ color:{_muted()};border-color:{COLORS['border']}; }}
         """)
-        self._config_type_combo.setVisible(False)
-        config_type_col.addWidget(self._config_type_combo)
-        entry_row.addLayout(config_type_col)
-
-        col.addLayout(entry_row)
-
-        self._dds_widget = QWidget()
-        self._dds_widget.setObjectName("ddsPanel")
-        self._dds_widget.setStyleSheet(f"""
-            QWidget#ddsPanel {{
-                background:{COLORS['frame_bg']};
-                border:1px solid {COLORS['border']};
-                border-radius:10px;
-            }}
-        """)
-        dds_col = QVBoxLayout(self._dds_widget)
-        dds_col.setContentsMargins(10, 10, 10, 10)
-        dds_col.setSpacing(4)
-
-        self._dds_label_1 = self._mk_label(t("project.dds_texture"), bold=True)
-        dds_col.addWidget(self._dds_label_1)
-        dds_input = QHBoxLayout()
-        self.dds_entry = QLineEdit()
-        self.dds_entry.setPlaceholderText(t("common.nofile_selected"))
-        self.dds_entry.setReadOnly(True)
-        self.dds_entry.setFixedHeight(36)
-        self.dds_entry.setFont(font(12))
-        self.dds_entry.setStyleSheet(self._entry_style())
-        dds_input.addWidget(self.dds_entry)
-        self._dds_browse = self._mk_btn(t("common.browse"), self.browse_dds,
-                                   "primary", width=100, height=36, font_size=11)
-        dds_input.addWidget(self._dds_browse)
-        dds_col.addLayout(dds_input)
-
-        self._dds_section_2 = QWidget()
-        self._dds_section_2.setStyleSheet("background:transparent;")
-        self._dds_section_2.setVisible(False)
-        dds_sec2_col = QVBoxLayout(self._dds_section_2)
-        dds_sec2_col.setContentsMargins(0, 0, 0, 0)
-        dds_sec2_col.setSpacing(4)
-        self._dds_label_2 = self._mk_label(t("project.dds_texture_variant_body"), bold=True)
-        dds_sec2_col.addWidget(self._dds_label_2)
-        dds_input_2 = QHBoxLayout()
-        self.dds_entry_2 = QLineEdit()
-        self.dds_entry_2.setPlaceholderText(t("common.nofile_selected"))
-        self.dds_entry_2.setReadOnly(True)
-        self.dds_entry_2.setFixedHeight(36)
-        self.dds_entry_2.setFont(font(12))
-        self.dds_entry_2.setStyleSheet(self._entry_style())
-        dds_input_2.addWidget(self.dds_entry_2)
-        self._dds_browse_2 = self._mk_btn(t("common.browse"), self.browse_dds_2,
-                                     "primary", width=100, height=36, font_size=11)
-        dds_input_2.addWidget(self._dds_browse_2)
-        dds_sec2_col.addLayout(dds_input_2)
-        dds_col.addWidget(self._dds_section_2)
-
-        self._config_files_widget = QWidget()
-        self._config_files_widget.setStyleSheet("background:transparent;")
-        self._config_files_widget.setVisible(False)
-        cfg_files_col = QVBoxLayout(self._config_files_widget)
-        cfg_files_col.setContentsMargins(0, 0, 0, 0)
-        cfg_files_col.setSpacing(6)
+        cfg_type_col.addWidget(self._config_type_combo)
+        name_type_row.addLayout(cfg_type_col)
+        cfg_files_col.addLayout(name_type_row)
 
         cfg_row = QHBoxLayout()
-
+        cfg_row.setSpacing(10)
         pc_col = QVBoxLayout()
         self._pc_file_lbl = self._mk_label(t("project.pc_file"), bold=True)
-        pc_col.addWidget(self._pc_file_lbl)
-        pc_input_row = QHBoxLayout()
-        self.pc_file_entry = QLineEdit()
-        self.pc_file_entry.setPlaceholderText(t("common.nofile_selected"))
-        self.pc_file_entry.setReadOnly(True)
-        self.pc_file_entry.setFixedHeight(36)
-        self.pc_file_entry.setFont(font(12))
-        self.pc_file_entry.setStyleSheet(self._entry_style())
-        pc_input_row.addWidget(self.pc_file_entry)
-        self._pc_browse = self._mk_btn(t("common.browse"), self._browse_pc_file,
-                                  "primary", width=100, height=36, font_size=11)
-        pc_input_row.addWidget(self._pc_browse)
-        pc_col.addLayout(pc_input_row)
+        self._mk_file_field(pc_col, self._pc_file_lbl, "pc_file_entry", "_pc_browse",
+                            self._browse_pc_file, "pc")
         cfg_row.addLayout(pc_col)
-
         jpg_col = QVBoxLayout()
         self._jpg_file_lbl = self._mk_label(t("project.jpg_file"), bold=True)
-        jpg_col.addWidget(self._jpg_file_lbl)
-        jpg_input_row = QHBoxLayout()
-        self.jpg_file_entry = QLineEdit()
-        self.jpg_file_entry.setPlaceholderText(t("common.nofile_selected"))
-        self.jpg_file_entry.setReadOnly(True)
-        self.jpg_file_entry.setFixedHeight(36)
-        self.jpg_file_entry.setFont(font(12))
-        self.jpg_file_entry.setStyleSheet(self._entry_style())
-        jpg_input_row.addWidget(self.jpg_file_entry)
-        self._jpg_browse = self._mk_btn(t("common.browse"), self._browse_jpg_file,
-                                   "primary", width=100, height=36, font_size=11)
-        jpg_input_row.addWidget(self._jpg_browse)
-        jpg_col.addLayout(jpg_input_row)
+        self._mk_file_field(jpg_col, self._jpg_file_lbl, "jpg_file_entry", "_jpg_browse",
+                            self._browse_jpg_file, "jpg")
         cfg_row.addLayout(jpg_col)
-
         cfg_files_col.addLayout(cfg_row)
 
         info_row = QHBoxLayout()
@@ -1351,260 +1810,468 @@ class GeneratorTab(QWidget):
         self._info_data_layout.setContentsMargins(10, 10, 10, 10)
         self._info_data_layout.setSpacing(6)
         cfg_files_col.addWidget(self._info_data_widget)
+        extra_body.addWidget(self._config_files_widget)
 
-        col.addWidget(self._config_files_widget)
-
-        clr_row = QHBoxLayout()
-        self._clr_lbl = QLabel(t("project.colorable"))
-        self._clr_lbl.setFont(font(11, "bold"))
-        self._clr_lbl.setStyleSheet(_label_qss())
-        clr_row.addWidget(self._clr_lbl)
-        self._colorable_toggle = ToggleSwitch()
-        self._colorable_toggle.stateChanged.connect(self._toggle_colorable)
-        clr_row.addWidget(self._colorable_toggle)
-        clr_row.addStretch()
-        col.addLayout(clr_row)
-
-        col.addWidget(self._dds_widget)
-
-        glow_row = QHBoxLayout()
-        self._glow_lbl = QLabel(t("project.glowing_skin"))
-        self._glow_lbl.setFont(font(11, "bold"))
-        self._glow_lbl.setStyleSheet(
-            _label_qss()
-        )
-        glow_row.addWidget(self._glow_lbl)
-        self._glow_toggle = ToggleSwitch()
-        self._glow_toggle.stateChanged.connect(self._toggle_glow)
-        glow_row.addWidget(self._glow_toggle)
-        glow_row.addStretch()
-        self._glow_row_widget = QWidget()
-        self._glow_row_widget.setStyleSheet("background:transparent;")
-        self._glow_row_widget.setLayout(glow_row)
-        self._glow_row_widget.setVisible(False)
-        col.addWidget(self._glow_row_widget)
-
-        self._glow_widget = QWidget()
-        self._glow_widget.setStyleSheet("background:transparent;")
-        self._glow_widget.setVisible(False)
-        glow_col = QVBoxLayout(self._glow_widget)
-        glow_col.setContentsMargins(0, 0, 0, 4)
-        glow_col.setSpacing(4)
-
-        self._emissive_lbl = self._mk_label(t("project.emissive_map"), bold=True)
-        glow_col.addWidget(self._emissive_lbl)
-
-        glow_input_row = QHBoxLayout()
-        self.emissive_entry = QLineEdit()
-        self.emissive_entry.setPlaceholderText(t("common.nofile_selected"))
-        self.emissive_entry.setReadOnly(True)
-        self.emissive_entry.setFixedHeight(36)
-        self.emissive_entry.setFont(font(12))
-        self.emissive_entry.setStyleSheet(self._entry_style())
-        glow_input_row.addWidget(self.emissive_entry)
-        self._emissive_browse = self._mk_btn(
-            t("common.browse"), self._browse_emissive_dds,
-            "primary", width=100, height=36, font_size=11
-        )
-        glow_input_row.addWidget(self._emissive_browse)
-        glow_col.addLayout(glow_input_row)
-
-        col.addWidget(self._glow_widget)
-
-        self._colorable_widget = QWidget()
-        self._colorable_widget.setObjectName("colorablePanel")
-        self._colorable_widget.setStyleSheet(f"""
-            QWidget#colorablePanel {{
-                background:{COLORS['frame_bg']};
-                border:1px solid {COLORS['border']};
-                border-radius:10px;
-            }}
-        """)
-        self._colorable_widget.setVisible(False)
-        clr_col = QVBoxLayout(self._colorable_widget)
-        clr_col.setContentsMargins(10, 10, 10, 10)
-        clr_col.setSpacing(4)
-
-        self._clr_body1_lbl = QLabel(t("project.normal_body"))
-        self._clr_body1_lbl.setFont(font(11, "bold"))
-        self._clr_body1_lbl.setStyleSheet(
-            f"color:{COLORS['accent']};background:transparent;border:none;"
-        )
-        self._clr_body1_lbl.setVisible(False)
-        clr_col.addWidget(self._clr_body1_lbl)
-
-        self._base_color_map_lbl_1 = self._mk_label(t("project.base_Color_Map"), bold=True)
-        clr_col.addWidget(self._base_color_map_lbl_1)
-        dm_row = QHBoxLayout()
-        self.data_map_entry = QLineEdit()
-        self.data_map_entry.setPlaceholderText(t("common.nofile_selected"))
-        self.data_map_entry.setReadOnly(True)
-        self.data_map_entry.setFixedHeight(36)
-        self.data_map_entry.setFont(font(12))
-        self.data_map_entry.setStyleSheet(self._entry_style())
-        dm_row.addWidget(self.data_map_entry)
-        self._dm_browse = self._mk_btn(t("common.browse"), self._browse_data_map,
-                                  "primary", width=100, height=36, font_size=11)
-        dm_row.addWidget(self._dm_browse)
-        clr_col.addLayout(dm_row)
-
-        self._color_palette_map_lbl_1 = self._mk_label(t("project.color_Palette_Map"), bold=True)
-        clr_col.addWidget(self._color_palette_map_lbl_1)
-        cm_row = QHBoxLayout()
-        self.color_map_entry = QLineEdit()
-        self.color_map_entry.setPlaceholderText(t("common.nofile_selected"))
-        self.color_map_entry.setReadOnly(True)
-        self.color_map_entry.setFixedHeight(36)
-        self.color_map_entry.setFont(font(12))
-        self.color_map_entry.setStyleSheet(self._entry_style())
-        cm_row.addWidget(self.color_map_entry)
-        self._cm_browse = self._mk_btn(t("common.browse"), self._browse_color_map,
-                                  "primary", width=100, height=36, font_size=11)
-        cm_row.addWidget(self._cm_browse)
-        clr_col.addLayout(cm_row)
-
-        self._clr_body2_section = QWidget()
-        self._clr_body2_section.setStyleSheet("background:transparent;")
-        self._clr_body2_section.setVisible(False)
-        body2_col = QVBoxLayout(self._clr_body2_section)
-        body2_col.setContentsMargins(0, 6, 0, 0)
-        body2_col.setSpacing(4)
-
-        self._clr_body2_lbl = QLabel(t("project.variant_body"))
-        self._clr_body2_lbl.setFont(font(11, "bold"))
-        self._clr_body2_lbl.setStyleSheet(
-            f"color:{COLORS['accent']};background:transparent;border:none;"
-        )
-        body2_col.addWidget(self._clr_body2_lbl)
-
-        self._base_color_map_lbl_2 = self._mk_label(t("project.base_Color_Map"), bold=True)
-        body2_col.addWidget(self._base_color_map_lbl_2)
-        dm2_row = QHBoxLayout()
-        self.data_map_entry_2 = QLineEdit()
-        self.data_map_entry_2.setPlaceholderText(t("common.nofile_selected"))
-        self.data_map_entry_2.setReadOnly(True)
-        self.data_map_entry_2.setFixedHeight(36)
-        self.data_map_entry_2.setFont(font(12))
-        self.data_map_entry_2.setStyleSheet(self._entry_style())
-        dm2_row.addWidget(self.data_map_entry_2)
-        self._dm2_browse = self._mk_btn(t("common.browse"), self._browse_data_map_2,
-                                   "primary", width=100, height=36, font_size=11)
-        dm2_row.addWidget(self._dm2_browse)
-        body2_col.addLayout(dm2_row)
-
-        self._color_palette_map_lbl_2 = self._mk_label(t("project.color_Palette_Map"), bold=True)
-        body2_col.addWidget(self._color_palette_map_lbl_2)
-        cm2_row = QHBoxLayout()
-        self.color_map_entry_2 = QLineEdit()
-        self.color_map_entry_2.setPlaceholderText(t("common.nofile_selected"))
-        self.color_map_entry_2.setReadOnly(True)
-        self.color_map_entry_2.setFixedHeight(36)
-        self.color_map_entry_2.setFont(font(12))
-        self.color_map_entry_2.setStyleSheet(self._entry_style())
-        cm2_row.addWidget(self.color_map_entry_2)
-        self._cm2_browse = self._mk_btn(t("common.browse"), self._browse_color_map_2,
-                                   "primary", width=100, height=36, font_size=11)
-        cm2_row.addWidget(self._cm2_browse)
-        body2_col.addLayout(cm2_row)
-
-        clr_col.addWidget(self._clr_body2_section)
-        col.addWidget(self._colorable_widget)
-
-        mat_row = QHBoxLayout()
         self._mat_lbl = QLabel(t("project.edit_materials"))
-        self._mat_lbl.setFont(font(11, "bold"))
-        self._mat_lbl.setStyleSheet(_label_qss())
-        mat_row.addWidget(self._mat_lbl)
         self._material_toggle = ToggleSwitch()
         self._material_toggle.stateChanged.connect(self._toggle_material_properties)
-        mat_row.addWidget(self._material_toggle)
-        mat_row.addStretch()
-        col.addLayout(mat_row)
+        extra_body.addWidget(self._mk_option_row(
+            self._mat_lbl, "project.opt_materials_desc",
+            "Fine-tune how glossy, metallic or rough the paint looks.",
+            self._material_toggle,
+        )[0])
 
         self._material_props_widget = QWidget()
         self._material_props_widget.setObjectName("matPropsPanel")
-        self._material_props_widget.setStyleSheet(f"""
-            QWidget#matPropsPanel {{
-                background:{COLORS['frame_bg']};
-                border:1px solid {COLORS['border']};
-                border-radius:10px;
-            }}
-        """)
+        self._material_props_widget.setStyleSheet(panel_qss.format(
+            name="matPropsPanel", bg=COLORS['frame_bg'], border=COLORS['border']))
         self._material_props_widget.setVisible(False)
         self._mat_props_layout = QVBoxLayout(self._material_props_widget)
         self._mat_props_layout.setContentsMargins(10, 10, 10, 10)
         self._mat_props_layout.setSpacing(6)
-        col.addWidget(self._material_props_widget)
+        extra_body.addWidget(self._material_props_widget)
 
-        layers_hdr_row = QHBoxLayout()
         self._layers_lbl = QLabel(t("project.custom_layers"))
-        self._layers_lbl.setFont(font(11, "bold"))
-        self._layers_lbl.setStyleSheet(_label_qss())
-        layers_hdr_row.addWidget(self._layers_lbl)
-        layers_hdr_row.addStretch()
         self._add_layer_btn = self._mk_btn(
             t("project.add_new_layer"),
             self._queue_add_custom_layer,
             "primary", width=140, height=32, font_size=11
         )
         self._add_layer_btn.pressed.connect(self._begin_add_custom_layer)
-        layers_hdr_row.addWidget(self._add_layer_btn)
-        col.addLayout(layers_hdr_row)
+        layers_row, self._layers_hint = self._mk_option_row(
+            self._layers_lbl, "project.custom_layers_hint",
+            "Add extra material layers on top of the base texture — each becomes "
+            "its own paint stage.",
+            self._add_layer_btn, remember=False,
+        )
+        extra_body.addWidget(layers_row)
 
-        self._layers_hint = QLabel(t("project.custom_layers_hint"))
-        self._layers_hint.setFont(font(10))
-        self._layers_hint.setWordWrap(True)
-        self._layers_hint.setStyleSheet(_label_qss("text_secondary"))
-        col.addWidget(self._layers_hint)
+        layer_target_row = QHBoxLayout()
+        layer_target_row.setSpacing(2)
+        self._layer_target_body_btn = QPushButton(t("project.layer_target_body"))
+        self._layer_target_windows_btn = QPushButton(t("project.layer_target_windows"))
+        for target_button in (
+            self._layer_target_body_btn,
+            self._layer_target_windows_btn,
+        ):
+            target_button.setCheckable(True)
+            target_button.setFixedHeight(30)
+            target_button.setStyleSheet(self._segmented_qss())
+            layer_target_row.addWidget(target_button, 1)
+        self._layer_target_body_btn.setChecked(True)
+        self._layer_target_body_btn.clicked.connect(
+            lambda: self._set_layer_target(False)
+        )
+        self._layer_target_windows_btn.clicked.connect(
+            lambda: self._set_layer_target(True)
+        )
+        extra_body.addLayout(layer_target_row)
 
         self._layers_limit_lbl = QLabel("")
         self._layers_limit_lbl.setFont(font(10))
         self._layers_limit_lbl.setWordWrap(True)
         self._layers_limit_lbl.setStyleSheet(_label_qss("text_secondary"))
-        col.addWidget(self._layers_limit_lbl)
+        extra_body.addWidget(self._layers_limit_lbl)
 
-        self._layers_container = QWidget()
+        self._layers_container = QStackedWidget()
         self._layers_container.setStyleSheet("background:transparent;")
-        self._layers_layout = QVBoxLayout(self._layers_container)
-        self._layers_layout.setContentsMargins(0, 4, 0, 4)
-        self._layers_layout.setSpacing(8)
-        col.addWidget(self._layers_container)
+        self._layer_pages = {
+            False: QWidget(),
+            True: QWidget(),
+        }
+        self._layer_layouts = {}
+        for target, page in self._layer_pages.items():
+            page.setStyleSheet("background:transparent;")
+            page_layout = QVBoxLayout(page)
+            page_layout.setContentsMargins(0, 4, 0, 4)
+            page_layout.setSpacing(8)
+            if target:
+                window_target_row = QHBoxLayout()
+                self._window_mesh_target_label = QLabel(
+                    t("project.window_target_label")
+                )
+                self._window_mesh_target_label.setFont(font(10, "bold"))
+                self._window_mesh_target_label.setStyleSheet(_label_qss())
+                window_target_row.addWidget(self._window_mesh_target_label)
+                self._window_mesh_target_combo = NoWheelComboBox()
+                self._window_mesh_target_combo.setFixedHeight(32)
+                self._window_mesh_target_combo.setFont(font(10))
+                self._window_mesh_target_combo.setStyleSheet(f"""
+                    QComboBox {{
+                        background:{COLORS['frame_bg']};
+                        color:{COLORS['text']};
+                        border:1px solid {COLORS['border']};
+                        border-radius:5px;
+                        padding:3px 8px;
+                    }}
+                    QComboBox::drop-down {{ border:none; }}
+                    QComboBox:disabled {{ color:{_muted()};border-color:{COLORS['border']}; }}
+                """)
+                self._window_mesh_target_combo.setObjectName("windowMeshCombo")
+                self._window_mesh_target_combo.addItem(
+                    t("project.window_target_select"),
+                    None,
+                )
+                self._window_mesh_target_combo.setToolTip(
+                    t("project.window_target_hint")
+                )
+                self._window_mesh_target_combo.currentIndexChanged.connect(
+                    self._on_window_mesh_target_changed
+                )
+                window_target_row.addWidget(self._window_mesh_target_combo, 1)
+                self._window_add_btn = self._mk_btn(
+                    _tw("project.window_target_add_btn", "Add"),
+                    self._on_add_window_target,
+                    "primary", width=70, height=32, font_size=10,
+                )
+                window_target_row.addWidget(self._window_add_btn)
+                page_layout.addLayout(window_target_row)
+            page_layout.addStretch(1)
+            self._layer_layouts[target] = page_layout
+            self._layers_container.addWidget(page)
+        self._layers_container.setCurrentWidget(self._layer_pages[False])
+        extra_body.addWidget(self._layers_container)
 
-        _prev_style = "background:transparent;border:none;"
-        self._dds_preview = QLabel()
-        self._dds_preview.setAlignment(Qt.AlignCenter)
-        self._dds_preview.setStyleSheet(_prev_style)
-        self._dds_preview.setFixedHeight(210)
-        self._dds_preview.setWordWrap(True)
-        self._dds_preview.setVisible(False)
-        col.addWidget(self._dds_preview)
+        self._colorable_toggle.stateChanged.connect(lambda *_: self._update_ready_state())
+        self._sync_texture_mode_buttons()
 
-        self._color_map_preview = QLabel()
-        self._color_map_preview.setAlignment(Qt.AlignCenter)
-        self._color_map_preview.setStyleSheet(_prev_style)
-        self._color_map_preview.setFixedHeight(210)
-        self._color_map_preview.setWordWrap(True)
-        self._color_map_preview.setVisible(False)
-        col.addWidget(self._color_map_preview)
 
-        self._dds_preview_2 = QLabel()
-        self._dds_preview_2.setAlignment(Qt.AlignCenter)
-        self._dds_preview_2.setStyleSheet(_prev_style)
-        self._dds_preview_2.setFixedHeight(210)
-        self._dds_preview_2.setWordWrap(True)
-        self._dds_preview_2.setVisible(False)
-        col.addWidget(self._dds_preview_2)
+    _FILE_KINDS = {
+        "dds":      ("_dds_path",          "dds_entry",         "_dds_preview",         (".dds",)),
+        "dds2":     ("_dds_path_2",        "dds_entry_2",       "_dds_preview_2",       (".dds",)),
+        "data":     ("_data_map_path",     "data_map_entry",    "_dds_preview",         (".png",)),
+        "color":    ("_color_map_path",    "color_map_entry",   "_color_map_preview",   (".png",)),
+        "data2":    ("_data_map_path_2",   "data_map_entry_2",  "_dds_preview_2",       (".png",)),
+        "color2":   ("_color_map_path_2",  "color_map_entry_2", "_color_map_preview_2", (".png",)),
+        "pc":       ("_pc_file_path",      "pc_file_entry",     None,                   (".pc",)),
+        "jpg":      ("_jpg_file_path",     "jpg_file_entry",    None,                   (".jpg", ".jpeg")),
+        "emissive": ("_emissive_dds_path", "emissive_entry",    None,                   (".dds",)),
+    }
 
-        self._color_map_preview_2 = QLabel()
-        self._color_map_preview_2.setAlignment(Qt.AlignCenter)
-        self._color_map_preview_2.setStyleSheet(_prev_style)
-        self._color_map_preview_2.setFixedHeight(210)
-        self._color_map_preview_2.setWordWrap(True)
-        self._color_map_preview_2.setVisible(False)
-        col.addWidget(self._color_map_preview_2)
+    def _apply_file(self, kind: str, path: str, check_ext: bool = False) -> bool:
+        attr, entry_attr, preview_attr, exts = self._FILE_KINDS[kind]
+        if not path:
+            return False
+        if check_ext:
+            if not os.path.isfile(path):
+                self.show_notification(
+                    _tw("project.notification.file_missing", "File not found: {name}",
+                        name=os.path.basename(path)), "warning")
+                return False
+            if os.path.splitext(path)[1].lower() not in exts:
+                self.show_notification(
+                    _tw("project.notification.wrong_file_type",
+                        "Wrong file type: this field takes {ext} files.",
+                        ext=" / ".join(exts)), "warning")
+                return False
+        print(f"[DEBUG] _apply_file: {kind} <- {path!r}")
+        setattr(self, attr, path)
+        entry = getattr(self, entry_attr)
+        entry.setText(os.path.basename(path))
+        entry.setToolTip(path)
+        if preview_attr:
+            self._load_preview(path, getattr(self, preview_attr))
+        return True
+
+    def _set_texture_mode(self, colorable: bool) -> None:
+        if self._colorable_toggle.isChecked() != colorable:
+            self._colorable_toggle.setChecked(colorable)
+        self._sync_texture_mode_buttons()
+
+    def _sync_texture_mode_buttons(self) -> None:
+        if not hasattr(self, "_tex_mode_dds_btn"):
+            return
+        on = self._colorable_toggle.isChecked()
+        self._tex_mode_dds_btn.setChecked(not on)
+        self._tex_mode_clr_btn.setChecked(on)
+        if on:
+            text = _tw("project.tex_mode_colorable_desc",
+                       "A base colour map and a palette map (.png). Players can still "
+                       "change the paint colours in game.")
+        else:
+            text = _tw("project.tex_mode_dds_desc",
+                       "One finished .dds texture. The skin looks exactly like the file; "
+                       "the in-game paint colour does not change it.")
+        self._tex_mode_desc.setText(text)
+
+    def _refresh_texture_previews(self) -> None:
+        if self._colorable_toggle.isChecked():
+            pairs = [(self._data_map_path, self._dds_preview),
+                     (self._color_map_path, self._color_map_preview),
+                     (self._data_map_path_2, self._dds_preview_2),
+                     (self._color_map_path_2, self._color_map_preview_2)]
+        else:
+            pairs = [(self._dds_path, self._dds_preview),
+                     ("", self._color_map_preview),
+                     (self._dds_path_2, self._dds_preview_2),
+                     ("", self._color_map_preview_2)]
+        is_var = self._needs_double_layer() if self.selected_car_for_skin else False
+        for i, (path, label) in enumerate(pairs):
+            if i >= 2 and not is_var:
+                path = ""
+            self._load_preview(path or "", label)
+
+    def _on_skin_name_changed(self, text: str) -> None:
+        bad = _find_illegal_chars(text.strip()) if text.strip() else []
+        if bad:
+            self._skin_name_hint.setText(
+                _tw("project.skin_name_invalid", "Not allowed in a skin name: {chars}",
+                    chars=" ".join(bad)))
+        self._skin_name_hint.setVisible(bool(bad))
+        self._update_ready_state()
+
+    def _missing_for_skin(self) -> List[str]:
+        missing: List[str] = []
+        name = self.skin_name_entry.text().strip()
+        if not name:
+            missing.append(_tw("project.need_skin_name", "skin name"))
+        elif _find_illegal_chars(name):
+            missing.append(_tw("project.need_valid_name", "a skin name without invalid characters"))
+        is_var = self._needs_double_layer() if self.selected_car_for_skin else False
+        variant = self._selected_variant_label() if is_var else ""
+        if self._colorable_toggle.isChecked():
+            if not self._data_map_path:
+                missing.append(_tw("project.need_data_map", "base colour map"))
+            if not self._color_map_path:
+                missing.append(_tw("project.need_color_map", "palette map"))
+            if is_var and not self._data_map_path_2:
+                missing.append(_tw("project.need_data_map_variant", "{variant} base colour map",
+                                   variant=variant))
+            if is_var and not self._color_map_path_2:
+                missing.append(_tw("project.need_color_map_variant", "{variant} palette map",
+                                   variant=variant))
+        else:
+            if not self._dds_path:
+                missing.append(_tw("project.need_dds", ".dds texture"))
+            if is_var and not self._dds_path_2:
+                missing.append(_tw("project.need_dds_variant", "{variant} .dds texture",
+                                   variant=variant))
+        if self._config_toggle.isChecked():
+            if not self._config_name_entry.text().strip():
+                missing.append(_tw("project.need_config_name", "config name"))
+            if not self._pc_file_path:
+                missing.append(_tw("project.need_pc", ".pc file"))
+            if not self._jpg_file_path:
+                missing.append(_tw("project.need_jpg", ".jpg thumbnail"))
+        if self._glow_toggle.isChecked() and not self._emissive_dds_path:
+            missing.append(_tw("project.need_emissive", "emissive map"))
+        return missing
+
+    def _update_ready_state(self, *_args) -> None:
+        lbl = getattr(self, "_ready_lbl", None)
+        if lbl is None or not self.selected_car_for_skin:
+            return
+        missing = self._missing_for_skin()
+        if missing:
+            lbl.setText(_tw("project.ready_missing", "Still needed: {items}",
+                            items=", ".join(missing)))
+            lbl.setStyleSheet(_label_qss("text_secondary"))
+        else:
+            key, default = (("project.ready_ok_update", "✓ Ready to update")
+                            if self.editing_mode else ("project.ready_ok", "✓ Ready to add"))
+            lbl.setText(_tw(key, default))
+            lbl.setStyleSheet(
+                f"color:{COLORS.get('success', COLORS['accent'])};"
+                "background:transparent;border:none;font-weight:600;"
+            )
+
+    def _update_form_header(self) -> None:
+        car_id = self.selected_car_for_skin
+        info = self.project_data["cars"].get(car_id, {}) if car_id else {}
+        if not info:
+            self._add_skin_label.setText(t("project.add_skins_header"))
+            return
+        base = info.get("base_carid", car_id)
+        car = info.get("display_name") or self._car_display_name(base, car_id)
+        if info.get("variant_suffix"):
+            variant = self._selected_variant_label()
+            if variant and variant.lower() not in car.lower():
+                car = f"{car} ({variant})"
+        if self.editing_mode and self.selected_skin_index is not None:
+            skins = info.get("skins", [])
+            skin = skins[self.selected_skin_index]["name"] \
+                if 0 <= self.selected_skin_index < len(skins) else ""
+            self._add_skin_label.setText(
+                _tw("project.form_editing_skin", "Editing “{skin}” · {car}", skin=skin, car=car))
+            self._form_subtitle.setText(
+                _tw("project.form_subtitle_edit",
+                    "Change what you need, then press Update skin. Cancel keeps the skin as it was."))
+        else:
+            self._add_skin_label.setText(
+                _tw("project.form_new_skin", "New skin · {car}", car=car))
+            self._form_subtitle.setText(
+                _tw("project.form_subtitle_new",
+                    "Fill in the steps below, then press Add skin. Added skins are listed "
+                    "under the car on the left."))
+
+    def _show_skin_form(self, visible: bool) -> None:
+        self._skin_card.setVisible(visible)
+        self._add_skin_label.setVisible(visible)
+        self._form_subtitle.setVisible(visible)
+        self._btn_row_widget.setVisible(visible)
+        if not visible:
+            self._variant_banner.setVisible(False)
+        else:
+            self._update_form_header()
+            self._update_ready_state()
+        self._refresh_empty_state()
+
+
+    _GS_STEPS = (
+        ("project.gs_step1", "Name your mod",
+         "project.gs_step1_hint", "Enter a mod name and author under Project details in the left panel."),
+        ("project.gs_step2", "Add a vehicle",
+         "project.gs_step2_hint", "Pick a vehicle under Add vehicle to project in the left panel."),
+        ("project.gs_step3", "Add skins",
+         "project.gs_step3_hint", "Click a vehicle under Vehicles in project; the skin form opens here."),
+        ("project.gs_step4", "Generate the mod",
+         "project.gs_step4_hint", "Press Generate Mod at the top right."),
+    )
+    _GUIDE_SETTING = "project_guide_hidden"
+
+    def _guide_hidden(self) -> bool:
+        try:
+            from core.settings import app_settings
+            return bool(app_settings.get(self._GUIDE_SETTING, False))
+        except Exception:
+            return False
+
+    def _hide_guide(self) -> None:
+        try:
+            from core.settings import app_settings, save_settings
+            app_settings[self._GUIDE_SETTING] = True
+            save_settings()
+        except Exception as e:
+            print(f"[WARNING] project guide: could not save that it is hidden: {e}")
+        strip = getattr(self, "_guide_strip", None)
+        if strip is not None:
+            strip.setVisible(False)
+
+    def _build_guide_strip(self) -> QFrame:
+        card = self._mk_card()
+        col = QVBoxLayout(card)
+        col.setContentsMargins(16, 12, 10, 12)
+        col.setSpacing(8)
+        row = QHBoxLayout()
+        row.setContentsMargins(0, 0, 0, 0)
+        row.setSpacing(10)
+        self._gs_rows = []
+        for i, (tk, td, hk, hd) in enumerate(self._GS_STEPS, 1):
+            badge = QLabel(str(i))
+            badge.setFixedSize(24, 24)
+            badge.setAlignment(Qt.AlignCenter)
+            badge.setFont(font(11, "bold"))
+            row.addWidget(badge, 0, Qt.AlignVCenter)
+            title = QLabel()
+            title.setFont(font(12, "bold"))
+            self._remember_text(title, tk, td)
+            row.addWidget(title, 0, Qt.AlignVCenter)
+            if i < len(self._GS_STEPS):
+                line = QFrame()
+                line.setFixedHeight(1)
+                line.setMinimumWidth(12)
+                line.setStyleSheet(f"background:{COLORS['border']};border:none;")
+                row.addWidget(line, 1, Qt.AlignVCenter)
+            self._gs_rows.append((badge, title, i))
+        row.addSpacing(6)
+        close = QPushButton("\u2715")
+        close.setFixedSize(24, 24)
+        close.setCursor(Qt.PointingHandCursor)
+        close.setFont(font(10))
+        self._remember_text(close, "project.gs_hide", "Hide these steps", method="setToolTip")
+        close.setStyleSheet(f"""
+            QPushButton {{ color:{COLORS['text_secondary']}; background:transparent; border:none;
+                           border-radius:6px; }}
+            QPushButton:hover {{ color:{COLORS['text']}; background:{COLORS['border']}; }}
+        """)
+        close.clicked.connect(self._hide_guide)
+        row.addWidget(close, 0, Qt.AlignVCenter)
+        col.addLayout(row)
+        self._gs_hint = QLabel()
+        self._gs_hint.setFont(font(11))
+        self._gs_hint.setWordWrap(True)
+        self._gs_hint.setStyleSheet(_label_qss("text_secondary"))
+        col.addWidget(self._gs_hint)
+        return card
+
+    def _build_empty_state(self) -> QFrame:
+        box = QFrame()
+        box.setStyleSheet("QFrame { background:transparent; border:none; }")
+        lay = QVBoxLayout(box)
+        lay.setContentsMargins(8, 36, 8, 8)
+        self._empty_lbl = QLabel()
+        self._empty_lbl.setFont(font(13))
+        self._empty_lbl.setWordWrap(True)
+        self._empty_lbl.setAlignment(Qt.AlignCenter)
+        self._empty_lbl.setStyleSheet(_label_qss("text_secondary"))
+        lay.addWidget(self._empty_lbl)
+        return box
+
+    def _refresh_empty_state(self, *_args) -> None:
+        cars = self.project_data.get("cars", {})
+        panel = getattr(self, "_empty_state", None)
+        if panel is not None and not getattr(self, "_reselecting", False):
+            show = self.selected_car_for_skin not in cars
+            panel.setVisible(show)
+            if show:
+                self._empty_lbl.setText(
+                    _tw("project.empty_pick_vehicle",
+                        "Pick a vehicle under \u201cVehicles in project\u201d to add or edit its skins.")
+                    if cars else
+                    _tw("project.empty_no_vehicles",
+                        "Add a vehicle under \u201cAdd vehicle to project\u201d on the left to start."))
+
+        strip = getattr(self, "_guide_strip", None)
+        if strip is None:
+            return
+        if self._guide_hidden():
+            strip.setVisible(False)
+            return
+
+        def _text(entry):
+            try:
+                return entry.text().strip() if entry is not None else ""
+            except RuntimeError:
+                return ""
+        named = bool(_text(getattr(self, "mod_name_entry_sidebar", None))) and bool(
+            _text(getattr(self, "author_entry_sidebar", None)))
+        done = [named, bool(cars), any(c.get("skins") for c in cars.values()),
+                bool(getattr(self, "_guide_generated", False))]
+        current = next((i for i, d in enumerate(done) if not d), None)
+        strip.setVisible(True)
+        for (badge, title, number), (idx, is_done) in zip(self._gs_rows, enumerate(done)):
+            if is_done:
+                badge.setText("\u2713")
+                badge.setStyleSheet(
+                    f"background:{COLORS.get('success', COLORS['accent'])};"
+                    f"color:{COLORS['accent_text']};border:none;border-radius:12px;")
+                title.setStyleSheet(_label_qss("text_secondary"))
+            elif idx == current:
+                badge.setText(str(number))
+                badge.setStyleSheet(
+                    f"background:{COLORS['accent']};color:{COLORS['accent_text']};"
+                    "border:none;border-radius:12px;")
+                title.setStyleSheet(_label_qss())
+            else:
+                badge.setText(str(number))
+                badge.setStyleSheet(
+                    f"background:transparent;color:{COLORS['text_secondary']};"
+                    f"border:1px solid {COLORS['border']};border-radius:12px;")
+                title.setStyleSheet(_label_qss("text_secondary"))
+        if current is None:
+            self._gs_hint.setText(_tw("project.gs_all_done", "All done. Your first mod is generated."))
+            if not getattr(self, "_guide_closing", False):
+                self._guide_closing = True
+                QTimer.singleShot(6000, self._hide_guide)
+        else:
+            _tk, _td, hk, hd = self._GS_STEPS[current]
+            if current == 2 and self.selected_car_for_skin in cars:
+                hk, hd = "project.gs_step3_hint_form", "Fill in the skin form below, then press Add skin."
+            self._gs_hint.setText(_tw("project.gs_next", "Next: {hint}", hint=_tw(hk, hd)))
 
 
     def refresh_project_display(self):
+        self._refresh_empty_state()
         while self._proj_layout.count():
             item = self._proj_layout.takeAt(0)
             w = item.widget()
@@ -1700,8 +2367,11 @@ class GeneratorTab(QWidget):
         display_text += f"  •  {skin_count} {skin_word}"
 
 
-        btn_row = QHBoxLayout()
-        btn_row.setSpacing(4)
+        joined = bool(is_expanded and car_info["skins"])
+        edge   = COLORS["accent"] if is_selected else COLORS["border"]
+        corners = ("border-top-left-radius:8px;border-top-right-radius:8px;"
+                   "border-bottom-left-radius:0px;border-bottom-right-radius:0px;"
+                   if joined else "border-radius:8px;")
 
         acc   = COLORS["accent"]      if is_selected else COLORS["frame_bg"]
         acc_h = COLORS["accent_hover"] if is_selected else COLORS["card_hover"]
@@ -1712,7 +2382,7 @@ class GeneratorTab(QWidget):
         car_btn.setStyleSheet(f"""
             QPushButton {{
                 background:{acc};color:{txt};
-                border-radius:8px;border:1px solid {COLORS['border']};
+                {corners}border:1px solid {edge};
                 text-align:left;
             }}
             QPushButton:hover {{ background:{acc_h}; }}
@@ -1754,8 +2424,6 @@ class GeneratorTab(QWidget):
         else:
             car_btn.setFixedHeight(38)
 
-        btn_row.addWidget(car_btn, 1)
-
         rem_btn = QPushButton("✕")
         rem_btn.setFixedSize(30, 30)
         rem_btn.setCursor(Qt.PointingHandCursor)
@@ -1771,16 +2439,40 @@ class GeneratorTab(QWidget):
         """)
         rem_btn.clicked.connect(lambda checked=False, c=car_id:
                                  self.remove_car_from_project(c))
-        btn_row.addWidget(rem_btn)
-        col.addLayout(btn_row)
 
-        if is_expanded and car_info["skins"]:
+        body = QHBoxLayout()
+        body.setContentsMargins(0, 0, 0, 0)
+        body.setSpacing(4)
+        left = QVBoxLayout()
+        left.setContentsMargins(0, 0, 0, 0)
+        left.setSpacing(0)
+        left.addWidget(car_btn)
+        rem_holder = QWidget()
+        rem_holder.setStyleSheet("background:transparent;")
+        rem_holder.setFixedHeight(car_btn.minimumHeight())
+        rh = QVBoxLayout(rem_holder)
+        rh.setContentsMargins(0, 0, 0, 0)
+        rh.addWidget(rem_btn, 0, Qt.AlignCenter)
+        body.addLayout(left, 1)
+        body.addWidget(rem_holder, 0, Qt.AlignTop)
+        col.addLayout(body)
+
+        if joined:
             skins_frame = QFrame()
+            skins_frame.setObjectName("projSkinsBody")
             skins_frame.setStyleSheet(f"""
                 QFrame {{
                     background:{COLORS['app_bg']};
                     border-radius:6px;
                     border:1px solid {COLORS['border']};
+                }}
+                QFrame#projSkinsBody {{
+                    border:1px solid {edge};
+                    border-top:none;
+                    border-top-left-radius:0px;
+                    border-top-right-radius:0px;
+                    border-bottom-left-radius:8px;
+                    border-bottom-right-radius:8px;
                 }}
             """)
             sf_col = QVBoxLayout(skins_frame)
@@ -1797,7 +2489,7 @@ class GeneratorTab(QWidget):
             for i, skin in enumerate(car_info["skins"]):
                 sf_col.addWidget(self._build_skin_row(car_id, i, skin))
 
-            col.addWidget(skins_frame)
+            left.addWidget(skins_frame)
 
         return container
 
@@ -1812,7 +2504,10 @@ class GeneratorTab(QWidget):
         f = QFrame()
         f.setFixedHeight(row_h)
         f.setCursor(Qt.PointingHandCursor)
-        f.setStyleSheet(f"QFrame {{ background:{row_bg};border-radius:6px; }}")
+        f.setStyleSheet(
+            f"QFrame {{ background:{row_bg};border-radius:6px; }}"
+            f"QFrame:disabled {{ background:{COLORS['frame_bg']}; }}"
+        )
         f.mousePressEvent = lambda e, c=car_id, i=idx: \
             QTimer.singleShot(0, lambda: self.select_skin_for_editing(c, i))
 
@@ -1826,7 +2521,10 @@ class GeneratorTab(QWidget):
         full_name = f"{idx + 1}. {skin['name']}"
         n_lbl = ElidedLabel(full_name)
         n_lbl.setFont(font(12, "bold"))
-        n_lbl.setStyleSheet(f"color:{txt_c};background:transparent;border:none;")
+        n_lbl.setStyleSheet(
+            f"QLabel {{ color:{txt_c};background:transparent;border:none; }}"
+            f"QLabel:disabled {{ color:{_muted()}; }}"
+        )
         n_lbl.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Fixed)
         info_col.addWidget(n_lbl)
 
@@ -1837,7 +2535,10 @@ class GeneratorTab(QWidget):
                 l = ElidedLabel(text)
                 l.setFont(font(10))
                 sub_c = COLORS["accent_text"] if is_editing else COLORS["text_secondary"]
-                l.setStyleSheet(f"color:{sub_c};background:transparent;border:none;")
+                l.setStyleSheet(
+                    f"QLabel {{ color:{sub_c};background:transparent;border:none; }}"
+                    f"QLabel:disabled {{ color:{_muted()}; }}"
+                )
                 l.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Fixed)
                 info_col.addWidget(l)
 
@@ -1850,6 +2551,9 @@ class GeneratorTab(QWidget):
             QPushButton {{
                 background:{COLORS['error']};color:white;
                 border-radius:6px;border:none;font-weight:bold;
+            }}
+            QPushButton:disabled {{
+                background:{COLORS['border']};color:{COLORS['text_muted']};
             }}
         """)
         del_btn.clicked.connect(lambda checked=False, c=car_id, i=idx:
@@ -1877,7 +2581,7 @@ class GeneratorTab(QWidget):
 
         if project_key in self.project_data["cars"]:
             self.show_notification(
-                f"{display_name} {t('project.notification.already_in_project')}",
+                t("project.notification.already_in_project", display_name=display_name),
                 "warning"
             )
             self.select_car_for_skin(project_key)
@@ -1891,7 +2595,7 @@ class GeneratorTab(QWidget):
         }
         self._mark_dirty()
         self.show_notification(
-            t("project.notification.added_car").format(display_name=display_name)
+            t("project.notification.added_car", display_name=display_name), "success"
         )
         self.select_car_for_skin(project_key)
         self.refresh_project_display()
@@ -1913,10 +2617,7 @@ class GeneratorTab(QWidget):
 
         if self.selected_car_for_skin == car_id:
             self.selected_car_for_skin = None
-            self._skin_card.setVisible(False)
-            self._add_skin_label.setVisible(False)
-            self._variant_banner.setVisible(False)
-            self._btn_row_widget.setVisible(False)
+            self._show_skin_form(False)
         self.show_notification(
             t("project.notification.removed_car").format(display_name=dname), "info"
         )
@@ -1947,9 +2648,7 @@ class GeneratorTab(QWidget):
             self._update_button_ui()
 
         self.selected_car_for_skin = car_id
-        self._add_skin_label.setVisible(True)
-        self._skin_card.setVisible(True)
-        self._btn_row_widget.setVisible(True)
+        self._show_skin_form(True)
 
         info    = self.project_data["cars"][car_id]
         variant = info.get("variant_suffix", "")
@@ -1976,6 +2675,9 @@ class GeneratorTab(QWidget):
 
         self._update_variant_ui()
         self.refresh_project_display()
+        if self._active_layer_target:
+            self._ensure_window_mesh_targets(base)
+            self._refresh_window_target_selector(base)
 
     def _update_variant_ui(self):
         is_var  = self._needs_double_layer()
@@ -2016,6 +2718,7 @@ class GeneratorTab(QWidget):
             for layer in existing:
                 self._add_custom_layer(layer)
         self._refresh_layers_limit_label()
+        self._update_ready_state()
 
 
     def add_skin_to_selected_car(self):
@@ -2043,8 +2746,7 @@ class GeneratorTab(QWidget):
         if _bad:
             print(f"[DEBUG] add_skin_to_selected_car: aborted — illegal chars in skin name {skin_name!r}: {_bad}")
             self.show_notification(
-                f"Skin name contains invalid character(s): {' '.join(_bad)}\n"
-                f'Avoid: \\ / : * ? " < > |',
+                t("project.notification.invalid_skin_name", chars=" ".join(_bad)),
                 "error", 6000,
             )
             return
@@ -2160,7 +2862,7 @@ class GeneratorTab(QWidget):
             if not self._emissive_dds_path:
                 print("[DEBUG] add_skin_to_selected_car: aborted — glow enabled but missing emissive map")
                 self.show_notification(
-                    "Please select an Emissive Map (.dds) for the glow effect.",
+                    t("project.notification.need_emissive_map"),
                     "warning",
                 )
                 return
@@ -2185,6 +2887,11 @@ class GeneratorTab(QWidget):
                     def is_single_layer_variant(_c, _s): return False
                 target_is_variant = bool(target_suffix) and not is_single_layer_variant(target_base, target_suffix)
                 broadcast_skin = dict(skin_data)
+                if broadcast_skin.get("custom_layers"):
+                    broadcast_skin["custom_layers"] = [
+                        dict(layer) for layer in broadcast_skin["custom_layers"]
+                        if not layer.get("apply_to_glass")
+                    ]
                 if target_is_variant:
                     if broadcast_skin.get("is_colorable"):
                         if not broadcast_skin.get("data_map_path_2"):
@@ -2250,15 +2957,17 @@ class GeneratorTab(QWidget):
                 )
 
         self.show_notification(
-            f"{t('project.notification.added_skin')}'{skin_name}'", "success"
+            t("project.notification.added_skin", name=skin_name), "success"
         )
         self._reset_skin_form_fields()
         current = self.selected_car_for_skin
+        self._reselecting = bool(current)
         self.selected_car_for_skin = None
         self.refresh_project_display()
         QTimer.singleShot(50, lambda: self._reselect_car(current))
 
     def _reselect_car(self, car_id: Optional[str]):
+        self._reselecting = False
         if car_id:
             print(f"[DEBUG] _reselect_car: re-selecting {car_id!r} after add/edit")
             self.selected_car_for_skin = car_id
@@ -2273,7 +2982,7 @@ class GeneratorTab(QWidget):
                 del skins[skin_idx]
                 self._mark_dirty()
                 self.show_notification(
-                    f"{t('project.notification.removed_skin')} '{name}'", "info"
+                    t("project.notification.removed_skin", name=name), "info"
                 )
                 self.refresh_project_display()
             else:
@@ -2412,8 +3121,7 @@ class GeneratorTab(QWidget):
             self._glow_toggle.setChecked(False)
             self._toggle_glow()
 
-        self._add_skin_label.setVisible(True)
-        self._skin_card.setVisible(True)
+        self._show_skin_form(True)
         self._update_variant_ui()
         self.refresh_project_display()
         self.show_notification(t("project.notification.editing_skin", name=skin["name"]), "info")
@@ -2442,8 +3150,7 @@ class GeneratorTab(QWidget):
         if _bad:
             print(f"[DEBUG] update_skin: aborted — illegal chars in skin name {skin_name!r}: {_bad}")
             self.show_notification(
-                f"Skin name contains invalid character(s): {' '.join(_bad)}\n"
-                f'Avoid: \\ / : * ? " < > |',
+                t("project.notification.invalid_skin_name", chars=" ".join(_bad)),
                 "error", 6000,
             )
             return
@@ -2527,7 +3234,7 @@ class GeneratorTab(QWidget):
             if not self._emissive_dds_path:
                 print("[DEBUG] update_skin: aborted — glow enabled but missing emissive map")
                 self.show_notification(
-                    "Please select an Emissive Map (.dds) for the glow effect.",
+                    t("project.notification.need_emissive_map"),
                     "warning",
                 )
                 return
@@ -2555,6 +3262,8 @@ class GeneratorTab(QWidget):
         else:
             self.add_skin_btn.setText(t("project.add_skin"))
             self.cancel_edit_btn.setVisible(False)
+        self._update_form_header()
+        self._update_ready_state()
 
     def _reset_skin_form_fields(self):
         print("[DEBUG] _reset_skin_form_fields: clearing skin form")
@@ -2640,9 +3349,7 @@ class GeneratorTab(QWidget):
         )
         if path:
             print(f"[DEBUG] browse_dds: selected {path!r}")
-            self._dds_path = path
-            self.dds_entry.setText(os.path.basename(path))
-            self._load_preview(path, self._dds_preview)
+            self._apply_file("dds", path)
         else:
             print("[DEBUG] browse_dds: dialog cancelled")
 
@@ -2654,9 +3361,7 @@ class GeneratorTab(QWidget):
         )
         if path:
             print(f"[DEBUG] browse_dds_2: selected {path!r}")
-            self._dds_path_2 = path
-            self.dds_entry_2.setText(os.path.basename(path))
-            self._load_preview(path, self._dds_preview_2)
+            self._apply_file("dds2", path)
         else:
             print("[DEBUG] browse_dds_2: dialog cancelled")
 
@@ -2694,8 +3399,7 @@ class GeneratorTab(QWidget):
         )
         if path:
             print(f"[DEBUG] _browse_pc_file: selected {path!r}")
-            self._pc_file_path = path
-            self.pc_file_entry.setText(os.path.basename(path))
+            self._apply_file("pc", path)
         else:
             print("[DEBUG] _browse_pc_file: dialog cancelled")
 
@@ -2707,8 +3411,7 @@ class GeneratorTab(QWidget):
         )
         if path:
             print(f"[DEBUG] _browse_jpg_file: selected {path!r}")
-            self._jpg_file_path = path
-            self.jpg_file_entry.setText(os.path.basename(path))
+            self._apply_file("jpg", path)
         else:
             print("[DEBUG] _browse_jpg_file: dialog cancelled")
 
@@ -2718,9 +3421,7 @@ class GeneratorTab(QWidget):
         )
         if path:
             print(f"[DEBUG] _browse_data_map: selected {path!r}")
-            self._data_map_path = path
-            self.data_map_entry.setText(os.path.basename(path))
-            self._load_preview(path, self._dds_preview)
+            self._apply_file("data", path)
         else:
             print("[DEBUG] _browse_data_map: dialog cancelled")
 
@@ -2730,9 +3431,7 @@ class GeneratorTab(QWidget):
         )
         if path:
             print(f"[DEBUG] _browse_color_map: selected {path!r}")
-            self._color_map_path = path
-            self.color_map_entry.setText(os.path.basename(path))
-            self._load_preview(path, self._color_map_preview)
+            self._apply_file("color", path)
         else:
             print("[DEBUG] _browse_color_map: dialog cancelled")
 
@@ -2744,9 +3443,7 @@ class GeneratorTab(QWidget):
         )
         if path:
             print(f"[DEBUG] _browse_data_map_2: selected {path!r}")
-            self._data_map_path_2 = path
-            self.data_map_entry_2.setText(os.path.basename(path))
-            self._load_preview(path, self._dds_preview_2)
+            self._apply_file("data2", path)
         else:
             print("[DEBUG] _browse_data_map_2: dialog cancelled")
 
@@ -2758,9 +3455,7 @@ class GeneratorTab(QWidget):
         )
         if path:
             print(f"[DEBUG] _browse_color_map_2: selected {path!r}")
-            self._color_map_path_2 = path
-            self.color_map_entry_2.setText(os.path.basename(path))
-            self._load_preview(path, self._color_map_preview_2)
+            self._apply_file("color2", path)
         else:
             print("[DEBUG] _browse_color_map_2: dialog cancelled")
 
@@ -2782,7 +3477,7 @@ class GeneratorTab(QWidget):
         if not getattr(state, 'texture_previews_enabled', True):
             print(f"[DEBUG] _load_preview: previews disabled — skipping display for {path!r}")
             return
-        px = _load_pixmap_robust(path)
+        px = _load_pixmap_robust(path, 360, _PREVIEW_H)
         if px and not px.isNull():
             label.setPixmap(px)
             label.setStyleSheet("background:transparent;border:none;")
@@ -2805,6 +3500,7 @@ class GeneratorTab(QWidget):
         self._config_type_lbl.setVisible(on)
         self._config_type_combo.setVisible(on)
         self._config_files_widget.setVisible(on)
+        self._update_ready_state()
 
     def _clear_layout(self, layout) -> None:
         while layout.count():
@@ -2957,9 +3653,8 @@ class GeneratorTab(QWidget):
         print(f"[DEBUG] _toggle_colorable: {on}")
         self._dds_widget.setVisible(not on)
         self._colorable_widget.setVisible(on)
-        if not on:
-            self._color_map_preview.setVisible(False)
-            self._color_map_preview.clear()
+        self._sync_texture_mode_buttons()
+        self._refresh_texture_previews()
         self._update_variant_ui()
 
     def _toggle_glow(self):
@@ -2969,6 +3664,7 @@ class GeneratorTab(QWidget):
         if not on:
             self._emissive_dds_path = ""
             self.emissive_entry.clear()
+        self._update_ready_state()
 
     def _browse_emissive_dds(self):
         path, _ = QFileDialog.getOpenFileName(
@@ -2979,21 +3675,50 @@ class GeneratorTab(QWidget):
         )
         if path:
             print(f"[DEBUG] _browse_emissive_dds: selected {path!r}")
-            self._emissive_dds_path = path
-            self.emissive_entry.setText(os.path.basename(path))
+            self._apply_file("emissive", path)
         else:
             print("[DEBUG] _browse_emissive_dds: dialog cancelled")
 
 
     def _max_new_layers(self) -> int:
+        used = sum(self._layer_belongs_to_active_group(card)
+                   for card in self._custom_layer_cards)
         try:
             from core.file_ops import get_max_custom_layers
         except ImportError:
-            print("[DEBUG] _max_new_layers: core.file_ops.get_max_custom_layers not available")
+            print("[DEBUG] _max_new_layers: core.file_ops layer limit helpers not available")
             get_max_custom_layers = None
 
+        if self._active_layer_target:
+            target_key = self._active_window_mesh_target
+            if target_key is None:
+                return 0
+            if not self.selected_car_for_skin:
+                fallback = max(0, 3 - used)
+                print(f"[DEBUG] _max_new_layers: using window fallback={fallback} "
+                      f"(selected_car={self.selected_car_for_skin!r})")
+                return fallback
+
+            car_info = self.project_data["cars"].get(self.selected_car_for_skin, {})
+            base = car_info.get("base_carid", self.selected_car_for_skin)
+            material_name = self._window_target_material_name(base, target_key)
+            if material_name is None:
+                return 0
+            capacity_key = (base, material_name)
+            if capacity_key in self._window_layer_capacity_errors:
+                return 0
+            capacity = self._window_layer_capacity_cache.get(capacity_key)
+            if capacity is None:
+                self._request_window_layer_capacity(base, material_name)
+                return 0
+            result = max(0, capacity - used)
+            print(f"[DEBUG] _max_new_layers: window material {material_name!r} "
+                  f"for {base!r} "
+                  f"capacity={capacity} used={used} -> remaining={result}")
+            return result
+
         if not self.selected_car_for_skin or not get_max_custom_layers:
-            fallback = max(0, 4 - 2 - len(self._custom_layer_cards))
+            fallback = max(0, 4 - 2 - used)
             print(f"[DEBUG] _max_new_layers: using permissive fallback={fallback} "
                   f"(selected_car={self.selected_car_for_skin!r}, get_max_custom_layers={'available' if get_max_custom_layers else 'missing'})")
             return fallback
@@ -3021,24 +3746,509 @@ class GeneratorTab(QWidget):
                 break
 
         if not template_dir:
-            fallback = max(0, 4 - 2 - len(self._custom_layer_cards))
+            fallback = max(0, 4 - 2 - used)
             print(f"[DEBUG] _max_new_layers: template dir not found for base={base!r} "
                   f"variant={variant_suffix!r} — using permissive fallback={fallback}")
             return fallback
 
         existing_cap = get_max_custom_layers(template_dir)
-        result = max(0, existing_cap - len(self._custom_layer_cards))
+        result = max(0, existing_cap - used)
         print(f"[DEBUG] _max_new_layers: template={template_dir!r} cap={existing_cap} "
-              f"used={len(self._custom_layer_cards)} -> remaining={result}")
+              f"used={used} -> remaining={result}")
         return result
 
+    def _layer_belongs_to_active_group(self, card: Dict[str, Any]) -> bool:
+        is_window = bool(card.get("apply_to_glass"))
+        if is_window != self._active_layer_target:
+            return False
+        if not is_window:
+            return True
+        target_key = self._active_window_mesh_target
+        if target_key is None:
+            return False
+        card_target = card.get("glass_target", "") or ""
+        return card_target == "" or card_target == target_key
+
+    def _window_target_material_name(
+        self,
+        base_carid: str,
+        target_key: str,
+    ) -> Optional[str]:
+        if not target_key:
+            return ""
+        targets = self._window_mesh_target_cache.get(base_carid)
+        if targets is None:
+            self._ensure_window_mesh_targets(base_carid)
+            return None
+        target = next(
+            (item for item in targets if item.get("key") == target_key),
+            None,
+        )
+        if not target:
+            return None
+        material_name = target.get("source_material")
+        return material_name if isinstance(material_name, str) else None
+
     def _refresh_layers_limit_label(self):
+        self._refresh_layers_limit_label_impl()
+        if hasattr(self, "_window_groups"):
+            self._refresh_window_groups()
+
+    def _refresh_layers_limit_label_impl(self):
+        if self._active_layer_target and self.selected_car_for_skin:
+            car_info = self.project_data["cars"].get(self.selected_car_for_skin, {})
+            base = car_info.get("base_carid", self.selected_car_for_skin)
+            target_key = self._active_window_mesh_target
+            if target_key is None:
+                self._layers_limit_lbl.setText(
+                    t("project.window_target_select_hint")
+                )
+                self._add_layer_btn.setEnabled(False)
+                return
+            if target_key:
+                if base in self._window_mesh_target_errors:
+                    self._layers_limit_lbl.setText(
+                        t("project.window_layers_check_failed",
+                          error=self._window_mesh_target_errors[base])
+                    )
+                    self._add_layer_btn.setEnabled(False)
+                    return
+                if base not in self._window_mesh_target_cache:
+                    self._ensure_window_mesh_targets(base)
+                    self._layers_limit_lbl.setText(
+                        t("project.window_layers_checking")
+                    )
+                    self._add_layer_btn.setEnabled(False)
+                    return
+                if self._window_target_material_name(base, target_key) is None:
+                    self._layers_limit_lbl.setText(
+                        t("project.window_target_missing_hint")
+                    )
+                    self._add_layer_btn.setEnabled(False)
+                    return
+            material_name = self._window_target_material_name(base, target_key)
+            if material_name is None:
+                self._layers_limit_lbl.setText(
+                    t("project.window_layers_checking")
+                )
+                self._add_layer_btn.setEnabled(False)
+                return
+            capacity_key = (base, material_name)
+            error = self._window_layer_capacity_errors.get(capacity_key)
+            if error:
+                self._layers_limit_lbl.setText(
+                    t("project.window_layers_check_failed", error=error)
+                )
+                self._add_layer_btn.setEnabled(False)
+                return
+            if capacity_key not in self._window_layer_capacity_cache:
+                self._request_window_layer_capacity(base, material_name)
+                self._layers_limit_lbl.setText(
+                    t("project.window_layers_checking")
+                )
+                self._add_layer_btn.setEnabled(False)
+                return
+
         remaining = self._max_new_layers()
-        used      = len(self._custom_layer_cards)
+        used = sum(self._layer_belongs_to_active_group(card)
+                   for card in self._custom_layer_cards)
         self._layers_limit_lbl.setText(
             t("project.custom_layers_remaining", used=used, remaining=remaining)
         )
         self._add_layer_btn.setEnabled(remaining > 0)
+
+    def _request_window_layer_capacity(
+        self,
+        base_carid: str,
+        material_name: str,
+    ):
+        key = (base_carid, material_name)
+        if (
+            key in self._window_layer_capacity_cache
+            or key in self._window_layer_capacity_errors
+            or key in self._window_layer_capacity_workers
+        ):
+            return
+        worker = _WindowLayerLimitWorker(base_carid, material_name, self)
+        worker.capacity_ready.connect(self._on_window_layer_capacity_ready)
+        worker.failed.connect(self._on_window_layer_capacity_failed)
+        worker.finished.connect(
+            lambda capacity_key=key:
+                self._window_layer_capacity_workers.pop(capacity_key, None)
+        )
+        worker.finished.connect(worker.deleteLater)
+        self._window_layer_capacity_workers[key] = worker
+        worker.start()
+
+    def _on_window_layer_capacity_ready(
+        self,
+        base_carid: str,
+        material_name: str,
+        capacity: int,
+    ):
+        key = (base_carid, material_name)
+        self._window_layer_capacity_cache[key] = capacity
+        self._window_layer_capacity_errors.pop(key, None)
+        self._flush_pending_first_layers()
+        self._refresh_window_groups()
+        if (
+            self._active_layer_target
+            and self.selected_car_for_skin
+            and self.project_data["cars"].get(
+                self.selected_car_for_skin, {}
+            ).get("base_carid", self.selected_car_for_skin) == base_carid
+            and self._active_window_mesh_target is not None
+            and self._window_target_material_name(
+                base_carid, self._active_window_mesh_target
+            ) == material_name
+        ):
+            self._refresh_layers_limit_label()
+
+    def _on_window_layer_capacity_failed(
+        self,
+        base_carid: str,
+        material_name: str,
+        error: str,
+    ):
+        key = (base_carid, material_name)
+        self._window_layer_capacity_errors[key] = error
+        if (
+            self._active_layer_target
+            and self.selected_car_for_skin
+            and self.project_data["cars"].get(
+                self.selected_car_for_skin, {}
+            ).get("base_carid", self.selected_car_for_skin) == base_carid
+            and self._active_window_mesh_target is not None
+            and self._window_target_material_name(
+                base_carid, self._active_window_mesh_target
+            ) == material_name
+        ):
+            message = t("project.window_layers_check_failed", error=describe_error_text(error))
+            self._refresh_layers_limit_label()
+            self.show_notification(message, "error")
+
+    def _ensure_window_mesh_targets(self, base_carid: str):
+        if (
+            base_carid in self._window_mesh_target_cache
+            or base_carid in self._window_mesh_target_workers
+            or base_carid in self._window_mesh_target_errors
+        ):
+            return
+        worker = _WindowMeshTargetsWorker(base_carid, self)
+        worker.targets_ready.connect(self._on_window_mesh_targets_ready)
+        worker.failed.connect(self._on_window_mesh_targets_failed)
+        worker.finished.connect(
+            lambda carid=base_carid:
+                self._window_mesh_target_workers.pop(carid, None)
+        )
+        worker.finished.connect(worker.deleteLater)
+        self._window_mesh_target_workers[base_carid] = worker
+        worker.start()
+
+    def _on_window_mesh_targets_ready(self, base_carid: str, targets):
+        self._window_mesh_target_cache[base_carid] = targets
+        self._window_mesh_target_errors.pop(base_carid, None)
+        self._refresh_window_target_selector(base_carid)
+        self._flush_pending_first_layers()
+
+    def _on_window_mesh_targets_failed(self, base_carid: str, error: str):
+        self._window_mesh_target_errors[base_carid] = error
+        print(f"[WARNING] Could not load glass mesh targets for {base_carid}: {error}")
+        self._refresh_window_target_selector(base_carid)
+
+    def _refresh_window_target_selector(self, base_carid: str):
+        current = self.project_data["cars"].get(self.selected_car_for_skin, {})
+        current_base = current.get("base_carid", self.selected_car_for_skin)
+        if current_base != base_carid:
+            return
+        targets = self._window_mesh_target_cache.get(base_carid)
+        combo = self._window_mesh_target_combo
+        added = set(self._added_window_targets)
+        combo.blockSignals(True)
+        combo.clear()
+        combo.addItem(t("project.window_target_select"), None)
+        if "" not in added:
+            combo.addItem(t("project.window_target_all"), "")
+        for target in targets or []:
+            if target["key"] not in added:
+                combo.addItem(target["label"], target["key"])
+        if base_carid in self._window_mesh_target_errors:
+            combo.setToolTip(
+                t(
+                    "project.window_targets_error",
+                    error=self._window_mesh_target_errors[base_carid],
+                )
+            )
+        else:
+            combo.setToolTip(t("project.window_target_hint"))
+        combo.setCurrentIndex(0)
+        if targets is None and base_carid in self._window_mesh_target_workers:
+            combo.addItem(t("project.window_targets_loading"), None)
+            loading_index = combo.count() - 1
+            combo.model().item(loading_index).setEnabled(False)
+            combo.setToolTip(t("project.window_targets_loading"))
+        combo.blockSignals(False)
+        self._refresh_window_layer_cards()
+        self._refresh_layers_limit_label()
+
+    def _select_window_mesh_target(self, target_key: str):
+        combo = self._window_mesh_target_combo
+        index = combo.findData(target_key)
+        if index < 0:
+            combo.addItem(t("project.window_target_missing"), target_key)
+            index = combo.count() - 1
+        combo.setCurrentIndex(index)
+
+    def _on_window_mesh_target_changed(self, _index: int):
+        pass
+
+    def _window_target_label(self, base_carid: str, key: str) -> str:
+        if not key:
+            return t("project.window_target_all")
+        if base_carid not in self._window_mesh_target_cache:
+            return t("project.window_targets_loading")
+        for target in self._window_mesh_target_cache.get(base_carid) or []:
+            if target.get("key") == key:
+                return target.get("label", key)
+        return t("project.window_target_missing")
+
+    def _on_add_window_target(self):
+        key = self._window_mesh_target_combo.currentData()
+        if key is None:
+            self.show_notification(t("project.window_target_select_hint"), "info")
+            return
+        self._add_window_target(key)
+
+    def _add_window_target(self, key: str):
+        if key not in self._added_window_targets:
+            self._added_window_targets.append(key)
+        self._ensure_window_group(key)
+        self._active_window_mesh_target = key
+        if not self._window_layer_count(key, exact=True):
+            self._pending_first_layers.add(key)
+        self._after_window_targets_changed()
+        self._flush_pending_first_layers()
+
+    def _remove_window_target(self, key: str):
+        for card in list(self._custom_layer_cards):
+            if card.get("apply_to_glass") and (card.get("glass_target", "") or "") == key:
+                self._remove_custom_layer(card)
+        if key in self._added_window_targets:
+            self._added_window_targets.remove(key)
+        self._pending_first_layers.discard(key)
+        group = self._window_groups.pop(key, None)
+        if group is not None:
+            group["frame"].hide()
+            group["frame"].deleteLater()
+        if self._active_window_mesh_target == key:
+            self._active_window_mesh_target = (
+                self._added_window_targets[0] if self._added_window_targets else None
+            )
+        self._after_window_targets_changed()
+
+    def _add_layer_to_window(self, key: str):
+        self._active_window_mesh_target = key
+        group = self._window_groups.get(key)
+        if group is not None and not group["body"].isVisible():
+            group["body"].setVisible(True)
+            group["toggle"].setText("▾")
+        self._refresh_window_groups()
+        QTimer.singleShot(0, self._add_custom_layer)
+
+    def _after_window_targets_changed(self):
+        if self.selected_car_for_skin:
+            self._refresh_window_target_selector(self._current_base_carid())
+        else:
+            self._refresh_window_layer_cards()
+            self._refresh_layers_limit_label()
+
+    def _current_base_carid(self) -> str:
+        car_info = self.project_data["cars"].get(self.selected_car_for_skin, {})
+        return car_info.get("base_carid", self.selected_car_for_skin)
+
+    def _window_layer_count(self, key: str, exact: bool = False) -> int:
+        total = 0
+        for card in self._custom_layer_cards:
+            if not card.get("apply_to_glass"):
+                continue
+            card_key = card.get("glass_target", "") or ""
+            if card_key == key or (not exact and card_key == ""):
+                total += 1
+        return total
+
+    def _flush_pending_first_layers(self):
+        for key in list(self._pending_first_layers):
+            if key not in self._added_window_targets or self._window_layer_count(key, exact=True):
+                self._pending_first_layers.discard(key)
+                continue
+            if self.selected_car_for_skin:
+                base = self._current_base_carid()
+                material = self._window_target_material_name(base, key)
+                if material is None:
+                    continue
+                cap_key = (base, material)
+                if cap_key in self._window_layer_capacity_errors:
+                    self._pending_first_layers.discard(key)
+                    continue
+                capacity = self._window_layer_capacity_cache.get(cap_key)
+                if capacity is None:
+                    self._request_window_layer_capacity(base, material)
+                    continue
+                if capacity <= 0:
+                    self._pending_first_layers.discard(key)
+                    continue
+            self._pending_first_layers.discard(key)
+            layer_data = self._new_custom_layer_defaults()
+            layer_data["apply_to_glass"] = True
+            layer_data["glass_target"] = key
+            self._add_custom_layer(layer_data)
+
+    def _ensure_window_group(self, key: str) -> Dict[str, Any]:
+        group = self._window_groups.get(key)
+        if group is not None:
+            return group
+        page_layout = self._layer_layouts[True]
+        frame = QFrame()
+        v = QVBoxLayout(frame)
+        v.setContentsMargins(8, 8, 8, 8)
+        v.setSpacing(8)
+
+        head = QHBoxLayout()
+        head.setSpacing(6)
+        toggle = QPushButton("▾")
+        toggle.setFixedSize(28, 28)
+        toggle.setCursor(Qt.CursorShape.PointingHandCursor)
+        toggle.setToolTip(_tw("project.window_group_toggle", "Collapse / expand this window"))
+        toggle.setStyleSheet(
+            f"QPushButton{{background:transparent;color:{COLORS['text_secondary']};"
+            f"border:1px solid {COLORS['border']};border-radius:6px;}}"
+            f"QPushButton:hover{{background:{COLORS['card_hover']};}}"
+        )
+        head.addWidget(toggle)
+        name = ElidedLabel("")
+        name.setFont(font(10, "bold"))
+        name.setStyleSheet(
+            f"QLabel{{color:{COLORS['text']};background:transparent;border:none;}}"
+            f"QLabel:disabled{{color:{_muted()};}}"
+        )
+        head.addWidget(name, 1)
+        status = QLabel("")
+        status.setFont(font(9))
+        status.setStyleSheet(_label_qss("text_secondary"))
+        head.addWidget(status)
+        add_btn = self._mk_btn(
+            _tw("project.window_add_layer", "+ Layer"),
+            lambda _c=False, k=key: self._add_layer_to_window(k),
+            "primary", width=84, height=28, font_size=10,
+        )
+        head.addWidget(add_btn)
+        rm = QPushButton("✕")
+        rm.setFixedSize(28, 28)
+        rm.setCursor(Qt.CursorShape.PointingHandCursor)
+        rm.setToolTip(_tw("project.window_target_remove",
+                          "Remove this window and its layers"))
+        rm.setStyleSheet(
+            f"QPushButton{{background:transparent;color:{COLORS['text_secondary']};"
+            f"border:1px solid {COLORS['border']};border-radius:6px;}}"
+            f"QPushButton:hover{{background:{COLORS['card_hover']};}}"
+            f"QPushButton:disabled{{color:{_muted()};}}"
+        )
+        rm.clicked.connect(lambda _c=False, k=key: self._remove_window_target(k))
+        head.addWidget(rm)
+        v.addLayout(head)
+
+        body = QWidget()
+        body.setStyleSheet("background:transparent;")
+        layers_layout = QVBoxLayout(body)
+        layers_layout.setContentsMargins(0, 0, 0, 0)
+        layers_layout.setSpacing(8)
+        v.addWidget(body)
+
+        def _toggle_body(_c=False, b=body, btn=toggle):
+            show = not b.isVisible()
+            b.setVisible(show)
+            btn.setText("▾" if show else "▸")
+        toggle.clicked.connect(_toggle_body)
+
+        page_layout.insertWidget(page_layout.count() - 1, frame)
+        group = {
+            "frame": frame, "layout": layers_layout, "name": name,
+            "status": status, "add_btn": add_btn,
+            "body": body, "toggle": toggle,
+        }
+        self._window_groups[key] = group
+        self._refresh_window_groups()
+        return group
+
+    def _window_group_state(self, key: str):
+        used = self._window_layer_count(key)
+        if not self.selected_car_for_skin:
+            return (t("project.custom_layers_remaining", used=used, remaining=max(0, 3 - used)),
+                    max(0, 3 - used))
+        base = self._current_base_carid()
+        if base in self._window_mesh_target_errors:
+            return t("project.window_layers_check_failed",
+                     error=self._window_mesh_target_errors[base]), 0
+        if key and base not in self._window_mesh_target_cache:
+            self._ensure_window_mesh_targets(base)
+            return t("project.window_layers_checking"), 0
+        material = self._window_target_material_name(base, key)
+        if material is None:
+            return t("project.window_target_missing_hint"), 0
+        cap_key = (base, material)
+        error = self._window_layer_capacity_errors.get(cap_key)
+        if error:
+            return t("project.window_layers_check_failed", error=error), 0
+        capacity = self._window_layer_capacity_cache.get(cap_key)
+        if capacity is None:
+            self._request_window_layer_capacity(base, material)
+            return t("project.window_layers_checking"), 0
+        remaining = max(0, capacity - used)
+        return t("project.custom_layers_remaining", used=used, remaining=remaining), remaining
+
+    def _refresh_window_groups(self):
+        base = self._current_base_carid() if self.selected_car_for_skin else ""
+        for key, group in self._window_groups.items():
+            group["name"].setText(self._window_target_label(base, key))
+            text, remaining = self._window_group_state(key)
+            group["status"].setText(text)
+            group["add_btn"].setEnabled(remaining > 0)
+            active = key == self._active_window_mesh_target
+            border = COLORS["accent"] if active else COLORS["border"]
+            group["frame"].setObjectName("winGroup")
+            group["frame"].setStyleSheet(
+                f"QFrame#winGroup{{background:transparent;"
+                f"border:1px solid {border};border-radius:10px;}}"
+                f"QFrame#winGroup:disabled{{border:1px solid {COLORS['border']};}}"
+            )
+
+    def _refresh_window_layer_cards(self):
+        for card in self._custom_layer_cards:
+            if card.get("apply_to_glass"):
+                card["frame"].setVisible(True)
+        self._refresh_window_groups()
+
+    def _set_layer_target(self, apply_to_glass: bool):
+        self._active_layer_target = bool(apply_to_glass)
+        self._layer_target_body_btn.setChecked(not self._active_layer_target)
+        self._layer_target_windows_btn.setChecked(self._active_layer_target)
+        self._layers_container.setCurrentWidget(
+            self._layer_pages[self._active_layer_target]
+        )
+        hint_key = (
+            "project.window_layers_hint"
+            if self._active_layer_target else "project.custom_layers_hint"
+        )
+        self._layers_hint.setText(t(hint_key))
+        self._add_layer_btn.setVisible(not self._active_layer_target)
+        self._layers_limit_lbl.setVisible(not self._active_layer_target)
+        self._refresh_layers_limit_label()
+        if self._active_layer_target and self.selected_car_for_skin:
+            car_info = self.project_data["cars"].get(self.selected_car_for_skin, {})
+            base_carid = car_info.get("base_carid", self.selected_car_for_skin)
+            self._window_mesh_target_errors.pop(base_carid, None)
+            self._ensure_window_mesh_targets(base_carid)
+            self._refresh_window_target_selector(base_carid)
 
     def _queue_add_custom_layer(self, _checked: bool = False):
         QTimer.singleShot(0, self._add_custom_layer)
@@ -3056,17 +4266,43 @@ class GeneratorTab(QWidget):
             self.show_notification(t("project.notification.layer_limit_reached"), "warning")
             return
 
-        layer_data = layer_data or self._new_custom_layer_defaults()
+        if layer_data is None:
+            layer_data = self._new_custom_layer_defaults()
+            layer_data["apply_to_glass"] = self._active_layer_target
+            if self._active_layer_target:
+                layer_data["glass_target"] = self._active_window_mesh_target
+        else:
+            layer_data = dict(layer_data)
+            layer_data.setdefault("apply_to_glass", False)
+            if layer_data["apply_to_glass"]:
+                layer_data["glass_target"] = layer_data.get("glass_target", "") or ""
         card = self._build_layer_card(layer_data)
         self._custom_layer_cards.append(card)
-        self._layers_layout.addWidget(card["frame"])
+        target = bool(card.get("apply_to_glass"))
+        if target:
+            card_key = card.get("glass_target", "") or ""
+            if card_key not in self._added_window_targets:
+                self._added_window_targets.append(card_key)
+            if self._active_window_mesh_target is None:
+                self._active_window_mesh_target = card_key
+            self._ensure_window_group(card_key)["layout"].addWidget(card["frame"])
+        else:
+            layout = self._layer_layouts[target]
+            layout.insertWidget(layout.count() - 1, card["frame"])
+        self._refresh_window_layer_cards()
         self._renumber_layer_cards()
         self._refresh_layers_limit_label()
         print(f"[DEBUG] _add_custom_layer: added layer card #{len(self._custom_layer_cards)}")
+        if card.get("apply_to_glass") and self.selected_car_for_skin:
+            car_info = self.project_data["cars"].get(self.selected_car_for_skin, {})
+            base_carid = car_info.get("base_carid", self.selected_car_for_skin)
+            self._ensure_window_mesh_targets(base_carid)
+            self._refresh_window_target_selector(base_carid)
 
     def _new_custom_layer_defaults(self) -> Dict[str, Any]:
         return {
             "is_colorable": False,
+            "apply_to_glass": False,
             "diffuse_map_use_uv": True,
             "data_map_path": "", "color_map_path": "",
             "data_map_path_2": "", "color_map_path_2": "",
@@ -3074,6 +4310,12 @@ class GeneratorTab(QWidget):
             "roughness_map_path": "", "roughness_map_path_2": "",
             "metallic_map_path": "", "metallic_map_path_2": "",
             "opacity_map_path": "", "opacity_map_path_2": "",
+            "glass_inside_mode": "double_sided",
+            "inside_dds_path": "", "inside_opacity_map_path": "",
+            "inside_material_mode": "same",
+            "inside_roughness_map_path": "", "inside_metallic_map_path": "",
+            "inside_normal_map_path": "",
+            "inside_factors_preset": "", "inside_factors_preset_source": "",
             "normal_map_path": "", "normal_map_path_2": "",
             "opacity_detail_map_path": "", "opacity_detail_map_path_2": "",
             "roughness_detail_map_path": "", "roughness_detail_map_path_2": "",
@@ -3100,23 +4342,45 @@ class GeneratorTab(QWidget):
         print(f"[DEBUG] _remove_custom_layer: removed layer card, {len(self._custom_layer_cards)} remaining")
 
     def _renumber_layer_cards(self):
-        for idx, card in enumerate(self._custom_layer_cards):
-            card["title_lbl"].setText(t("project.layer_n", n=idx + 1))
+        counts = {}
+        for card in self._custom_layer_cards:
+            target = bool(card.get("apply_to_glass"))
+            group = (
+                target,
+                (card.get("glass_target", "") or "") if target else "",
+            )
+            counts[group] = counts.get(group, 0) + 1
+            card["title_lbl"].setText(
+                t("project.layer_n", n=counts[group])
+            )
 
     def _clear_custom_layers_ui(self):
         print(f"[DEBUG] _clear_custom_layers_ui: clearing {len(self._custom_layer_cards)} layer card(s)")
-        while self._layers_layout.count():
-            item = self._layers_layout.takeAt(0)
-            if item.widget():
-                item.widget().deleteLater()
+        for card in self._custom_layer_cards:
+            target = bool(card.get("apply_to_glass"))
+            self._layer_layouts[target].removeWidget(card["frame"])
+            card["frame"].deleteLater()
         self._custom_layer_cards.clear()
+        self._active_window_mesh_target = None
+        self._added_window_targets = []
+        self._pending_first_layers.clear()
+        for group in self._window_groups.values():
+            group["frame"].hide()
+            group["frame"].deleteLater()
+        self._window_groups.clear()
+        self._window_mesh_target_combo.blockSignals(True)
+        self._window_mesh_target_combo.setCurrentIndex(0)
+        self._window_mesh_target_combo.blockSignals(False)
+        self._refresh_window_layer_cards()
         self._refresh_layers_limit_label()
 
     def _build_layer_card(self, layer_data: Dict[str, Any]) -> Dict[str, Any]:
         is_var = self._needs_double_layer()
         v_suffix = self._selected_variant_suffix()
 
-        frame = QFrame(self._layers_container)
+        apply_to_glass = bool(layer_data.get("apply_to_glass", False))
+        page = self._layer_pages[apply_to_glass]
+        frame = QFrame(page)
         frame.setStyleSheet(
             f"QFrame{{background:{COLORS.get('sidebar_bg', COLORS['frame_bg'])};"
             f"border:1px solid {COLORS['border']};border-radius:10px;}}"
@@ -3125,12 +4389,21 @@ class GeneratorTab(QWidget):
         fc.setContentsMargins(10, 10, 10, 10)
         fc.setSpacing(6)
 
-        card: Dict[str, Any] = {"frame": frame, "is_var": is_var}
+        card: Dict[str, Any] = {
+            "frame": frame,
+            "is_var": is_var,
+            "apply_to_glass": apply_to_glass,
+        }
+        if apply_to_glass:
+            card["glass_target"] = layer_data.get("glass_target", "") or ""
 
         hdr_row = QHBoxLayout()
         title_lbl = QLabel(t("project.layer_n", n=len(self._custom_layer_cards) + 1))
         title_lbl.setFont(font(12, "bold"))
-        title_lbl.setStyleSheet(f"color:{COLORS['accent']};background:transparent;border:none;")
+        title_lbl.setStyleSheet(
+            f"QLabel{{color:{COLORS['accent']};background:transparent;border:none;}}"
+            f"QLabel:disabled{{color:{_muted()};}}"
+        )
         hdr_row.addWidget(title_lbl)
         hdr_row.addStretch()
         remove_btn = self._mk_btn(t("common.remove"), lambda: self._remove_custom_layer(card),
@@ -3145,7 +4418,10 @@ class GeneratorTab(QWidget):
         clr_lbl.setStyleSheet(_label_qss())
         clr_row.addWidget(clr_lbl)
         clr_toggle = ToggleSwitch()
-        clr_toggle.setChecked(bool(layer_data.get("is_colorable", False)))
+        clr_toggle.setChecked(
+            bool(layer_data.get("is_colorable", False)) and not apply_to_glass
+        )
+        clr_toggle.setEnabled(not apply_to_glass)
         clr_row.addWidget(clr_toggle)
         clr_row.addStretch()
         fc.addLayout(clr_row)
@@ -3443,6 +4719,173 @@ class GeneratorTab(QWidget):
         fc.addWidget(op_widget_2)
         card.update(op_entry_2=op2_entry, op_widget_2=op_widget_2)
 
+        inside_box = QWidget(frame); inside_box.setStyleSheet("background:transparent;")
+        inside_box.setVisible(apply_to_glass)
+        ib_col = QVBoxLayout(inside_box); ib_col.setContentsMargins(0, 4, 0, 0); ib_col.setSpacing(4)
+        ib_col.addWidget(self._mk_label("Inside of the window", bold=True))
+        inside_combo = NoWheelComboBox()
+        inside_combo.setFixedHeight(32)
+        inside_combo.setFont(font(10))
+        inside_combo.setStyleSheet(f"""
+            QComboBox {{
+                background:{COLORS['frame_bg']};
+                color:{COLORS['text']};
+                border:1px solid {COLORS['border']};
+                border-radius:5px;
+                padding:3px 8px;
+            }}
+            QComboBox:disabled {{ color:{_muted()}; }}
+            QComboBox::drop-down {{ border:none; }}
+        """)
+        inside_combo.addItem("Double-sided (same artwork, mirrored from inside)", "double_sided")
+        inside_combo.addItem("Custom inside artwork (provide files)", "custom")
+        inside_mode = layer_data.get("glass_inside_mode") or "double_sided"
+        inside_combo.setCurrentIndex(max(inside_combo.findData(inside_mode), 0))
+        card["glass_inside_mode"] = inside_combo.currentData()
+        ib_col.addWidget(inside_combo)
+
+        inside_files = QWidget(inside_box)
+        inside_files.setObjectName("insideTree")
+        inside_files.setAttribute(Qt.WA_StyledBackground, True)
+        inside_files.setStyleSheet(
+            f"#insideTree{{background:transparent;border:none;"
+            f"border-left:2px solid {COLORS['border']};}}"
+        )
+        if_col = QVBoxLayout(inside_files); if_col.setContentsMargins(14, 2, 0, 0); if_col.setSpacing(4)
+        if_col.addWidget(self._mk_label("Inside color map (DDS)", bold=True))
+        in_dds_entry = QLineEdit(); in_dds_entry.setPlaceholderText(t("common.nofile_selected"))
+        in_dds_entry.setReadOnly(True); in_dds_entry.setFixedHeight(32); in_dds_entry.setFont(font(11))
+        in_dds_entry.setStyleSheet(self._entry_style())
+        in_dds_row = QHBoxLayout(); in_dds_row.addWidget(in_dds_entry)
+        in_dds_row.addWidget(self._mk_btn(
+            t("common.browse"),
+            lambda: self._browse_layer_file(card, "inside_dds_path", in_dds_entry, "dds"),
+            "primary", width=90, height=32, font_size=10))
+        in_dds_row.addWidget(self._mk_clear_btn(card, "inside_dds_path", in_dds_entry))
+        if_col.addLayout(in_dds_row)
+        if_col.addWidget(self._mk_label("Inside opacity map", bold=True))
+        in_op_entry = QLineEdit(); in_op_entry.setPlaceholderText(t("common.nofile_selected"))
+        in_op_entry.setReadOnly(True); in_op_entry.setFixedHeight(32); in_op_entry.setFont(font(11))
+        in_op_entry.setStyleSheet(self._entry_style())
+        in_op_row = QHBoxLayout(); in_op_row.addWidget(in_op_entry)
+        in_op_row.addWidget(self._mk_btn(
+            t("common.browse"),
+            lambda: self._browse_layer_file(card, "inside_opacity_map_path", in_op_entry, "png"),
+            "primary", width=90, height=32, font_size=10))
+        in_op_row.addWidget(self._mk_clear_btn(card, "inside_opacity_map_path", in_op_entry))
+        if_col.addLayout(in_op_row)
+
+        if_col.addWidget(self._mk_label("Inside material values", bold=True))
+        in_mat_combo = NoWheelComboBox()
+        in_mat_combo.setFixedHeight(32)
+        in_mat_combo.setFont(font(10))
+        in_mat_combo.setStyleSheet(inside_combo.styleSheet())
+        in_mat_combo.addItem("Same as outside", "same")
+        in_mat_combo.addItem("Independent of outside", "independent")
+        in_mat_combo.setCurrentIndex(
+            max(in_mat_combo.findData(layer_data.get("inside_material_mode") or "same"), 0)
+        )
+        card["inside_material_mode"] = in_mat_combo.currentData()
+        if_col.addWidget(in_mat_combo)
+
+        in_indep = QWidget(inside_files)
+        in_indep.setObjectName("insideIndepTree")
+        in_indep.setAttribute(Qt.WA_StyledBackground, True)
+        in_indep.setStyleSheet(
+            f"#insideIndepTree{{background:transparent;border:none;"
+            f"border-left:2px solid {COLORS['border']};}}"
+        )
+        ii_col = QVBoxLayout(in_indep); ii_col.setContentsMargins(14, 2, 0, 0); ii_col.setSpacing(4)
+        for _label, _key, _attr in (
+            ("Inside roughness map", "inside_roughness_map_path", "inside_rm_entry"),
+            ("Inside metallic map",  "inside_metallic_map_path",  "inside_mm_entry"),
+            ("Inside normal map",    "inside_normal_map_path",    "inside_nm_entry"),
+        ):
+            ii_col.addWidget(self._mk_label(_label, bold=True))
+            _entry = QLineEdit(); _entry.setPlaceholderText(t("common.nofile_selected"))
+            _entry.setReadOnly(True); _entry.setFixedHeight(32); _entry.setFont(font(11))
+            _entry.setStyleSheet(self._entry_style())
+            _row = QHBoxLayout(); _row.addWidget(_entry)
+            _row.addWidget(self._mk_btn(
+                t("common.browse"),
+                lambda _k=_key, _e=_entry: self._browse_layer_file(card, _k, _e, "png"),
+                "primary", width=90, height=32, font_size=10))
+            _row.addWidget(self._mk_clear_btn(card, _key, _entry))
+            ii_col.addLayout(_row)
+            card[_attr] = _entry
+        ii_col.addWidget(self._mk_label("Inside layer factors", bold=True))
+        in_factors_row = QHBoxLayout()
+        inside_factor_entries: Dict[str, QLineEdit] = {}
+        _stored_inside = layer_data.get("inside_factors") or {}
+        for _key, _label_key, _default in [
+            ("metallic_factor",             "project.metallic_factor",              0.0),
+            ("roughness_factor",            "project.roughness_factor",             0.45),
+            ("clear_coat_factor",           "project.clear_coat_factor",            0.4),
+            ("clear_coat_roughness_factor", "project.clear_coat_roughness_factor",  0.1),
+            ("retroreflectivity",           "project.retroreflectivity",            0.0),
+        ]:
+            _col = QVBoxLayout()
+            _lbl = QLabel(t(_label_key)); _lbl.setFont(font(9))
+            _lbl.setStyleSheet(_label_qss("text_secondary"))
+            _col.addWidget(_lbl)
+            _fe = QLineEdit(str(_stored_inside.get(_key, layer_data.get(_key, _default))))
+            _fe.setFixedHeight(30); _fe.setFont(font(11)); _fe.setStyleSheet(self._entry_style())
+            _col.addWidget(_fe)
+            in_factors_row.addLayout(_col)
+            inside_factor_entries[_key] = _fe
+
+        def _get_inside_factor_values(entries=inside_factor_entries) -> Dict[str, Any]:
+            out = {}
+            for k, e in entries.items():
+                txt = e.text().strip()
+                try:
+                    out[k] = float(txt) if "." in txt else int(txt)
+                except ValueError as _exc:
+                    print(f"[WARNING] _get_inside_factor_values: {type(_exc).__name__}: {_exc}")
+                    out[k] = txt
+            return out
+
+        def _apply_inside_factor_values(values: Dict[str, Any], entries=inside_factor_entries):
+            for k, v in values.items():
+                if k in entries:
+                    entries[k].setText(str(v))
+
+        inside_preset_row = self._build_preset_row(
+            _PRESET_KIND_LAYER_FACTORS, _get_inside_factor_values, _apply_inside_factor_values
+        )
+        card["inside_factors_preset_row"] = inside_preset_row
+        for _fe in inside_factor_entries.values():
+            _fe.textEdited.connect(lambda _t, r=inside_preset_row: r.forget_preset_name())
+        _stored_inside_preset = layer_data.get("inside_factors_preset", "")
+        if isinstance(_stored_inside_preset, str) and _stored_inside_preset.strip():
+            _stored_inside_source = layer_data.get("inside_factors_preset_source", "")
+            inside_preset_row.set_preset_name(
+                _stored_inside_preset,
+                _stored_inside_source if isinstance(_stored_inside_source, str) else "",
+            )
+        ii_col.addWidget(inside_preset_row)
+        ii_col.addLayout(in_factors_row)
+        card["inside_factor_entries"] = inside_factor_entries
+        in_indep.setVisible(card["inside_material_mode"] == "independent")
+        if_col.addWidget(in_indep)
+
+        def _on_inside_material(_i=0, c=card, combo=in_mat_combo, box=in_indep):
+            c["inside_material_mode"] = combo.currentData()
+            box.setVisible(c["inside_material_mode"] == "independent")
+        in_mat_combo.currentIndexChanged.connect(_on_inside_material)
+        card["inside_material_combo"] = in_mat_combo
+
+        inside_files.setVisible(card["glass_inside_mode"] == "custom")
+        ib_col.addWidget(inside_files)
+
+        def _on_inside_mode(_i=0, c=card, combo=inside_combo, files=inside_files):
+            c["glass_inside_mode"] = combo.currentData()
+            files.setVisible(c["glass_inside_mode"] == "custom")
+        inside_combo.currentIndexChanged.connect(_on_inside_mode)
+        fc.addWidget(inside_box)
+        card.update(inside_box=inside_box, inside_combo=inside_combo,
+                    inside_dds_entry=in_dds_entry, inside_op_entry=in_op_entry)
+
         nm_lbl = self._mk_label(t("project.normal_map"), bold=True)
         fc.addWidget(nm_lbl)
         nm_entry = QLineEdit(); nm_entry.setPlaceholderText(t("common.nofile_selected"))
@@ -3647,14 +5090,26 @@ class GeneratorTab(QWidget):
 
         self._load_layer_card_values(card, layer_data)
         self._toggle_layer_colorable(card)
+        self._toggle_layer_target(card)
 
         return card
 
     def _toggle_layer_colorable(self, card: Dict[str, Any]):
         on = card["colorable_toggle"].isChecked()
         print(f"[DEBUG] _toggle_layer_colorable: layer card colorable={on}")
+        card["colorable_toggle"].setEnabled(not card["apply_to_glass"])
         card["dds_widget"].setVisible(not on)
         card["clr_widget"].setVisible(on)
+
+    def _toggle_layer_target(self, card: Dict[str, Any]):
+        is_window = bool(card.get("apply_to_glass"))
+        card["diffuse_uv_toggle"].setEnabled(not is_window)
+        if is_window:
+            card["diffuse_uv_toggle"].setChecked(False)
+        card["dds_lbl"].setText(
+            t("project.window_artwork_texture") if is_window
+            else t("project.base_color_map_dds")
+        )
 
     def _clear_layer_file(self, card: Dict[str, Any], data_key: str, entry: QLineEdit):
         if self._layer_add_in_progress:
@@ -3705,6 +5160,11 @@ class GeneratorTab(QWidget):
             ("metallic_map_path_clr_2",  "mm_clr_entry_2"),
             ("opacity_map_path",     "op_entry"),
             ("opacity_map_path_2",   "op_entry_2"),
+            ("inside_dds_path",      "inside_dds_entry"),
+            ("inside_opacity_map_path", "inside_op_entry"),
+            ("inside_roughness_map_path", "inside_rm_entry"),
+            ("inside_metallic_map_path",  "inside_mm_entry"),
+            ("inside_normal_map_path",    "inside_nm_entry"),
             ("normal_map_path",      "nm_entry"),
             ("normal_map_path_2",    "nm_entry_2"),
             ("opacity_detail_map_path",     "odm_entry"),
@@ -3755,7 +5215,40 @@ class GeneratorTab(QWidget):
                 "is_colorable": is_colorable,
                 "glowing": card["glow_toggle"].isChecked(),
                 "diffuse_map_use_uv": card["diffuse_uv_toggle"].isChecked(),
+                "apply_to_glass": bool(card.get("apply_to_glass")),
             }
+            if card.get("apply_to_glass"):
+                target_key = card.get("glass_target", "")
+                if target_key:
+                    layer["glass_target"] = target_key
+                layer["glass_inside_mode"] = card.get("glass_inside_mode", "double_sided")
+                if layer["glass_inside_mode"] == "custom":
+                    layer["inside_dds_path"] = card.get("inside_dds_path", "")
+                    layer["inside_opacity_map_path"] = card.get("inside_opacity_map_path", "")
+                    layer["inside_material_mode"] = card.get("inside_material_mode", "same")
+                    if layer["inside_material_mode"] == "independent":
+                        for _k in ("inside_roughness_map_path", "inside_metallic_map_path",
+                                   "inside_normal_map_path"):
+                            layer[_k] = card.get(_k, "")
+                        _inside_factors = {}
+                        for _k, _fe in card["inside_factor_entries"].items():
+                            _txt = _fe.text().strip()
+                            try:
+                                _val = float(_txt) if _txt else 0.0
+                            except ValueError:
+                                self.show_notification(
+                                    t("project.notification.invalid_layer_value", field=_k, value=_txt),
+                                    "warning"
+                                )
+                                _val = 0.0
+                            _inside_factors[_k] = int(_val) if _val == int(_val) else _val
+                        layer["inside_factors"] = _inside_factors
+                        _inside_preset = card["inside_factors_preset_row"].preset_name()
+                        if _inside_preset:
+                            layer["inside_factors_preset"] = _inside_preset
+                            layer["inside_factors_preset_source"] = (
+                                card["inside_factors_preset_row"].preset_source()
+                            )
             if is_colorable:
                 layer["data_map_path"]  = card.get("data_map_path", "")
                 layer["color_map_path"] = card.get("color_map_path", "")
@@ -3852,8 +5345,63 @@ class GeneratorTab(QWidget):
         return layers
 
     def _validate_custom_layers(self) -> bool:
-        for i, card in enumerate(self._custom_layer_cards, start=1):
+        counts = {False: 0, True: 0}
+        for card in self._custom_layer_cards:
             is_colorable = card["colorable_toggle"].isChecked()
+            apply_to_glass = bool(card.get("apply_to_glass"))
+            counts[apply_to_glass] += 1
+            i = counts[apply_to_glass]
+            if apply_to_glass and is_colorable:
+                print(f"[DEBUG] _validate_custom_layers: window layer {i} is colorable")
+                self.show_notification(
+                    t("project.notification.window_layer_not_colorable", n=i),
+                    "warning"
+                )
+                return False
+            if apply_to_glass and not card.get("opacity_map_path"):
+                print(f"[DEBUG] _validate_custom_layers: window layer {i} missing opacity map")
+                self.show_notification(
+                    t("project.notification.window_layer_missing_opacity", n=i),
+                    "warning"
+                )
+                return False
+            if apply_to_glass and card.get("glass_inside_mode") == "custom":
+                if not card.get("inside_dds_path") or not card.get("inside_opacity_map_path"):
+                    self.show_notification(
+                        t("project.notification.window_inside_needs_maps", n=i),
+                        "warning"
+                    )
+                    return False
+                if not card.get("glass_target"):
+                    self.show_notification(
+                        t("project.notification.window_inside_needs_target", n=i),
+                        "warning"
+                    )
+                    return False
+            if apply_to_glass:
+                target_key = card.get("glass_target", "")
+                if target_key:
+                    car_info = self.project_data["cars"].get(
+                        self.selected_car_for_skin, {}
+                    )
+                    base_carid = car_info.get(
+                        "base_carid", self.selected_car_for_skin
+                    )
+                    if base_carid not in self._window_mesh_target_cache:
+                        self._ensure_window_mesh_targets(base_carid)
+                        self.show_notification(
+                            t("project.window_targets_loading"), "info"
+                        )
+                        return False
+                    available = {
+                        target["key"]
+                        for target in self._window_mesh_target_cache[base_carid]
+                    }
+                    if target_key not in available:
+                        self.show_notification(
+                            t("project.window_target_missing_hint"), "warning"
+                        )
+                        return False
             if is_colorable:
                 if not card.get("data_map_path") or not card.get("color_map_path"):
                     print(f"[DEBUG] _validate_custom_layers: layer {i} missing colorable data/color map")
@@ -4133,7 +5681,8 @@ class GeneratorTab(QWidget):
                     ip = os.path.join(vp, item)
                     if os.path.isdir(ip) and _folder_matches_variant(item, variant_suffix):
                         search_paths.append(ip)
-                break
+                if search_paths:
+                    break
         try:
             from core.settings import get_beamng_install_path
             bp = get_beamng_install_path()
@@ -4168,7 +5717,14 @@ class GeneratorTab(QWidget):
                     if not stages:
                         continue
                     props = {}
+                    try:
+                        from core.file_ops import stage0_is_vehicle_surface
+                        skip_base = stage0_is_vehicle_surface(stages)
+                    except ImportError:
+                        skip_base = False
                     for si, stage in enumerate(stages):
+                        if si == 0 and skip_base:
+                            continue
                         stage_props_dict = {
                             p: stage[p]
                             for p in ["clearCoatFactor", "clearCoatRoughnessFactor",
@@ -4207,15 +5763,20 @@ class GeneratorTab(QWidget):
             vehicle_roots = [os.path.join(os.getcwd(), "vehicles"),
                               os.path.join(os.path.dirname(os.path.abspath(__file__)), "vehicles")]
 
+        first_car_dir = None
         for base in vehicle_roots:
             vp = os.path.join(base, car_id)
             if os.path.exists(vp):
+                first_car_dir = first_car_dir or vp
                 for item in os.listdir(vp):
                     ip = os.path.join(vp, item)
                     if os.path.isdir(ip) and _folder_matches_variant(item, variant_suffix):
                         search_paths.append(ip)
-                search_paths.append(vp)
-                break
+                if search_paths:
+                    search_paths.append(vp)
+                    break
+        if not search_paths and first_car_dir:
+            search_paths.append(first_car_dir)
 
         for sp in search_paths:
             if not os.path.isdir(sp):
@@ -4321,7 +5882,7 @@ class GeneratorTab(QWidget):
 
         except Exception as e:
             print(f"[DEBUG] _write_project_to_path: ERROR writing file: {e}")
-            self.show_notification(t("project.notification.save_error", error=e), "error")
+            self.show_notification(t("project.notification.save_error", error=describe_error(e)), "error")
             return False
 
     def _prompt_save_path(self, mod_name: str) -> Optional[str]:
@@ -4604,9 +6165,7 @@ class GeneratorTab(QWidget):
             except Exception as e:
                 print(f"[DEBUG] load_project: _reset_skin_form_fields failed: {e}")
             try:
-                self._skin_card.setVisible(False)
-                self._add_skin_label.setVisible(False)
-                self._variant_banner.setVisible(False)
+                self._show_skin_form(False)
                 print("[DEBUG] load_project: UI visibility reset OK")
             except Exception as e:
                 print(f"[DEBUG] load_project: visibility reset failed: {e}")
@@ -4637,8 +6196,10 @@ class GeneratorTab(QWidget):
             except Exception as _reg_exc:
                 print(f"[WARN] load_project: registry update failed: {_reg_exc}")
 
+            count = len(data["cars"])
             self.show_notification(
-                t("project.notification.project_loaded_count", count=len(data["cars"])), "success"
+                t("project.notification.project_loaded_one") if count == 1 else
+                t("project.notification.project_loaded_count", count=count), "success"
             )
 
             try:
@@ -4675,7 +6236,7 @@ class GeneratorTab(QWidget):
             print(f"[ERROR] load_project: unhandled exception: {e}")
             import traceback
             traceback.print_exc()
-            self.show_notification(t("project.notification.load_error", error=e), "error")
+            self.show_notification(t("project.notification.load_error", error=describe_error(e)), "error")
 
     def clear_project(self):
         print("[DEBUG] clear_project: requesting project clear confirmation")
@@ -4721,9 +6282,7 @@ class GeneratorTab(QWidget):
         self._project_emptied_since_load = False
         self._update_button_ui()
         self._reset_skin_form_fields()
-        self._skin_card.setVisible(False)
-        self._add_skin_label.setVisible(False)
-        self._variant_banner.setVisible(False)
+        self._show_skin_form(False)
 
         if self.mod_name_entry_sidebar:
             _set_entry(self.mod_name_entry_sidebar, "")
@@ -4770,7 +6329,9 @@ class GeneratorTab(QWidget):
             if not car_info["skins"]:
                 print(f"[DEBUG] generate_mod: aborted — {carid!r} has no skins")
                 self.show_notification(
-                    f"{t('project.notification.please_add_skin')} {carid}", "error", 4000
+                    t("project.notification.please_add_skin",
+                      vehicle=car_info.get("display_name") or car_info.get("name") or carid),
+                    "error", 4000
                 )
                 return
             total_skins += len(car_info["skins"])
@@ -4805,6 +6366,17 @@ class GeneratorTab(QWidget):
             )
             return
 
+        try:
+            from core.file_ops import missing_templates, missing_templates_message
+            gone = missing_templates(self.project_data)
+        except Exception as e:
+            print(f"[WARNING] generate_mod: template check skipped: {type(e).__name__}: {e}")
+            gone = []
+        if gone:
+            print(f"[DEBUG] generate_mod: aborted — no template for {gone}")
+            self.show_notification(missing_templates_message(gone), "error", 12000)
+            return
+
         output_mode = output_mode_combo or "default"
         if output_mode == "custom":
             output_path = (custom_output_var or "").strip()
@@ -4821,8 +6393,8 @@ class GeneratorTab(QWidget):
                 if not mods_folder or not os.path.exists(mods_folder):
                     print(f"[DEBUG] generate_mod: aborted — steam mods folder missing/invalid: {mods_folder!r}")
                     self.show_notification(
-                        t("project.notification.mod_folder_not_exist") +
-                        f" {mods_folder}", "error", 4000
+                        t("project.notification.mod_folder_not_exist", path=mods_folder or "?"),
+                        "error", 4000
                     )
                     return
                 if unpacked:
@@ -4897,7 +6469,7 @@ class GeneratorTab(QWidget):
                     print(f"[DEBUG] generate_mod: failed to remove existing output {_conflict_path!r}: {_rm_err}")
                     self.show_notification(
                         t("project.notification.overwrite_failed",
-                          error=_rm_err,
+                          error=describe_error(_rm_err),
                           default=f"Could not remove existing mod: {_rm_err}"),
                         "error", 5000,
                     )
@@ -4923,7 +6495,7 @@ class GeneratorTab(QWidget):
             self._progress_signal.emit(int(value * 100))
 
         def _notify_safe(msg: str, kind: str = "info", dur: int = 3000):
-            QTimer.singleShot(0, lambda: self.show_notification(msg, kind, dur))
+            self._notify_signal.emit(msg, kind, dur)
 
         def _thread_fn():
             print(f"[DEBUG] generate_mod._thread_fn: starting generation ({total_skins} skin(s))")
@@ -4971,20 +6543,21 @@ class GeneratorTab(QWidget):
             except FileNotFoundError as exc:
                 print(f"[DEBUG] generate_mod._thread_fn: FileNotFoundError: {exc}")
                 import traceback; traceback.print_exc()
-                _update_status(f"Error: {exc}")
-                _notify_safe(
-                    t("project.notification.file_not_found_hint", error=exc),
-                    "error", 9000
-                )
+                if getattr(exc, "user_message", None):
+                    why = exc.user_message
+                    _update_status(why)
+                else:
+                    why = t("project.notification.file_not_found_hint", error=describe_error(exc))
+                    _update_status(t("project.notification.export_error_debug", error=why,
+                                     default="The mod couldn\u2019t be generated. {error}"))
+                _notify_safe(why, "error", 12000)
             except Exception as exc:
                 print(f"[DEBUG] generate_mod._thread_fn: unexpected {type(exc).__name__}: {exc}")
                 import traceback; traceback.print_exc()
-                _update_status(f"Export failed — {type(exc).__name__}: {exc}")
-                _notify_safe(
-                    t("project.notification.export_error_debug",
-                      type=type(exc).__name__, error=exc),
-                    "error", 7000
-                )
+                msg = t("project.notification.export_error_debug",
+                        type=type(exc).__name__, error=describe_error(exc))
+                _update_status(msg)
+                _notify_safe(msg, "error", 9000)
             finally:
                 print(f"[DEBUG] generate_mod._thread_fn: finished, success={_success}")
                 self._done_signal.emit(_success)
@@ -5002,9 +6575,12 @@ class GeneratorTab(QWidget):
         self._veh_lbl.setText(t("project.vehicles_in_project").upper())
         self._project_search.setPlaceholderText(t("common.search_vehicle"))
         self._apply_gen_sidebar_width()
-        self._add_skin_label.setText(
-            t("project.add_skins_header", default="Add Skins to Selected Car")
-        )
+        for widget, key, default, method, kw in list(getattr(self, "_i18n_widgets", [])):
+            try:
+                getattr(widget, method)(_tw(key, default, **kw))
+            except RuntimeError:
+                pass
+        self._update_form_header()
 
         self._skin_name_lbl.setText(t("project.skin_name"))
         self.skin_name_entry.setPlaceholderText(t("project.skin_name_placeholder"))
@@ -5048,13 +6624,23 @@ class GeneratorTab(QWidget):
         self.color_map_entry_2.setPlaceholderText(t("common.nofile_selected"))
         self._cm2_browse.setText(t("common.browse"))
 
-        self.add_skin_btn.setText(t("project.add_skin"))
+        self._update_button_ui()
         self.cancel_edit_btn.setText(t("project.cancel_edit"))
 
         self._layers_lbl.setText(t("project.custom_layers"))
         self._add_layer_btn.setText(t("project.add_new_layer"))
-        self._layers_hint.setText(t("project.custom_layers_hint"))
-        self._refresh_layers_limit_label()
+        self._layer_target_body_btn.setText(t("project.layer_target_body"))
+        self._layer_target_windows_btn.setText(t("project.layer_target_windows"))
+        self._window_mesh_target_label.setText(t("project.window_target_label"))
+        if self._window_mesh_target_combo.count() >= 2:
+            self._window_mesh_target_combo.setItemText(
+                0, t("project.window_target_select")
+            )
+            self._window_mesh_target_combo.setItemText(
+                1, t("project.window_target_all")
+            )
+        self._window_mesh_target_combo.setToolTip(t("project.window_target_hint"))
+        self._set_layer_target(self._active_layer_target)
 
         self._glow_lbl.setText(t("project.glowing_skin"))
         self._emissive_lbl.setText(t("project.emissive_map"))
@@ -5076,13 +6662,27 @@ class GeneratorTab(QWidget):
                       name=dname, requirements=requirements, variant=v_suffix)
                 )
 
+        drop_hint = _tw("project.drop_or_browse", "Drop a file here or click to browse")
+        for entry in getattr(self, "_file_entries", []):
+            entry.setPlaceholderText(drop_hint)
+        self._sync_texture_mode_buttons()
+        self._on_skin_name_changed(self.skin_name_entry.text())
+
         self.car_id_list = self._build_car_id_list()
         self.refresh_project_display()
+        if self.selected_car_for_skin:
+            self._update_variant_ui()
+            car_info = self.project_data["cars"].get(self.selected_car_for_skin, {})
+            base_carid = car_info.get("base_carid", self.selected_car_for_skin)
+            self._refresh_window_target_selector(base_carid)
 
 
     def _build_preview3d_button(self, head: QHBoxLayout):
         btn = QPushButton("  3D Preview")
-        btn.setIcon(_make_cube_icon(COLORS["accent_text"]))
+        icon = _make_cube_icon(COLORS["accent_text"])
+        muted_pm = _make_cube_icon(COLORS["text_muted"]).pixmap(QSize(20, 20))
+        icon.addPixmap(muted_pm, QIcon.Disabled)
+        btn.setIcon(icon)
         btn.setIconSize(QSize(20, 20))
         btn.setFont(font(12, "bold"))
         btn.setFixedHeight(34)
@@ -5098,6 +6698,10 @@ class GeneratorTab(QWidget):
                 padding:0 14px;
             }}
             QPushButton:hover {{ background:{COLORS['accent_hover']}; }}
+            QPushButton:disabled {{
+                background:{COLORS['border']};
+                color:{COLORS['text_muted']};
+            }}
         """)
         btn.setVisible(False)
         btn.clicked.connect(self._open_preview3d)
@@ -5249,6 +6853,8 @@ class GeneratorTab(QWidget):
         import re
 
         def card_stage(card, variant: bool = False) -> Optional[Dict[str, Any]]:
+            if card.get("apply_to_glass"):
+                return None
             colorable = card["colorable_toggle"].isChecked()
             suffix = "_2" if variant else ""
             base = card.get(("data_map_path" if colorable else "dds_path") + suffix, "")
@@ -5353,6 +6959,129 @@ class GeneratorTab(QWidget):
             pass
         return None
 
+    def _preview3d_layers(self) -> List[Dict[str, Any]]:
+        try:
+            if self._colorable_toggle.isChecked() or not getattr(self, "_dds_path", ""):
+                return []
+        except RuntimeError:
+            return []
+        out: List[Dict[str, Any]] = []
+        for card in list(getattr(self, "_custom_layer_cards", None) or []):
+            try:
+                if card.get("apply_to_glass"):
+                    continue
+                colorable = card["colorable_toggle"].isChecked()
+                layer: Dict[str, Any] = {
+                    "is_colorable": colorable,
+                    "glowing": card["glow_toggle"].isChecked(),
+                    "diffuse_map_use_uv": card["diffuse_uv_toggle"].isChecked(),
+                    "apply_to_glass": False,
+                }
+                is_var = bool(card.get("is_var"))
+                if colorable:
+                    keys = ["data_map_path", "color_map_path"]
+                    layer["roughness_map_path"] = card.get("roughness_map_path_clr", "")
+                    layer["metallic_map_path"] = card.get("metallic_map_path_clr", "")
+                    if is_var:
+                        layer["roughness_map_path_2"] = card.get("roughness_map_path_clr_2", "")
+                        layer["metallic_map_path_2"] = card.get("metallic_map_path_clr_2", "")
+                else:
+                    keys = ["dds_path", "roughness_map_path", "metallic_map_path"]
+                keys += ["opacity_map_path", "normal_map_path", "opacity_detail_map_path",
+                         "roughness_detail_map_path", "metallic_detail_map_path"]
+                if layer["glowing"]:
+                    keys.append("emissive_dds_path")
+                for key in keys:
+                    if card.get(key):
+                        layer[key] = card[key]
+                    if is_var and card.get(f"{key}_2"):
+                        layer[f"{key}_2"] = card[f"{key}_2"]
+                scale = card["ds_entry"].text().strip()
+                if scale:
+                    layer["detail_scale"] = scale
+                if is_var and "ds_entry_2" in card and card["ds_entry_2"].text().strip():
+                    layer["detail_scale_2"] = card["ds_entry_2"].text().strip()
+                for key, entry in card["factor_entries"].items():
+                    txt = entry.text().strip()
+                    try:
+                        value = float(txt) if txt else 0.0
+                    except ValueError:
+                        value = 0.0
+                    layer[key] = int(value) if value == int(value) else value
+            except (KeyError, RuntimeError, AttributeError):
+                continue
+            out.append(layer)
+        return out
+
+    def _preview3d_material_props(self) -> Dict[str, Any]:
+        try:
+            toggle = getattr(self, "_material_toggle", None)
+            if toggle is None or not toggle.isChecked():
+                return {}
+            result: Dict[str, Any] = {}
+            for mat_name, entries in (getattr(self, "material_properties_entries", None) or {}).items():
+                stages: Dict[str, Dict] = {}
+                for entry_key, widget in entries.items():
+                    parts = entry_key.split("_", 2)
+                    if len(parts) < 3:
+                        continue
+                    text = widget.text().strip()
+                    if not text or text.lower() == "null":
+                        value = None
+                    else:
+                        try:
+                            value = max(0.0, min(1.0, float(text)))
+                        except ValueError:
+                            continue
+                    stages.setdefault(f"stage_{parts[1]}", {})[parts[2]] = value
+                if stages:
+                    result[mat_name] = stages
+            return result
+        except RuntimeError:
+            return {}
+
+    def _preview3d_windows(self) -> List[Dict[str, Any]]:
+        out: List[Dict[str, Any]] = []
+        for card in list(getattr(self, "_custom_layer_cards", None) or []):
+            try:
+                if not card.get("apply_to_glass") or not card.get("glass_target"):
+                    continue
+                layer: Dict[str, Any] = {
+                    "apply_to_glass": True,
+                    "glass_target": card.get("glass_target", ""),
+                    "glass_inside_mode": card.get("glass_inside_mode", "double_sided"),
+                    "dds_path": card.get("dds_path", ""),
+                }
+                for key in ("opacity_map_path", "roughness_map_path", "metallic_map_path",
+                            "normal_map_path", "opacity_detail_map_path",
+                            "roughness_detail_map_path", "metallic_detail_map_path"):
+                    if card.get(key):
+                        layer[key] = card[key]
+                scale = card["ds_entry"].text().strip()
+                if scale:
+                    layer["detail_scale"] = scale
+                for src, entry in card["factor_entries"].items():
+                    text = entry.text().strip()
+                    if text:
+                        layer[src] = float(text)
+                if layer["glass_inside_mode"] == "custom":
+                    layer["inside_dds_path"] = card.get("inside_dds_path", "")
+                    layer["inside_opacity_map_path"] = card.get("inside_opacity_map_path", "")
+                    layer["inside_material_mode"] = card.get("inside_material_mode", "same")
+                    if layer["inside_material_mode"] == "independent":
+                        for key in ("inside_roughness_map_path", "inside_metallic_map_path",
+                                    "inside_normal_map_path"):
+                            layer[key] = card.get(key, "")
+                        factors = {}
+                        for key, entry in card["inside_factor_entries"].items():
+                            text = entry.text().strip()
+                            factors[key] = float(text) if text else 0.0
+                        layer["inside_factors"] = factors
+                out.append(layer)
+            except (ValueError, KeyError, RuntimeError, AttributeError):
+                continue
+        return out
+
     def _preview3d_tick(self):
         btn = self._preview3d_btn
         if btn is None:
@@ -5380,8 +7109,12 @@ class GeneratorTab(QWidget):
             ("Data map (variant)", getattr(self, "_data_map_path_2", "")),
         ]
         stage = self._preview3d_stage()
+        windows = self._preview3d_windows()
+        mat_props = self._preview3d_material_props()
+        layers = self._preview3d_layers()
         sig = (carid, variant, tuple(path for _, path in textures),
-               repr(sorted(stage.items())) if stage else "")
+               repr(sorted(stage.items())) if stage else "", repr(windows), repr(mat_props),
+               repr(layers))
         if sig == self._preview3d_sig:
             return
         previous = self._preview3d_sig
@@ -5393,6 +7126,12 @@ class GeneratorTab(QWidget):
             panel.set_car(carid or None, force=True, variant=variant)
         panel.set_material_stage(stage, self._preview3d_resolve)
         panel.set_textures(textures)
+        if hasattr(panel, "set_window_layers"):
+            panel.set_window_layers(windows)
+        if hasattr(panel, "set_material_overrides"):
+            panel.set_material_overrides(mat_props)
+        if hasattr(panel, "set_custom_layers"):
+            panel.set_custom_layers(layers)
         win.setWindowTitle(f"3D Preview - {carid}" if carid else "3D Preview")
 
     def _mk_card(self) -> QFrame:

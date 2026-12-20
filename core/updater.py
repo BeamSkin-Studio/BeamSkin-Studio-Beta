@@ -8,6 +8,7 @@ import zipfile
 import logging
 import subprocess
 import threading
+import time
 import webbrowser
 
 import requests
@@ -196,27 +197,38 @@ def read_version():
     log.debug("read_version: no version.txt found, returning 0.0.0.Unknown")
     return "0.0.0.Unknown"
 
+_STAGE_RANK = {"alpha": 0, "beta": 1, "build": 1, "rc": 2, "stable": 3, "": 3}
+
+
 def parse_version(s: str):
     original = s
-    s = s.lower().strip().replace("version:", "").replace("v", "").strip()
-    m = re.match(r"(\d+)\.(\d+)\.(\d+)\.?(.*)", s)
-    if m:
-        major, minor, patch, suffix = m.groups()
-        prio = {"stable": 0, "": 0, "rc": 1, "beta": 2, "alpha": 3}.get(
-            (suffix or "stable").lower().strip(), 2)
-        result = (int(major), int(minor), int(patch), prio)
-        log.debug("parse_version: %r -> %s", original, result)
-        return result
-    log.debug("parse_version: %r did not match pattern, returning (0,0,0,999)", original)
-    return (0, 0, 0, 999)
+    s = (s or "").lower().strip().replace("version:", "").strip()
+    s = re.sub(r"^v\.?\s*", "", s)
+    m = re.match(r"(\d+)\.(\d+)\.(\d+)(?:[.\s-]*(.*))?$", s)
+    if not m:
+        log.debug("parse_version: %r did not match pattern", original)
+        return (-1, -1, -1, -1, -1)
+    major, minor, patch, suffix = m.groups()
+    suffix = (suffix or "").strip()
+    sm = re.match(r"([a-z]*)\s*\.?\s*(\d*)$", suffix)
+    if sm:
+        word, num = sm.groups()
+        if not word and num:
+            word = "beta" if int(num) == 0 else "build"
+        stage = _STAGE_RANK.get(word, 1)
+        build = int(num) if num else 0
+    else:
+        stage, build = 1, 0
+    result = (int(major), int(minor), int(patch), stage, build)
+    log.debug("parse_version: %r -> %s", original, result)
+    return result
+
 
 def is_newer_version(remote: str, current: str) -> bool:
     try:
         r, c = parse_version(remote), parse_version(current)
-        log.debug("Parsed current: %s -> %s", current, c)
-        log.debug("Parsed remote:  %s -> %s", remote, r)
-        result = r[:3] > c[:3] if r[:3] != c[:3] else r[3] < c[3]
-        log.debug("is_newer_version: remote=%s current=%s -> %s", remote, current, result)
+        result = r > c
+        log.debug("is_newer_version: remote=%s %s current=%s %s -> %s", remote, r, current, c, result)
         return result
     except Exception as e:
         log.debug("Version comparison error: %s", e)
@@ -278,19 +290,226 @@ class _DownloadWorker(QThread):
                 for chunk in r.iter_content(chunk_size=8192):
                     if self.isInterruptionRequested():
                         log.debug("_DownloadWorker.run: interruption requested at done=%s", done)
-                        return
+                        break
                     f.write(chunk)
                     done += len(chunk)
                     self.progress.emit(done, total)
+            if self.isInterruptionRequested():
+                self._discard()
+                return
             log.debug("_DownloadWorker.run: complete, %s bytes written to %s", done, self._dest)
             self.finished.emit(self._dest)
         except Exception as e:
             log.debug("_DownloadWorker.run: failed: %s", e)
-            self.failed.emit(str(e))
+            self._discard()
+            self.failed.emit(_describe(e))
+
+    def _discard(self):
+        try:
+            if os.path.exists(self._dest):
+                os.remove(self._dest)
+        except OSError as e:
+            log.debug("_DownloadWorker: could not remove partial %s: %s", self._dest, e)
+
+
+def _describe(exc) -> str:
+    try:
+        from core.user_errors import describe
+        return describe(exc)
+    except Exception:
+        return str(exc)
+
+
+AFTER_UPDATE_ARG = "--after-update"
+
+
+def _staged_exe_path(current_exe: str) -> str:
+    return current_exe + ".new"
+
+
+def _old_exe_path(current_exe: str) -> str:
+    return current_exe + ".old"
+
+
+def independent_env() -> dict:
+    env = os.environ.copy()
+    for key in list(env):
+        if key.startswith("_PYI_") or key in ("_MEIPASS2", "PYTHONHOME", "PYTHONPATH"):
+            env.pop(key, None)
+    meipass = getattr(sys, "_MEIPASS", "")
+    if meipass:
+        for key in list(env):
+            value = env[key]
+            if meipass.lower() in value.lower():
+                kept = [p for p in value.split(os.pathsep) if meipass.lower() not in p.lower()]
+                if kept:
+                    env[key] = os.pathsep.join(kept)
+                else:
+                    env.pop(key, None)
+    env["PYINSTALLER_RESET_ENVIRONMENT"] = "1"
+    return env
+
+
+def launch_detached(args: list) -> None:
+    kwargs = {"env": independent_env(), "close_fds": True}
+    if sys.platform == "win32":
+        kwargs["creationflags"] = subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP
+    else:
+        kwargs["start_new_session"] = True
+    subprocess.Popen(args, **kwargs)
+
+
+def install_staged_exe(current_exe: str) -> bool:
+    staged, old = _staged_exe_path(current_exe), _old_exe_path(current_exe)
+    if not os.path.isfile(staged):
+        return False
+    try:
+        if os.path.exists(old):
+            os.remove(old)
+    except OSError as e:
+        log.debug("install_staged_exe: stale %s could not be removed: %s", old, e)
+        return False
+    try:
+        os.replace(current_exe, old)
+    except OSError as e:
+        log.debug("install_staged_exe: could not rename the running exe: %s", e)
+        return False
+    try:
+        os.replace(staged, current_exe)
+    except OSError as e:
+        log.debug("install_staged_exe: could not move the new exe in place: %s", e)
+        try:
+            os.replace(old, current_exe)
+        except OSError as e2:
+            log.error("install_staged_exe: could not restore %s: %s", current_exe, e2)
+        return False
+    if sys.platform != "win32":
+        try:
+            os.chmod(current_exe, 0o755)
+        except OSError:
+            pass
+    log.debug("install_staged_exe: %s is in place", current_exe)
+    return True
+
+
+def _swap_script(current_exe: str, pid: int) -> str:
+    staged = _staged_exe_path(current_exe)
+    app_dir = os.path.dirname(current_exe)
+    if sys.platform == "win32":
+        path = os.path.join(app_dir, "_update_swap.bat")
+        log_path = os.path.join(app_dir, "_update_swap.log")
+        script = (
+            "@echo off\r\n"
+            "chcp 65001 >NUL\r\n"
+            "setlocal\r\n"
+            f'echo [%date% %time%] swap started > "{log_path}"\r\n'
+            ":wait\r\n"
+            f'tasklist /FI "PID eq {pid}" 2>NUL | find "{pid}" >NUL\r\n'
+            "if not errorlevel 1 (\r\n"
+            "  timeout /t 1 /nobreak >NUL\r\n"
+            "  goto wait\r\n"
+            ")\r\n"
+            "set RETRIES=30\r\n"
+            ":retry\r\n"
+            f'move /Y "{staged}" "{current_exe}" >> "{log_path}" 2>&1\r\n'
+            f'if exist "{staged}" (\r\n'
+            "  set /a RETRIES-=1\r\n"
+            "  if %RETRIES% gtr 0 (\r\n"
+            "    timeout /t 1 /nobreak >NUL\r\n"
+            "    goto retry\r\n"
+            "  )\r\n"
+            f'  echo [%date% %time%] gave up >> "{log_path}"\r\n'
+            ")\r\n"
+            f'start "" "{current_exe}"\r\n'
+            "del \"%~f0\"\r\n"
+        )
+        with open(path, "w", encoding="utf-8") as f:
+            f.write(script)
+    else:
+        path = os.path.join(app_dir, "_update_swap.sh")
+        script = (
+            "#!/bin/sh\n"
+            f"while kill -0 {pid} 2>/dev/null; do sleep 1; done\n"
+            f'mv -f "{staged}" "{current_exe}"\n'
+            f'chmod +x "{current_exe}"\n'
+            f'"{current_exe}" &\n'
+            'rm -- "$0"\n'
+        )
+        with open(path, "w", encoding="utf-8") as f:
+            f.write(script)
+        os.chmod(path, 0o755)
+    return path
+
+
+def restart_into_staged_exe() -> bool:
+    current_exe = sys.executable
+    pid = os.getpid()
+    try:
+        if install_staged_exe(current_exe):
+            launch_detached([current_exe, AFTER_UPDATE_ARG, str(pid)])
+            return True
+        if not os.path.isfile(_staged_exe_path(current_exe)):
+            return False
+        script = _swap_script(current_exe, pid)
+        if sys.platform == "win32":
+            kwargs = {"env": independent_env(),
+                      "creationflags": subprocess.CREATE_NO_WINDOW | subprocess.CREATE_NEW_PROCESS_GROUP}
+            subprocess.Popen(["cmd", "/c", script], **kwargs)
+        else:
+            subprocess.Popen(["/bin/sh", script], env=independent_env(), start_new_session=True)
+        return True
+    except Exception as e:
+        log.error("restart_into_staged_exe: %s", e)
+        return False
+
+
+def _wait_for_pid(pid: int, timeout: float) -> None:
+    deadline = time.time() + timeout
+    if sys.platform == "win32":
+        import ctypes
+        SYNCHRONIZE = 0x00100000
+        handle = ctypes.windll.kernel32.OpenProcess(SYNCHRONIZE, False, pid)
+        if not handle:
+            return
+        try:
+            ctypes.windll.kernel32.WaitForSingleObject(handle, int(timeout * 1000))
+        finally:
+            ctypes.windll.kernel32.CloseHandle(handle)
+        return
+    while time.time() < deadline:
+        try:
+            os.kill(pid, 0)
+        except OSError:
+            return
+        time.sleep(0.2)
+
+
+def finish_pending_update(argv: list) -> bool:
+    after = False
+    if AFTER_UPDATE_ARG in argv:
+        i = argv.index(AFTER_UPDATE_ARG)
+        pid_text = argv[i + 1] if i + 1 < len(argv) else ""
+        del argv[i:i + 2 if pid_text.isdigit() else i + 1]
+        after = True
+        if pid_text.isdigit():
+            _wait_for_pid(int(pid_text), timeout=30)
+    if getattr(sys, "frozen", False):
+        old = _old_exe_path(sys.executable)
+        if os.path.exists(old):
+            def _cleanup():
+                for _ in range(60):
+                    try:
+                        os.remove(old)
+                        log.debug("finish_pending_update: removed %s", old)
+                        return
+                    except OSError:
+                        time.sleep(0.5)
+            threading.Thread(target=_cleanup, daemon=True).start()
+    return after
 
 
 class _ExeSwapWorker(QThread):
-    status   = Signal(str)
+    stage    = Signal(str)
     finished = Signal(str)
     failed   = Signal(str)
 
@@ -301,123 +520,47 @@ class _ExeSwapWorker(QThread):
     def run(self):
         try:
             current_exe = sys.executable
-            app_dir     = os.path.dirname(current_exe)
-            log.debug("_ExeSwapWorker.run: current_exe=%s new_exe=%s",
-                      current_exe, self._new_exe_path)
-
-            self.status.emit("Preparing update\u2026")
-
+            log.debug("_ExeSwapWorker.run: current_exe=%s new_exe=%s", current_exe, self._new_exe_path)
+            self.stage.emit("prepare")
             if not os.path.exists(self._new_exe_path):
-                self.failed.emit(f"Downloaded file not found: {self._new_exe_path}")
+                self.failed.emit(t("update.err_download_missing",
+                                   default="The downloaded update is gone. Download it again."))
                 return
-
             try:
                 new_size = os.path.getsize(self._new_exe_path)
+                with open(self._new_exe_path, "rb") as f:
+                    header = f.read(2)
             except OSError as e:
-                self.failed.emit(f"Could not read downloaded file: {e}")
+                self.failed.emit(_describe(e))
                 return
-            if new_size < 1_000_000:
-                log.debug("_ExeSwapWorker.run: downloaded exe suspiciously small (%s bytes)",
-                          new_size)
-                self.failed.emit(
-                    f"Downloaded update looks incomplete ({new_size} bytes). "
-                    "Please try downloading again."
-                )
+            if new_size < 1_000_000 or (sys.platform == "win32" and header != b"MZ"):
+                log.debug("_ExeSwapWorker.run: download looks broken (size=%s header=%r)", new_size, header)
+                self.failed.emit(t("update.err_download_broken",
+                                   default="The download didn\u2019t finish properly. Download it again."))
                 return
-            if sys.platform == "win32":
-                try:
-                    with open(self._new_exe_path, "rb") as f:
-                        header = f.read(2)
-                    if header != b"MZ":
-                        log.debug("_ExeSwapWorker.run: downloaded file missing MZ header")
-                        self.failed.emit(
-                            "Downloaded update does not look like a valid executable. "
-                            "Please try downloading again."
-                        )
-                        return
-                except OSError as e:
-                    self.failed.emit(f"Could not read downloaded file: {e}")
-                    return
 
-            staged_path = os.path.join(app_dir, os.path.basename(current_exe) + ".new")
-            log.debug("_ExeSwapWorker.run: staging new exe at %s", staged_path)
-            shutil.copy2(self._new_exe_path, staged_path)
-
+            self.stage.emit("copy")
+            staged = _staged_exe_path(current_exe)
+            try:
+                shutil.copy2(self._new_exe_path, staged)
+            except PermissionError:
+                self.failed.emit(t("update.err_folder_locked", folder=os.path.dirname(current_exe),
+                                   default="BeamSkin Studio isn\u2019t allowed to change its own folder "
+                                           "({folder}). Install the update manually, or move BeamSkin "
+                                           "Studio to a folder you own."))
+                return
             try:
                 os.remove(self._new_exe_path)
-                log.debug("_ExeSwapWorker.run: removed downloaded exe %s", self._new_exe_path)
-            except Exception as e:
-                log.debug("_ExeSwapWorker.run: could not remove downloaded exe %s: %s",
-                          self._new_exe_path, e)
-
-            if sys.platform == "win32":
-                script_path = os.path.join(app_dir, "_update_swap.bat")
-                log_path    = os.path.join(app_dir, "_update_swap.log")
-                script = (
-                    "@echo off\r\n"
-                    "setlocal\r\n"
-                    f'echo [%date% %time%] swap started > "{log_path}"\r\n'
-                    f'echo current_exe={current_exe} >> "{log_path}"\r\n'
-                    f'echo staged_path={staged_path} >> "{log_path}"\r\n'
-                    ":wait\r\n"
-                    f'tasklist /FI "IMAGENAME eq {os.path.basename(current_exe)}" '
-                    f'2>NUL | find /I "{os.path.basename(current_exe)}" >NUL\r\n'
-                    "if not errorlevel 1 (\r\n"
-                    f'  echo [%date% %time%] still running, waiting >> "{log_path}"\r\n'
-                    "  timeout /t 1 /nobreak >NUL\r\n"
-                    "  goto wait\r\n"
-                    ")\r\n"
-                    f'echo [%date% %time%] process no longer listed >> "{log_path}"\r\n'
-                    "REM Windows can report the process gone from tasklist a\r\n"
-                    "REM moment before it actually releases the exe's file\r\n"
-                    "REM lock/mapping. Give it a real pause -- not just 1s --\r\n"
-                    "REM before the first move attempt.\r\n"
-                    "timeout /t 3 /nobreak >NUL\r\n"
-                    "set RETRIES=20\r\n"
-                    ":retry_move\r\n"
-                    f'del "{staged_path}.movedone" >NUL 2>&1\r\n'
-                    f'(move /Y "{staged_path}" "{current_exe}" >> "{log_path}" 2>&1) '
-                    f'&& (echo done > "{staged_path}.movedone")\r\n'
-                    f'if not exist "{staged_path}.movedone" (\r\n'
-                    "  set /a RETRIES-=1\r\n"
-                    f'  echo [%date% %time%] move failed, retries left: %RETRIES% >> "{log_path}"\r\n'
-                    "  if %RETRIES% gtr 0 (\r\n"
-                    "    timeout /t 1 /nobreak >NUL\r\n"
-                    "    goto retry_move\r\n"
-                    "  )\r\n"
-                    f'  echo [%date% %time%] GAVE UP -- move never succeeded >> "{log_path}"\r\n'
-                    ") else (\r\n"
-                    f'  echo [%date% %time%] move succeeded >> "{log_path}"\r\n'
-                    f'  del "{staged_path}.movedone" >NUL 2>&1\r\n'
-                    ")\r\n"
-                    "del \"%~f0\"\r\n"
-                    "exit\r\n"
-                )
-                with open(script_path, "w", encoding="utf-8") as f:
-                    f.write(script)
-            else:
-                script_path = os.path.join(app_dir, "_update_swap.sh")
-                script = (
-                    "#!/bin/sh\n"
-                    f'while pgrep -f "{os.path.basename(current_exe)}" >/dev/null; do sleep 1; done\n'
-                    "sleep 1\n"
-                    f'mv -f "{staged_path}" "{current_exe}"\n'
-                    f'chmod +x "{current_exe}"\n'
-                    f'rm -- "$0"\n'
-                )
-                with open(script_path, "w", encoding="utf-8") as f:
-                    f.write(script)
-                os.chmod(script_path, 0o755)
-
-            log.debug("_ExeSwapWorker.run: wrote swap script %s", script_path)
-            self.finished.emit(script_path)
+            except OSError as e:
+                log.debug("_ExeSwapWorker.run: could not remove %s: %s", self._new_exe_path, e)
+            self.finished.emit(staged)
         except Exception as e:
             log.debug("_ExeSwapWorker.run: failed: %s", e)
-            self.failed.emit(str(e))
+            self.failed.emit(_describe(e))
 
 
 class _ExtractWorker(QThread):
-    status   = Signal(str)
+    stage    = Signal(str)
     finished = Signal(int)
     failed   = Signal(str)
 
@@ -485,7 +628,7 @@ class _ExtractWorker(QThread):
             temp_dir  = os.path.join(dl_folder, f"BeamSkin-Studio-temp-{self._version}")
             log.debug("_ExtractWorker.run: app_dir=%s temp_dir=%s", app_dir, temp_dir)
 
-            self.status.emit("Extracting archive\u2026")
+            self.stage.emit("extract")
             with zipfile.ZipFile(self._zip, "r") as z:
                 z.extractall(temp_dir)
             log.debug("_ExtractWorker.run: extracted %s -> %s", self._zip, temp_dir)
@@ -528,7 +671,7 @@ class _ExtractWorker(QThread):
             log.debug("_ExtractWorker.run: backups=%s live_backups=%s",
                        len(backups), len(live_backups))
 
-            self.status.emit("Copying files\u2026")
+            self.stage.emit("copy")
             updated = 0
             skipped_preserved = 0
             skipped_protected = 0
@@ -562,7 +705,7 @@ class _ExtractWorker(QThread):
                        "skipped_protected=%s copy_errors=%s",
                        updated, skipped_preserved, skipped_protected, copy_errors)
 
-            self.status.emit("Removing obsolete files\u2026")
+            self.stage.emit("clean")
             live_preserve_abs = {os.path.abspath(p) for p in live_backups.keys()}
             live_preserve_abs |= {os.path.abspath(p) for p in self._live_preserve_paths()}
             removed_count = 0
@@ -640,7 +783,7 @@ class _ExtractWorker(QThread):
         except Exception as e:
             import traceback; traceback.print_exc()
             log.debug("Extract worker error: %s", e)
-            self.failed.emit(str(e))
+            self.failed.emit(_describe(e))
 
 
 _PAGE_MAIN        = 0
@@ -848,13 +991,19 @@ class _UpdateDialog(QDialog):
         self._dl_worker   = None
         self._ex_worker   = None
         self._swap_worker      = None
-        self._swap_script_path = None
+        self._staged_exe       = None
+        self._busy        = False
         self._drag_pos    = None
 
         self.setWindowTitle(t("update.title", default="Update Available"))
         self.setWindowFlags(Qt.Dialog | Qt.FramelessWindowHint)
         self.setAttribute(Qt.WA_TranslucentBackground)
         self.setModal(True)
+        try:
+            from gui.components.dialog_kit import dim_behind
+            dim_behind(self)
+        except Exception as e:
+            log.debug("_UpdateDialog: backdrop unavailable (%s)", e)
         self.setFixedWidth(460)
         self._build()
         self._refit()
@@ -867,7 +1016,15 @@ class _UpdateDialog(QDialog):
             if self._on_done:
                 QTimer.singleShot(0, self._on_done)
 
+    def _set_busy(self, busy: bool):
+        self._busy = busy
+        if getattr(self, "_close_x", None) is not None:
+            self._close_x.setEnabled(not busy)
+
     def closeEvent(self, event):
+        if self._busy:
+            event.ignore()
+            return
         log.debug("closeEvent: dl_worker_running=%s ex_worker_running=%s",
                    bool(self._dl_worker and self._dl_worker.isRunning()),
                    bool(self._ex_worker and self._ex_worker.isRunning()))
@@ -878,6 +1035,8 @@ class _UpdateDialog(QDialog):
         super().closeEvent(event)
 
     def reject(self):
+        if self._busy:
+            return
         log.debug("reject: called")
         self._fire_done()
         super().reject()
@@ -1298,7 +1457,12 @@ class _UpdateDialog(QDialog):
         brow = QHBoxLayout()
         brow.setSpacing(8)
         later_btn    = self._btn(t("update.maybe_later",     default="Maybe Later"),     primary=False)
-        download_btn = self._btn(t("update.download_update", default="Download Update"), primary=True)
+        if is_frozen_build():
+            download_btn = self._btn(t("update.update_and_restart", default="Update & Restart"),
+                                     primary=True)
+        else:
+            download_btn = self._btn(t("update.download_update", default="Download Update"),
+                                     primary=True)
         later_btn.clicked.connect(self.reject)
         download_btn.clicked.connect(self._start_download)
         brow.addWidget(later_btn, 1)
@@ -1409,18 +1573,27 @@ class _UpdateDialog(QDialog):
             t("update.extracting", default="Installing Update"), right=self._ex_chip
         ))
 
-        self._steps = [
-            ("prepare", _StepRow(t("update.step_prepare", default="Preparing"))),
-            ("extract", _StepRow(t("update.step_extract", default="Extracting archive"))),
-            ("copy",    _StepRow(t("update.step_copy",    default="Copying files"))),
-            ("clean",   _StepRow(t("update.step_clean",   default="Removing obsolete files"))),
-        ]
+        if is_frozen_build():
+            steps = [
+                ("prepare", t("update.step_check", default="Checking the download")),
+                ("copy",    t("update.step_stage", default="Getting the new version ready")),
+                ("restart", t("update.step_restart", default="Restarting BeamSkin Studio")),
+            ]
+        else:
+            steps = [
+                ("prepare", t("update.step_prepare", default="Preparing")),
+                ("extract", t("update.step_extract", default="Extracting the archive")),
+                ("copy",    t("update.step_copy",    default="Copying files")),
+                ("clean",   t("update.step_clean",   default="Removing old files")),
+            ]
+        self._steps = [(key, _StepRow(text)) for key, text in steps]
+        self._step_text = dict(steps)
         for _key, row in self._steps:
             p.lay.addWidget(row)
         lay.addWidget(p)
 
         self._ex_status_lbl = self._lbl(
-            t("update.please_wait", default="Please wait…"),
+            t("update.please_wait", default="Please wait\u2026 Keep BeamSkin Studio open."),
             10, wrap=True,
         )
         self._ex_status_lbl.setAlignment(Qt.AlignCenter)
@@ -1429,25 +1602,14 @@ class _UpdateDialog(QDialog):
         lay.addWidget(self._progress_bar(indeterminate=True, height=6))
         lay.addSpacing(4)
 
-        self._ex_status_lbl.setText = self._make_status_hook(self._ex_status_lbl)
         self._set_stage("prepare")
         return f
 
-    def _make_status_hook(self, label: QLabel):
-        original = label.setText
-
-        def _hook(text: str):
-            original(text)
-            low = (text or "").lower()
-            if "extract" in low:
-                self._set_stage("extract")
-            elif "copy" in low:
-                self._set_stage("copy")
-            elif "remov" in low or "obsolete" in low:
-                self._set_stage("clean")
-            elif "prepar" in low:
-                self._set_stage("prepare")
-        return _hook
+    def _on_stage(self, stage: str):
+        text = self._step_text.get(stage)
+        if text:
+            self._ex_status_lbl.setText(text + "\u2026")
+        self._set_stage(stage)
 
     def _set_stage(self, stage: str):
         keys = [k for k, _ in self._steps]
@@ -1584,10 +1746,9 @@ class _UpdateDialog(QDialog):
             exe_url = get_exe_url()
             if not exe_url:
                 log.debug("_start_download: frozen build but no .exe asset on release")
-                self._on_dl_failed(
-                    "This release has no downloadable .exe update. "
-                    "Please update manually from GitHub."
-                )
+                self._on_dl_failed(t(
+                    "update.err_no_exe",
+                    default="This release has no .exe to download. Download it from GitHub instead."))
                 return
             filename       = f"BeamSkin-Studio-{self._new_version}.exe"
             self._zip_path = os.path.join(get_downloads_folder(), filename)
@@ -1625,15 +1786,18 @@ class _UpdateDialog(QDialog):
     def _on_dl_finished(self, filepath: str):
         log.debug("_on_dl_finished: filepath=%s", filepath)
         self._zip_path = filepath
-        self._dl_path_lbl.setText(f"Saved to:\n{filepath}")
+        self._dl_path_lbl.setText(t("update.saved_to", path=filepath, default="Saved to:\n{path}"))
+        if is_frozen_build():
+            self._start_extract()
+            return
         self._stack.setCurrentIndex(_PAGE_DOWNLOADED)
         self._refit()
 
     def _on_dl_failed(self, error: str):
         log.debug("Download failed: %s — showing error page", error)
-        self._dl_error_lbl.setText(
-            f"Error: {error}\n\nYou can download the update manually from GitHub."
-        )
+        self._dl_error_lbl.setText(t(
+            "update.dl_failed_body", error=error,
+            default="{error}\n\nYou can also download the update from GitHub in your browser."))
         self._stack.setCurrentIndex(_PAGE_DL_ERROR)
         self._refit()
 
@@ -1641,10 +1805,11 @@ class _UpdateDialog(QDialog):
         if is_frozen_build():
             log.debug("_start_extract: frozen build, staging exe swap. new_exe=%s", self._zip_path)
             self._stack.setCurrentIndex(_PAGE_EXTRACTING)
-            self._set_stage("prepare")
+            self._set_busy(True)
+            self._on_stage("prepare")
             self._refit()
             self._swap_worker = _ExeSwapWorker(self._zip_path)
-            self._swap_worker.status.connect(self._ex_status_lbl.setText)
+            self._swap_worker.stage.connect(self._on_stage)
             self._swap_worker.finished.connect(self._on_swap_finished)
             self._swap_worker.failed.connect(self._on_ex_failed)
             self._swap_worker.start()
@@ -1652,47 +1817,59 @@ class _UpdateDialog(QDialog):
 
         log.debug("_start_extract: zip_path=%s version=%s", self._zip_path, self._new_version)
         self._stack.setCurrentIndex(_PAGE_EXTRACTING)
-        self._set_stage("prepare")
+        self._set_busy(True)
+        self._on_stage("prepare")
         self._refit()
         self._ex_worker = _ExtractWorker(self._zip_path, self._new_version)
-        self._ex_worker.status.connect(self._ex_status_lbl.setText)
+        self._ex_worker.stage.connect(self._on_stage)
         self._ex_worker.finished.connect(self._on_ex_finished)
         self._ex_worker.failed.connect(self._on_ex_failed)
         self._ex_worker.start()
 
-    def _on_swap_finished(self, script_path: str):
-        log.debug("_on_swap_finished: script_path=%s", script_path)
-        self._swap_script_path = script_path
+    def _on_swap_finished(self, staged_exe: str):
+        log.debug("_on_swap_finished: staged_exe=%s", staged_exe)
+        self._staged_exe = staged_exe
+        app = QApplication.instance()
+        if app is not None:
+            app.aboutToQuit.connect(lambda: install_staged_exe(sys.executable))
+        self._on_stage("restart")
+        QTimer.singleShot(600, self._auto_restart)
+
+    def _auto_restart(self):
+        self._set_busy(False)
+        self._restart_app()
+
+    def _show_ready_to_restart(self, text: str = ""):
+        self._set_busy(False)
         self._finish_stages(True)
-        self._complete_lbl.setText(
-            f"Downloaded version {self._new_version}.\n\n"
-            "Your settings and custom vehicles have been preserved.\n\n"
-            "Click Close & Install, then reopen BeamSkin Studio "
-            "yourself once it closes."
-        )
-        self._restart_btn.setText(
-            t("update.close_and_install", default="Close & Install")
-        )
+        self._complete_lbl.setText(text or t(
+            "update.complete_exe", version=self._new_version,
+            default="Version {version} is ready. Your settings and custom vehicles are kept.\n\n"
+                    "Restart now to start using it. If you restart later, it is installed when "
+                    "you close BeamSkin Studio."))
+        self._restart_btn.setText(t("update.restart_now", default="Restart Now"))
         self._stack.setCurrentIndex(_PAGE_COMPLETE)
         self._refit()
 
     def _on_ex_finished(self, files_updated: int):
         log.debug("_on_ex_finished: files_updated=%s", files_updated)
+        self._set_busy(False)
         self._finish_stages(True)
-        self._complete_lbl.setText(
-            f"Updated {files_updated} files to version {self._new_version}.\n\n"
-            "Your settings and custom vehicles have been preserved.\n\n"
-            "Please restart BeamSkin Studio to use the new version."
-        )
+        self._complete_lbl.setText(t(
+            "update.complete_zip", count=files_updated, version=self._new_version,
+            default="Updated {count} files to version {version}. Your settings and custom "
+                    "vehicles are kept.\n\nRestart BeamSkin Studio to use the new version."))
         self._stack.setCurrentIndex(_PAGE_COMPLETE)
         self._refit()
 
     def _on_ex_failed(self, error: str):
         log.debug("_on_ex_failed: error=%s", error)
+        self._set_busy(False)
         self._finish_stages(False)
-        self._dl_path_lbl.setText(
-            f"Extract failed: {error}\nYou can extract manually from the downloads folder."
-        )
+        self._dl_path_lbl.setText(t(
+            "update.install_failed", error=error,
+            default="The update couldn\u2019t be installed. {error}\n\nThe download is still in "
+                    "your Downloads folder if you want to install it by hand."))
         self._stack.setCurrentIndex(_PAGE_DOWNLOADED)
         self._refit()
 
@@ -1706,23 +1883,52 @@ class _UpdateDialog(QDialog):
         else:
             subprocess.Popen(["xdg-open", folder])
 
-    def _restart_app(self):
-        log.debug("_restart_app: called")
-        self._fire_done()
+    @staticmethod
+    def _confirm_app_close() -> bool:
+        confirmed = []
+        for w in QApplication.topLevelWidgets():
+            confirm = getattr(w, "confirm_close", None)
+            if not callable(confirm) or not w.isVisible():
+                continue
+            if not confirm():
+                for done in confirmed:
+                    done._close_confirmed = False
+                return False
+            w._close_confirmed = True
+            confirmed.append(w)
+        return True
 
-        if is_frozen_build() and self._swap_script_path and os.path.exists(self._swap_script_path):
-            log.debug("_restart_app: frozen build, launching swap script %s",
-                      self._swap_script_path)
-            self.accept()
-            if sys.platform == "win32":
-                subprocess.Popen(
-                    ["cmd", "/c", self._swap_script_path],
-                    creationflags=subprocess.CREATE_NO_WINDOW,
-                )
-            else:
-                subprocess.Popen(["/bin/sh", self._swap_script_path])
-            QApplication.instance().quit()
-            return
+    @staticmethod
+    def _cancel_app_close() -> None:
+        for w in QApplication.topLevelWidgets():
+            if getattr(w, "_close_confirmed", False):
+                w._close_confirmed = False
+
+    def _restart_app(self) -> bool:
+        log.debug("_restart_app: called")
+        if not self._confirm_app_close():
+            log.debug("_restart_app: the user kept working, restart postponed")
+            self._show_ready_to_restart(t(
+                "update.restart_cancelled",
+                default="The update is ready. Save your work, then press Restart Now. If you "
+                        "close BeamSkin Studio instead, the update is installed then."))
+            return False
+
+        if is_frozen_build() and self._staged_exe:
+            log.debug("_restart_app: frozen build, installing %s and restarting", self._staged_exe)
+            if restart_into_staged_exe():
+                self._fire_done()
+                self.accept()
+                QApplication.instance().quit()
+                return True
+            self._cancel_app_close()
+            self._show_ready_to_restart(t(
+                "update.restart_failed",
+                default="BeamSkin Studio couldn\u2019t restart by itself. Close it and open it "
+                        "again to finish the update."))
+            return False
+
+        self._fire_done()
 
         app_dir        = get_app_dir()
         batch_launcher = os.path.join(app_dir, "launchers-scripts", "quick_launcher.bat")
@@ -1733,10 +1939,7 @@ class _UpdateDialog(QDialog):
         if is_frozen_build():
             log.debug("_restart_app: frozen build, no swap staged, relaunching %s",
                       sys.executable)
-            clean_env = os.environ.copy()
-            for var in ("PYTHONHOME", "PYTHONPATH", "_MEIPASS2"):
-                clean_env.pop(var, None)
-            subprocess.Popen([sys.executable], env=clean_env)
+            launch_detached([sys.executable, AFTER_UPDATE_ARG, str(os.getpid())])
         elif sys.platform == "win32" and os.path.exists(batch_launcher):
             log.debug("_restart_app: using batch_launcher %s", batch_launcher)
             subprocess.Popen([batch_launcher], cwd=app_dir, shell=True)
@@ -1751,11 +1954,13 @@ class _UpdateDialog(QDialog):
             subprocess.Popen([sys.executable, main_script], cwd=app_dir)
 
         QApplication.instance().quit()
+        return True
 
 
 class _UpdateSignaller(QObject):
     update_available = Signal(str)
     no_update        = Signal()
+    check_failed     = Signal(str)
 
 
 def prompt_update(new_version: str, on_done=None):
@@ -1810,8 +2015,17 @@ def _check_for_updates_impl(on_done=None, ignore_skip: bool = False):
         if on_done:
             on_done()
 
+    def _on_failed(reason: str):
+        global _pending_signaller
+        _pending_signaller = None
+        if ignore_skip:
+            _show_check_failed_toast(reason)
+        if on_done:
+            on_done()
+
     signaller.update_available.connect(_on_update, Qt.QueuedConnection)
     signaller.no_update.connect(_on_none,           Qt.QueuedConnection)
+    signaller.check_failed.connect(_on_failed,      Qt.QueuedConnection)
 
     def _worker():
         log.debug("Fetching latest release from: %s", get_releases_api_url())
@@ -1826,11 +2040,27 @@ def _check_for_updates_impl(on_done=None, ignore_skip: bool = False):
 
         except Exception as e:
             log.debug("Update check failed: %s", e)
+            signaller.check_failed.emit(_describe(e))
+            return
 
         log.debug("========== UPDATE CHECK COMPLETE ==========")
         signaller.no_update.emit()
 
     threading.Thread(target=_worker, daemon=True).start()
+
+
+def _show_check_failed_toast(reason: str) -> None:
+    try:
+        for top in QApplication.topLevelWidgets():
+            if hasattr(top, "show_notification"):
+                top.show_notification(
+                    t("update.check_failed", reason=reason,
+                      default="Couldn\u2019t check for updates. {reason}"),
+                    type="error",
+                )
+                return
+    except Exception as e:
+        log.debug("_show_check_failed_toast: %s", e)
 
 
 def _show_up_to_date_toast() -> None:

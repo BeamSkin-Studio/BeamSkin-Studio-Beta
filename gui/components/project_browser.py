@@ -12,6 +12,7 @@ from PySide6.QtWidgets import (
 )
 
 from gui.theme import COLORS, font
+from gui.components.dialog_kit import SCROLL_QSS, dim_behind
 
 try:
     from gui.confirmation_dialog import askyesno
@@ -240,6 +241,7 @@ class ProjectBrowserDialog(QDialog):
         self.selected_path: Optional[str] = None
 
         self.setModal(True)
+        dim_behind(self)
         self.resize(820, 580)
         self.setMinimumSize(600, 400)
         self.setStyleSheet(f"""
@@ -380,15 +382,12 @@ class ProjectBrowserDialog(QDialog):
         scroll = QScrollArea()
         scroll.setWidgetResizable(True)
         scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
-        scroll.setStyleSheet("""
-            QScrollArea { background:transparent; border:none; }
-            QScrollArea > QWidget > QWidget { background:transparent; }
-        """)
+        scroll.setStyleSheet(SCROLL_QSS)
 
         self._list_widget = QWidget()
         self._list_widget.setStyleSheet("background:transparent;")
         self._list_layout = QVBoxLayout(self._list_widget)
-        self._list_layout.setContentsMargins(0, 0, 0, 0)
+        self._list_layout.setContentsMargins(0, 0, 6, 0)
         self._list_layout.setSpacing(8)
         self._list_layout.addStretch()
 

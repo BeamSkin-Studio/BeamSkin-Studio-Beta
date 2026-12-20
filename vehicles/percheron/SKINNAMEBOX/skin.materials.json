@@ -8,11 +8,10 @@
         "ambientOcclusionMap": "/vehicles/percheron/percheron_body_ao.data.png",
         "baseColorMap": "/vehicles/percheron/percheron_body_b.color.png",
         "detailNormalMapStrength": 0.07,
-        "metallicFactor": 0,
+        "metallicFactor": 1,
         "metallicMap": "/vehicles/percheron/percheron_body_m.data.png",
         "normalMap": "/vehicles/percheron/percheron_body_nm.normal.png",
-        "roughnessMap": "/vehicles/percheron/percheron_body_r.data.png",
-        "roughnessFactor": 0.15
+        "roughnessMap": "/vehicles/percheron/percheron_body_r.data.png"
       },
       {
         "ambientOcclusionMap": "/vehicles/percheron/percheron_body_ao.data.png",
@@ -40,8 +39,7 @@
     "Stages": [
       {
         "detailNormalMapStrength": 0.07,
-        "metallicFactor": 0,
-        "roughnessFactor": 0.15,
+        "metallicFactor": 1,
         "normalMap": "/vehicles/percheron/percheron_body_paint_nm.normal.png"
       },
       {
@@ -76,11 +74,10 @@
       {
         "ambientOcclusionMap": "/vehicles/common/eu_truck/eu_truck_flatbed_ao.data.png",
         "baseColorMap": "/vehicles/common/eu_truck/eu_truck_flatbed_b.color.png",
-        "metallicFactor": 0,
+        "metallicFactor": 1,
         "metallicMap": "/vehicles/common/eu_truck/eu_truck_flatbed_m.data.png",
         "normalMap": "/vehicles/common/eu_truck/eu_truck_flatbed_nm.normal.png",
-        "roughnessMap": "/vehicles/common/eu_truck/eu_truck_flatbed_r.data.png",
-        "roughnessFactor": 0.15
+        "roughnessMap": "/vehicles/common/eu_truck/eu_truck_flatbed_r.data.png"
       },
       {
         "ambientOcclusionMap": "/vehicles/common/eu_truck/eu_truck_flatbed_ao.data.png",

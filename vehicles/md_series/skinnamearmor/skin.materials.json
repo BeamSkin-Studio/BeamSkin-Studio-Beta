@@ -5,14 +5,13 @@
     "class": "Material",
     "Stages": [
       {
-        "roughnessFactor": 0.15,
         "ambientOcclusionMap": "/vehicles/md_series/md_series_main_ao.data.png",
         "baseColorMap": "/vehicles/md_series/md_series_main_b.color.png",
         "clearCoatFactor": 1,
         "clearCoatMap": "/vehicles/md_series/md_series_main_cc.data.png",
         "colorPaletteMap": "/vehicles/md_series/md_series_main_cc.data.png",
         "diffuseMapUseUV": null,
-        "metallicFactor": 0,
+        "metallicFactor": 1,
         "metallicMap": "/vehicles/md_series/md_series_main_m.data.png",
         "normalMap": "vehicles/md_series/md_series_main_nm.normal.png",
         "roughnessMap": "/vehicles/md_series/md_series_main_r.data.png"
@@ -52,7 +51,7 @@
       {
         "ambientOcclusionMap": "/vehicles/md_series/md_series_main_ao.data.png",
         "baseColorMap": "/vehicles/md_series/md_series_main_b.color.png",
-        "metallicFactor": 0,
+        "metallicFactor": 1,
         "metallicMap": "/vehicles/md_series/md_series_main_m.data.png",
         "normalMap": "vehicles/md_series/md_series_main_nm.normal.png",
         "roughnessMap": "/vehicles/md_series/md_series_main_r.data.png"
@@ -92,7 +91,7 @@
         "baseColorMap": "/vehicles/md_series/armored/md_series_armored_main_b.color.png",
         "clearCoatFactor": 1,
         "clearCoatMap": "/vehicles/md_series/armored/md_series_armored_main_c.data.png",
-        "metallicFactor": 0,
+        "metallicFactor": 1,
         "metallicMap": "/vehicles/md_series/armored/md_series_armored_main_m.data.png",
         "normalMap": "/vehicles/md_series/armored/md_series_armored_main_nm.normal.png",
         "roughnessMap": "/vehicles/md_series/armored/md_series_armored_main_r.data.png"

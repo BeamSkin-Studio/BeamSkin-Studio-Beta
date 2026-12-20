@@ -2,7 +2,7 @@ import os
 import json
 from typing import Dict, Any, Optional
 
-DEFAULT_LANGUAGE = "en"
+DEFAULT_LANGUAGE = "en_us"
 
 LANGUAGES_DIR = os.path.join(os.path.dirname(__file__), "languages")
 
@@ -14,6 +14,7 @@ class Localization:
     def __init__(self):
         self.current_language = DEFAULT_LANGUAGE
         self.translations: Dict[str, Any] = {}
+        self.fallback: Dict[str, Any] = {}
         self.available_languages: Dict[str, Dict[str, str]] = {}
         
         os.makedirs(LANGUAGES_DIR, exist_ok=True)
@@ -54,7 +55,35 @@ class Localization:
         
         print(f"[DEBUG] Total languages available: {len(self.available_languages)}")
     
+    @staticmethod
+    def _resolve_code(lang_code: str) -> str:
+        code = str(lang_code or "").strip()
+        try:
+            names = [f[:-5] for f in os.listdir(LANGUAGES_DIR) if f.endswith(".json")]
+        except OSError:
+            return code
+        for name in names:
+            if name.casefold() == code.casefold():
+                return name
+        prefixed = sorted(n for n in names if n.casefold().startswith(code.casefold() + "_"))
+        if prefixed:
+            default = DEFAULT_LANGUAGE.casefold()
+            return next((n for n in prefixed if n.casefold() == default), prefixed[0])
+        return code
+
+    def _fallback_texts(self) -> Dict[str, Any]:
+        if not self.fallback:
+            path = os.path.join(LANGUAGES_DIR, f"{self._resolve_code(DEFAULT_LANGUAGE)}.json")
+            try:
+                with open(path, 'r', encoding='utf-8') as f:
+                    self.fallback = json.load(f)
+            except Exception as e:
+                print(f"[WARNING] Could not load the fallback language {DEFAULT_LANGUAGE}: {e}")
+                self.fallback = {}
+        return self.fallback
+
     def load_language(self, lang_code: str) -> bool:
+        lang_code = self._resolve_code(lang_code)
         lang_path = os.path.join(LANGUAGES_DIR, f"{lang_code}.json")
         
         if not os.path.exists(lang_path):
@@ -79,31 +108,33 @@ class Localization:
             return False
     
     def get(self, key: str, default: Optional[str] = None, **kwargs) -> str:
-        keys = key.split('.')
-        value = self.translations
-        
-        for k in keys:
-            if isinstance(value, dict) and k in value:
-                value = value[k]
-            else:
-                if default is not None:
-                    return default
+        value = self._lookup(self.translations, key)
+        if value is None and self.current_language != self._resolve_code(DEFAULT_LANGUAGE):
+            value = self._lookup(self._fallback_texts(), key)
+        if value is None:
+            if default is None:
                 print(f"[WARNING] Translation key not found: {key}")
                 return key
-        
-        if isinstance(value, dict):
-            if default is not None:
-                return default
-            return key
-        
+            value = default
+
         if kwargs:
             try:
                 return value.format(**kwargs)
-            except (KeyError, ValueError) as e:
+            except (KeyError, ValueError, IndexError) as e:
                 print(f"[WARNING] Failed to format translation '{key}': {e}")
                 return value
-        
+
         return value
+
+    @staticmethod
+    def _lookup(table: Dict[str, Any], key: str) -> Optional[str]:
+        value: Any = table
+        for k in key.split('.'):
+            if isinstance(value, dict) and k in value:
+                value = value[k]
+            else:
+                return None
+        return value if isinstance(value, str) else None
     
     def get_available_languages(self) -> Dict[str, Dict[str, str]]:
         return self.available_languages.copy()

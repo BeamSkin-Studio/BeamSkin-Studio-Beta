@@ -17,7 +17,9 @@ local function finite(value)
 end
 
 local function readVec(value)
-  if type(value) ~= "table" and type(value) ~= "userdata" then return nil end
+  -- node positions and prop rotations are LuaJIT vec3 (type "cdata") in vdata
+  local kind = type(value)
+  if kind ~= "table" and kind ~= "userdata" and kind ~= "cdata" then return nil end
   local ok, x, y, z = pcall(function() return value.x, value.y, value.z end)
   if ok and x ~= nil then return {finite(x), finite(y), finite(z)} end
   ok, x, y, z = pcall(function() return value[1], value[2], value[3] end)
@@ -263,7 +265,35 @@ local function flexbodyRows(rows)
   return out
 end
 
-local function propRows(rows, nodes)
+-- The game's own final transform of a prop (what the engine draws), in JBeam/vehicle coordinates:
+-- 4 columns (x, y, z axes and position). Same conversion as the vehicle editor's prop gizmo
+-- (vePropTransformer.lua): world = quatFromDir(-front, up) * (jbeam - refNodePos) + vehiclePos.
+local function liveMatrix(veh, vdata, pid)
+  if not veh or type(pid) ~= "number" then return nil end
+  local ok, result = pcall(function()
+    local prop = veh:getProp(pid)
+    if not prop then return nil end
+    local m = prop:getLiveTransformWorld()
+    local inv = quatFromDir(-veh:getDirectionVector(), veh:getDirectionVectorUp()):inversed()
+    local refPos = vec3(0, 0, 0)
+    if type(vdata.refNodes) == "table" and vdata.refNodes[0] and type(vdata.nodes) == "table" then
+      local node = vdata.nodes[vdata.refNodes[0].ref]
+      if node and node.pos then refPos = vec3(node.pos) end
+    end
+    local cols = {}
+    for i = 0, 2 do
+      local c = inv * vec3(m:getColumn(i))
+      cols[#cols + 1] = {finite(c.x), finite(c.y), finite(c.z)}
+    end
+    local t = inv * vec3(m:getColumn(3)) + refPos
+    cols[4] = {finite(t.x), finite(t.y), finite(t.z)}
+    return cols
+  end)
+  if ok then return result end
+  return nil
+end
+
+local function propRows(rows, nodes, veh, vdata)
   local out = {}
   if type(rows) ~= "table" then return out end
   for _, row in pairs(rows) do
@@ -277,10 +307,16 @@ local function propRows(rows, nodes)
         refPos = nodePosition(nodes, row.idRef),
         xPos = nodePosition(nodes, row.idX),
         yPos = nodePosition(nodes, row.idY),
+        translation = readVec(row.translation),
+        translationGlobal = readVec(row.translationGlobal),
+        translationOffset = readVec(row.translationOffset),
+        rotation = readDegrees(row.rotation),
         baseTranslation = readVec(row.baseTranslation),
         baseRotation = readDegrees(row.baseRotation),
-        baseTranslationGlobal = readVec(row.baseTranslationGlobal),
+        baseTranslationGlobal = readVec(row.baseTranslationGlobalWithNodeTransforms)
+          or readVec(row.baseTranslationGlobal),
         baseRotationGlobal = readDegrees(row.baseRotationGlobal),
+        liveMatrix = liveMatrix(veh, vdata, row.pid),
         partOrigin = row.partOrigin,
         partPath = row.partPath
       }
@@ -378,7 +414,12 @@ function M.exportCurrentVehicle(fileName)
   end
 
   local flexbodies = flexbodyRows(vdata.flexbodies)
-  local props = propRows(vdata.props, vdata.nodes)
+  local veh = nil
+  pcall(function() veh = getPlayerVehicle(0) end)
+  if not veh then pcall(function() veh = be:getPlayerVehicle(0) end) end
+  local props = propRows(vdata.props, vdata.nodes, veh, vdata)
+  local liveCount = 0
+  for _, row in ipairs(props) do if row.liveMatrix then liveCount = liveCount + 1 end end
 
   local payload = {
     schema = "beamSkinStudio.vehicleParts",
@@ -402,7 +443,8 @@ function M.exportCurrentVehicle(fileName)
       chosenTotal = countKeys(chosen),
       activeParts = activeCount,
       flexbodyRows = #flexbodies,
-      propRows = #props
+      propRows = #props,
+      propLiveMatrices = liveCount
     }
   }
 

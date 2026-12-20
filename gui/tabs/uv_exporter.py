@@ -15,10 +15,11 @@ from PySide6.QtWidgets import (
     QDoubleSpinBox,
     QFileDialog,
     QFrame,
-    QGroupBox,
     QHBoxLayout,
     QLabel,
-    QMessageBox,
+    QLineEdit,
+    QListWidget,
+    QListWidgetItem,
     QProgressBar,
     QPushButton,
     QScrollArea,
@@ -30,15 +31,26 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from gui.theme import COLORS, font
+from gui.theme import COLORS
 from gui.state import state
+from gui.confirmation_dialog import ask_choice, askyesno, showerror, showinfo, showwarning
 from gui.components.exporter_mod_dialog import exporter_gate, run_exporter_dialog
+from gui.components.panel_kit import ConfigRow, StatusLabel, WrapLabel, card, panel_stylesheet, segmented
 from gui.components.uv_exporter_widgets import (
     ColorPickerButton,
     GroupListWidget,
     make_labeled_row,
 )
+from core.model_preview import store as preview_store
+from core.model_preview.preview_jobs import PreviewJobs
 from core.uv_exporter.auto_select import auto_select_groups
+from core.uv_exporter.config_mesh import (
+    load_config_model,
+    preview_to_uvmesh,
+    selection_key,
+    skin_group_names,
+    template_skin_bases,
+)
 from core.uv_exporter.car_models import (
     CarModelSource,
     find_car_dae_sources,
@@ -72,21 +84,18 @@ RESOLUTION_PRESETS = [512, 1024, 2048, 4096, 8192, 16384]
 
 
 def _t(key: str, default: str, **kw) -> str:
-    return t(key, default=default, **kw)
-
-
-class _WrapLabel(QLabel):
-    def __init__(self, text: str = "", parent=None):
-        super().__init__(parent)
-        self.setWordWrap(True)
-        self.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
-        self.setText(text)
-
-    def setText(self, text: str):
-        super().setText(text.replace("/", "/\u200b").replace("\\", "\\\u200b").replace("_", "_\u200b"))
-
-    def minimumSizeHint(self):
-        return QSize(0, super().minimumSizeHint().height())
+    try:
+        text = t(key, default=default, **kw)
+    except Exception:
+        text = ""
+    if not text or text == key:
+        text = default
+    if kw:
+        try:
+            return text.format(**kw)
+        except Exception:
+            pass
+    return text
 
 
 @dataclass
@@ -239,40 +248,154 @@ class UVExporterTab(QWidget):
         self._workers: set[QThread] = set()
         self._render_worker: RenderWorker | None = None
 
+        self._mode = preview_store.get_option("uv_exporter_mode", "configs")
+        if self._mode not in ("configs", "legacy"):
+            self._mode = "configs"
+        self._configs: list = []
+        self._config_images: dict = {}
+        self._configs_car: tuple | None = None
+        self._config_entry = None
+        self._config_rows: dict = {}
+        self._config_model = None
+        self._config_skin: set[str] = set()
+        self._config_summary = ""
+        self._jobs = PreviewJobs(self)
+        self._jobs.finished.connect(self._on_job_done)
+
         self._build_ui()
         self._apply_theme()
         self._update_resolution_hint()
 
-    def _heading(self, text: str) -> QLabel:
-        lbl = QLabel(text)
-        lbl.setProperty("heading", True)
-        lbl.setFont(font(13, "bold"))
-        return lbl
-
     def _build_ui(self):
         root = QHBoxLayout(self)
         root.setContentsMargins(16, 16, 16, 16)
+        root.setSpacing(0)
 
         splitter = QSplitter(Qt.Horizontal)
+        splitter.setChildrenCollapsible(False)
+        splitter.setHandleWidth(12)
         root.addWidget(splitter)
+
+        view_card = QFrame()
+        view_card.setObjectName("mpv_view_card")
+        vl = QVBoxLayout(view_card)
+        vl.setContentsMargins(1, 1, 1, 0)
+        vl.setSpacing(0)
+
+        self.preview_scroll = QScrollArea()
+        self.preview_scroll.setObjectName("uvx_preview")
+        self.preview_scroll.setWidgetResizable(True)
+        self.preview_scroll.setFrameShape(QFrame.NoFrame)
+        self.preview_label = QLabel("")
+        self.preview_label.setAlignment(Qt.AlignCenter)
+        self.preview_label.setWordWrap(True)
+        self.preview_label.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Ignored)
+        self.preview_label.setMinimumSize(1, 1)
+        self.preview_scroll.setWidget(self.preview_label)
+        self._preview_timer = QTimer(self)
+        self._preview_timer.setSingleShot(True)
+        self._preview_timer.setInterval(120)
+        self._preview_timer.timeout.connect(self._refresh_preview)
+        self.preview_scroll.viewport().installEventFilter(self)
+        vl.addWidget(self.preview_scroll, 1)
+
+        self.applying_overlay = QLabel("", self.preview_scroll.viewport())
+        self.applying_overlay.setAlignment(Qt.AlignCenter)
+        self.applying_overlay.setWordWrap(True)
+        self.applying_overlay.setFixedWidth(240)
+        self.applying_overlay.hide()
+
+        self.warnings_box = QTextEdit()
+        self.warnings_box.setObjectName("uvx_warnings")
+        self.warnings_box.setReadOnly(True)
+        self.warnings_box.setMaximumHeight(80)
+        self.warnings_box.hide()
+        vl.addWidget(self.warnings_box)
+
+        self.load_progress = QProgressBar()
+        self.load_progress.setRange(0, 0)
+        self.load_progress.setTextVisible(False)
+        self.load_progress.setFixedHeight(3)
+        self.load_progress.hide()
+        vl.addWidget(self.load_progress)
+
+        status_bar = QFrame()
+        status_bar.setObjectName("mpv_status_bar")
+        status_bar.setFixedHeight(30)
+        sb = QHBoxLayout(status_bar)
+        sb.setContentsMargins(12, 0, 12, 0)
+        sb.setSpacing(12)
+        self.status_label = StatusLabel("")
+        self.status_label.setProperty("muted", True)
+        sb.addWidget(self.status_label, 1)
+        self.preview_note = QLabel("")
+        self.preview_note.setProperty("muted", True)
+        sb.addWidget(self.preview_note)
+        vl.addWidget(status_bar)
+        splitter.addWidget(view_card)
+
+        side_panel = QWidget()
+        side_panel.setObjectName("uvx_side")
+        side_panel.setMinimumWidth(360)
+        side_panel.setMaximumWidth(460)
+        sp = QVBoxLayout(side_panel)
+        sp.setContentsMargins(0, 0, 0, 0)
+        sp.setSpacing(10)
+
+        self.car_label = WrapLabel("")
+        self.car_label.setProperty("carlabel", True)
+        self.car_label.hide()
+        sp.addWidget(self.car_label)
+
+        mode_track, self._mode_group, (self.mode_configs_btn, self.mode_legacy_btn) = segmented(
+            ["", ""], height=34)
+        (self.mode_configs_btn if self._mode == "configs" else self.mode_legacy_btn).setChecked(True)
+        self._mode_group.idClicked.connect(self._on_mode_clicked)
+        sp.addWidget(mode_track)
 
         left_scroll = QScrollArea()
         left_scroll.setWidgetResizable(True)
+        left_scroll.setFrameShape(QFrame.NoFrame)
         left_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
-        left_scroll.setMinimumWidth(430)
         left_panel = QWidget()
-        left_panel.setObjectName("uvx_left")
+        left_panel.setObjectName("uvx_side")
         left = QVBoxLayout(left_panel)
-        left.setSpacing(12)
+        left.setContentsMargins(0, 0, 8, 0)
+        left.setSpacing(10)
+        left_scroll.setWidget(left_panel)
+        sp.addWidget(left_scroll, 1)
 
-        self.h_model = self._heading("")
-        left.addWidget(self.h_model)
+        self.config_card, cfg, self.h_configs = card("")
+        self.config_reload_btn = QPushButton("⟳")
+        self.config_reload_btn.setObjectName("mpv_icon_btn")
+        self.config_reload_btn.setCursor(Qt.PointingHandCursor)
+        self.config_reload_btn.setFixedSize(26, 22)
+        self.config_reload_btn.clicked.connect(lambda: self._submit_configs_job(force=True))
+        self.config_card.header_row.addWidget(self.config_reload_btn)
+        self.config_search = QLineEdit()
+        self.config_search.setClearButtonEnabled(True)
+        self.config_search.textChanged.connect(lambda _x: self._filter_configs())
+        cfg.addWidget(self.config_search)
+        filt_track, self._origin_group, self._origin_btns = segmented(["", "", "", ""], height=28, small=True)
+        self._origin_btns[0].setChecked(True)
+        self._origin_group.idClicked.connect(lambda _i: self._filter_configs())
+        cfg.addWidget(filt_track)
+        self.config_list = QListWidget()
+        self.config_list.setObjectName("mpv_config_list")
+        self.config_list.setMinimumHeight(240)
+        self.config_list.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self.config_list.setVerticalScrollMode(QListWidget.ScrollPerPixel)
+        self.config_list.setSpacing(2)
+        self.config_list.setSelectionMode(QListWidget.SingleSelection)
+        self.config_list.itemClicked.connect(self._on_config_clicked)
+        self.config_list.itemActivated.connect(self._on_config_clicked)
+        cfg.addWidget(self.config_list, 1)
+        self.config_info = WrapLabel("")
+        self.config_info.setProperty("muted", True)
+        cfg.addWidget(self.config_info)
+        left.addWidget(self.config_card)
 
-        self.car_label = _WrapLabel("")
-        self.car_label.setProperty("carlabel", True)
-        self.car_label.hide()
-        left.addWidget(self.car_label)
-
+        self.model_card, mdl, self.h_model = card("")
         self.model_combo = QComboBox()
         self.model_combo.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
         self.model_combo.setMinimumContentsLength(8)
@@ -280,80 +403,89 @@ class UVExporterTab(QWidget):
         self.model_combo.setMinimumWidth(0)
         self.model_combo.currentIndexChanged.connect(self._on_model_combo_changed)
         self.model_combo.hide()
-        left.addWidget(self.model_combo)
-
+        mdl.addWidget(self.model_combo)
         self.drop_zone = DropZone()
         self.drop_zone.fileDropped.connect(self._on_file_chosen)
-        left.addWidget(self.drop_zone)
-
+        mdl.addWidget(self.drop_zone)
         self.locate_mod_btn = QPushButton("")
+        self.locate_mod_btn.setCursor(Qt.PointingHandCursor)
         self.locate_mod_btn.clicked.connect(self._on_locate_mod_clicked)
         self.locate_mod_btn.hide()
-        left.addWidget(self.locate_mod_btn)
-
-        self.file_label = _WrapLabel("")
+        mdl.addWidget(self.locate_mod_btn)
+        self.file_label = WrapLabel("")
         self.file_label.setProperty("muted", True)
-        left.addWidget(self.file_label)
+        mdl.addWidget(self.file_label)
+        left.addWidget(self.model_card)
 
-        self.load_progress = QProgressBar()
-        self.load_progress.setRange(0, 0)
-        self.load_progress.setTextVisible(False)
-        self.load_progress.setFixedHeight(6)
-        self.load_progress.hide()
-        left.addWidget(self.load_progress)
-
+        self.groups_card, grp, self.h_groups = card("")
         self.uv_channel_row = QWidget()
+        self.uv_channel_row.setObjectName("uvx_channel_row")
+        self.uv_channel_row.setStyleSheet("QWidget#uvx_channel_row { background:transparent; }")
         ucr = QHBoxLayout(self.uv_channel_row)
         ucr.setContentsMargins(0, 0, 0, 0)
         self.uv_channel_combo = QComboBox()
-        ucr.addLayout(self._labeled("uv_exporter.uv_channel", "UV channel", self.uv_channel_combo))
+        self.uv_channel_combo.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+        channel_row = self._labeled("uv_exporter.uv_channel", "UV channel", self.uv_channel_combo)
+        tail = channel_row.itemAt(channel_row.count() - 1)
+        if tail is not None and tail.spacerItem() is not None:
+            channel_row.takeAt(channel_row.count() - 1)
+        channel_row.setStretch(1, 1)
+        ucr.addLayout(channel_row)
         self.uv_channel_row.setVisible(False)
-        left.addWidget(self.uv_channel_row)
+        grp.addWidget(self.uv_channel_row)
 
-        self.h_groups = self._heading("")
-        left.addWidget(self.h_groups)
         self.group_list = GroupListWidget()
+        self.group_list.title_label.hide()
+        for b in (self.group_list.select_all_btn, self.group_list.select_none_btn,
+                  self.group_list.select_only_shown_btn, self.group_list.auto_select_btn):
+            b.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Fixed)
+            b.setMinimumWidth(0)
+            b.setCursor(Qt.PointingHandCursor)
         self.group_list.setMinimumHeight(180)
         self.group_list.selectionChanged.connect(self._update_export_enabled)
         self.group_list.auto_select_btn.clicked.connect(self._on_auto_select_clicked)
-        left.addWidget(self.group_list)
+        grp.addWidget(self.group_list)
 
+        self.parts_tools = QWidget()
+        pt = QVBoxLayout(self.parts_tools)
+        pt.setContentsMargins(0, 0, 0, 0)
+        pt.setSpacing(6)
         self.load_beamng_parts_btn = QPushButton("")
-        self.load_beamng_parts_btn.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Fixed)
-        self.load_beamng_parts_btn.setMinimumWidth(0)
         self.load_beamng_parts_btn.setEnabled(False)
         self.load_beamng_parts_btn.clicked.connect(self._on_load_beamng_parts_clicked)
-        left.addWidget(self.load_beamng_parts_btn)
-
         self.exporter_setup_btn = QPushButton("")
-        self.exporter_setup_btn.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Fixed)
-        self.exporter_setup_btn.setMinimumWidth(0)
         self.exporter_setup_btn.clicked.connect(self._on_exporter_setup_clicked)
-        left.addWidget(self.exporter_setup_btn)
+        for b in (self.load_beamng_parts_btn, self.exporter_setup_btn):
+            b.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Fixed)
+            b.setMinimumWidth(0)
+            b.setCursor(Qt.PointingHandCursor)
+            pt.addWidget(b)
+        grp.addWidget(self.parts_tools)
 
         sel_row = QHBoxLayout()
+        sel_row.setSpacing(6)
         self.save_selection_btn = QPushButton("")
         self.save_selection_btn.setEnabled(False)
+        self.save_selection_btn.setCursor(Qt.PointingHandCursor)
         self.save_selection_btn.clicked.connect(self._on_save_selection_clicked)
-        sel_row.addWidget(self.save_selection_btn)
+        sel_row.addWidget(self.save_selection_btn, 1)
         self.clear_selection_btn = QPushButton("")
-        self.clear_selection_btn.setFixedWidth(64)
+        self.clear_selection_btn.setObjectName("mpv_danger_ghost")
+        self.clear_selection_btn.setFixedWidth(72)
         self.clear_selection_btn.setEnabled(False)
+        self.clear_selection_btn.setCursor(Qt.PointingHandCursor)
         self.clear_selection_btn.clicked.connect(self._on_clear_selection_clicked)
         sel_row.addWidget(self.clear_selection_btn)
-        left.addLayout(sel_row)
+        grp.addLayout(sel_row)
 
         self.selection_status_label = QLabel("")
         self.selection_status_label.setWordWrap(True)
         self.selection_status_label.setProperty("ok", True)
         self.selection_status_label.hide()
-        left.addWidget(self.selection_status_label)
+        grp.addWidget(self.selection_status_label)
+        left.addWidget(self.groups_card)
 
-        self.h_options = self._heading("")
-        left.addWidget(self.h_options)
-        opts_group = QGroupBox()
-        ol = QVBoxLayout(opts_group)
-
+        self.options_card, ol, self.h_options = card("")
         self.width_combo = QComboBox()
         self.height_combo = QComboBox()
         for combo in (self.width_combo, self.height_combo):
@@ -361,11 +493,21 @@ class UVExporterTab(QWidget):
                 combo.addItem(str(r), r)
             combo.setCurrentIndex(RESOLUTION_PRESETS.index(4096))
             combo.currentIndexChanged.connect(self._update_resolution_hint)
-        ol.addLayout(self._labeled("uv_exporter.width", "Width (px)", self.width_combo))
-        ol.addLayout(self._labeled("uv_exporter.height", "Height (px)", self.height_combo))
+        res_row = QHBoxLayout()
+        res_row.setSpacing(6)
+        self.resolution_label = QLabel("")
+        self.resolution_label.setMinimumWidth(110)
+        res_row.addWidget(self.resolution_label)
+        res_row.addWidget(self.width_combo, 1)
+        times = QLabel("×")
+        times.setProperty("muted", True)
+        res_row.addWidget(times)
+        res_row.addWidget(self.height_combo, 1)
+        ol.addLayout(res_row)
 
         self.resolution_hint = QLabel("")
         self.resolution_hint.setProperty("muted", True)
+        self.resolution_hint.setWordWrap(True)
         ol.addWidget(self.resolution_hint)
 
         self.line_width_spin = QDoubleSpinBox()
@@ -373,34 +515,27 @@ class UVExporterTab(QWidget):
         self.line_width_spin.setSingleStep(0.5)
         self.line_width_spin.setValue(1.0)
         ol.addLayout(self._labeled("uv_exporter.line_width", "Line width (px)", self.line_width_spin))
-
         self.color_button = ColorPickerButton(QColor(0, 0, 0, 255))
         ol.addLayout(self._labeled("uv_exporter.line_color", "Line color", self.color_button))
 
         self.color_by_group_check = QCheckBox("")
-        ol.addWidget(self.color_by_group_check)
-
         self.checker_bg_check = QCheckBox("")
-        ol.addWidget(self.checker_bg_check)
-
         self.island_silhouette_check = QCheckBox("")
-        ol.addWidget(self.island_silhouette_check)
-
         self.hide_quad_diagonals_check = QCheckBox("")
-        ol.addWidget(self.hide_quad_diagonals_check)
-
         self.island_fill_check = QCheckBox("")
-        ol.addWidget(self.island_fill_check)
+        for box in (self.color_by_group_check, self.checker_bg_check, self.island_silhouette_check,
+                    self.hide_quad_diagonals_check, self.island_fill_check):
+            ol.addWidget(box)
 
         self.island_fill_options = QWidget()
         fo = QVBoxLayout(self.island_fill_options)
-        fo.setContentsMargins(20, 0, 0, 0)
+        fo.setContentsMargins(22, 0, 0, 0)
         self.fill_color_button = ColorPickerButton(QColor(255, 255, 255, 255))
         fo.addLayout(self._labeled("uv_exporter.fill_color", "Fill color", self.fill_color_button))
         op_row = QHBoxLayout()
-        op_label = self.fill_opacity_label = QLabel("")
-        op_label.setMinimumWidth(110)
-        op_row.addWidget(op_label)
+        self.fill_opacity_label = QLabel("")
+        self.fill_opacity_label.setMinimumWidth(110)
+        op_row.addWidget(self.fill_opacity_label)
         self.fill_opacity_slider = QSlider(Qt.Horizontal)
         self.fill_opacity_slider.setRange(0, 100)
         self.fill_opacity_slider.setValue(20)
@@ -415,70 +550,27 @@ class UVExporterTab(QWidget):
         self.auto_apply_selection_check = QCheckBox("")
         self.auto_apply_selection_check.setChecked(True)
         ol.addWidget(self.auto_apply_selection_check)
-
-        left.addWidget(opts_group)
-        left.addStretch()
-        left_scroll.setWidget(left_panel)
-        splitter.addWidget(left_scroll)
-
-        right = QWidget()
-        rl = QVBoxLayout(right)
-        rl.setContentsMargins(8, 0, 0, 0)
-
-        self.h_preview = self._heading("")
-        rl.addWidget(self.h_preview)
-
-        self.preview_scroll = QScrollArea()
-        self.preview_scroll.setWidgetResizable(True)
-        self.preview_label = QLabel("")
-        self.preview_label.setAlignment(Qt.AlignCenter)
-        self.preview_label.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Ignored)
-        self.preview_label.setMinimumSize(1, 1)
-        self.preview_scroll.setWidget(self.preview_label)
-        self._preview_timer = QTimer(self)
-        self._preview_timer.setSingleShot(True)
-        self._preview_timer.setInterval(120)
-        self._preview_timer.timeout.connect(self._refresh_preview)
-        self.preview_scroll.viewport().installEventFilter(self)
-        rl.addWidget(self.preview_scroll, stretch=1)
-
-        self.applying_overlay = QLabel(
-            "",
-            self.preview_scroll.viewport(),
-        )
-        self.applying_overlay.setAlignment(Qt.AlignCenter)
-        self.applying_overlay.setWordWrap(True)
-        self.applying_overlay.setFixedWidth(240)
-        self.applying_overlay.hide()
-
-        self.warnings_box = QTextEdit()
-        self.warnings_box.setReadOnly(True)
-        self.warnings_box.setMaximumHeight(90)
-        self.warnings_box.hide()
-        rl.addWidget(self.warnings_box)
-
-        self.status_label = QLabel("")
-        self.status_label.setProperty("muted", True)
-        rl.addWidget(self.status_label)
+        left.addWidget(self.options_card)
+        left.addStretch(1)
 
         self.export_button = QPushButton("")
-        self.export_button.setProperty("primary", True)
+        self.export_button.setObjectName("mpv_save")
+        self.export_button.setCursor(Qt.PointingHandCursor)
         self.export_button.setEnabled(False)
-        self.export_button.setMinimumHeight(38)
+        self.export_button.setMinimumHeight(40)
         self.export_button.clicked.connect(self._on_export_clicked)
-        rl.addWidget(self.export_button)
-
+        sp.addWidget(self.export_button)
         self.render_progress = QProgressBar()
         self.render_progress.setRange(0, 0)
         self.render_progress.setTextVisible(False)
-        self.render_progress.setFixedHeight(6)
+        self.render_progress.setFixedHeight(4)
         self.render_progress.hide()
-        rl.addWidget(self.render_progress)
+        sp.addWidget(self.render_progress)
 
-        splitter.addWidget(right)
-        splitter.setStretchFactor(0, 0)
-        splitter.setStretchFactor(1, 1)
-        splitter.setSizes([460, 820])
+        splitter.addWidget(side_panel)
+        splitter.setStretchFactor(0, 1)
+        splitter.setStretchFactor(1, 0)
+        splitter.setSizes([10000, 400])
 
         self.width_combo.currentIndexChanged.connect(self._refresh_preview)
         self.height_combo.currentIndexChanged.connect(self._refresh_preview)
@@ -496,6 +588,7 @@ class UVExporterTab(QWidget):
         self.uv_channel_combo.currentIndexChanged.connect(self._on_uv_channel_changed)
 
         self._retranslate()
+        self._apply_mode_ui()
 
     def eventFilter(self, obj, event):
         if obj is self.preview_scroll.viewport() and event.type() == QEvent.Resize:
@@ -504,15 +597,27 @@ class UVExporterTab(QWidget):
         return super().eventFilter(obj, event)
 
     def _retranslate(self):
-        self.h_model.setText(_t("uv_exporter.model", "1. Model"))
-        self.h_groups.setText(_t("uv_exporter.groups", "2. Groups to include"))
-        self.h_options.setText(_t("uv_exporter.options", "3. Template options"))
-        self.h_preview.setText(
-            _t("uv_exporter.preview", "Preview (low-res proxy; export renders at full resolution)")
-        )
-        self.save_selection_btn.setText(
-            _t("uv_exporter.save_selection", "Save selection for this file")
-        )
+        self.h_configs.setText(_t("uv_exporter.card_config", "Configuration").upper())
+        self.h_model.setText(_t("uv_exporter.card_model", "Model").upper())
+        self.h_groups.setText(_t("uv_exporter.card_groups", "Groups to include").upper())
+        self.h_options.setText(_t("uv_exporter.card_options", "Template options").upper())
+        self.mode_configs_btn.setText(_t("uv_exporter.mode_configs", "Configurations"))
+        self.mode_legacy_btn.setText(_t("uv_exporter.mode_legacy", "Single model (legacy)"))
+        self.mode_configs_btn.setToolTip(_t(
+            "uv_exporter.mode_configs_tip",
+            "Pick one of the car's configurations (vanilla, from your mods or saved in the game).\n"
+            "Its UV layout is built from every model file its parts use, and the meshes that\n"
+            "take the skin in the game are checked for you."))
+        self.mode_legacy_btn.setToolTip(_t(
+            "uv_exporter.mode_legacy_tip",
+            "The older mode: one .dae file at a time, picked from the car's models or dropped in."))
+        self.config_search.setPlaceholderText(_t("uv_exporter.search_configs", "🔍  Search configurations…"))
+        self.config_reload_btn.setToolTip(_t(
+            "uv_exporter.reload_configs", "Read the configuration list again (after saving one in the game)"))
+        self._update_origin_labels()
+        self.preview_note.setText(_t("uv_exporter.preview_note", "Low-res preview · export renders at full size"))
+        self.resolution_label.setText(_t("uv_exporter.resolution", "Resolution (px)"))
+        self.save_selection_btn.setText(_t("uv_exporter.save_selection_short", "Save selection"))
         self.save_selection_btn.setToolTip(_t(
             "uv_exporter.save_selection_tip",
             "Remembers the checked groups, UV channel, and template options "
@@ -523,9 +628,7 @@ class UVExporterTab(QWidget):
         if self.current_mesh is None and not self.file_label.text():
             self.file_label.setText(_t("uv_exporter.no_file", "No model loaded"))
         if self.current_mesh is None:
-            self.preview_label.setText(
-                _t("uv_exporter.preview_empty", "Load a model to preview its UV layout")
-            )
+            self.preview_label.setText(self._empty_preview_text())
         self.drop_zone.apply_theme()
 
         for row, key, default in self._row_labels:
@@ -582,7 +685,10 @@ class UVExporterTab(QWidget):
             "Applying…\nThis may freeze the app for a minute or two.",
         ))
         self.group_list.retranslate()
+        self._update_auto_button()
         self._update_resolution_hint()
+        if self._configs_mode() and not self._configs:
+            self.config_info.setText(self._no_config_text())
 
     def _labeled(self, key: str, default: str, widget: QWidget):
         row = make_labeled_row("", widget)
@@ -591,63 +697,21 @@ class UVExporterTab(QWidget):
 
     def _apply_theme(self):
         c = COLORS
-        self.setStyleSheet(f"""
-            QWidget#uvx_root {{ background:{c['app_bg']}; }}
-            QWidget#uvx_left {{ background:{c['app_bg']}; }}
-            QLabel {{ color:{c['text']}; background:transparent; }}
-            QLabel[heading="true"] {{ color:{c['text']}; }}
-            QLabel[muted="true"] {{ color:{c['text_secondary']}; font-size:11px; }}
-            QLabel[ok="true"] {{ color:{c['success']}; font-size:10px; }}
-            QLabel[carlabel="true"] {{
-                color:{c['accent']}; font-weight:bold; font-size:13px;
-            }}
-            QScrollArea {{ background:transparent; border:none; }}
-            QGroupBox {{
-                background:{c['frame_bg']}; border:1px solid {c['border']};
-                border-radius:8px; margin-top:6px; padding:8px;
-            }}
-            QPushButton {{
-                background:{c['card_bg']}; color:{c['text']};
-                border:1px solid {c['border']}; border-radius:6px; padding:6px 10px;
-            }}
-            QPushButton:hover {{ background:{c['card_hover']}; }}
-            QPushButton:disabled {{ color:{c['text_muted']}; }}
-            QPushButton[primary="true"] {{
-                background:{c['accent']}; color:{c['accent_text']};
-                border:none; font-weight:bold;
-            }}
-            QPushButton[primary="true"]:hover {{ background:{c['accent_hover']}; }}
-            QPushButton[primary="true"]:disabled {{
-                background:{c['accent_dim']}; color:{c['text_muted']};
-            }}
-            QComboBox, QDoubleSpinBox, QLineEdit {{
-                background:{c['card_bg']}; color:{c['text']};
-                border:1px solid {c['border']}; border-radius:4px; padding:3px 6px;
-            }}
-            QComboBox QAbstractItemView {{
-                background:{c['card_bg']}; color:{c['text']};
-                selection-background-color:{c['accent']};
-                selection-color:{c['accent_text']};
-            }}
-            QListWidget {{
+        self.setStyleSheet(panel_stylesheet(c) + f"""
+            QLabel[ok="true"] {{ color:{c['success']}; font-size:11px; }}
+            QLabel[carlabel="true"] {{ color:{c['accent']}; font-weight:bold; font-size:15px; }}
+            QDoubleSpinBox {{
                 background:{c['frame_bg']}; color:{c['text']};
-                border:1px solid {c['border']}; border-radius:6px;
+                border:1px solid {c['border']}; border-radius:8px; padding:5px 8px; font-size:12px;
             }}
-            QListWidget::item:hover {{ background:{c['card_hover']}; }}
-            QCheckBox {{ color:{c['text']}; background:transparent; spacing:6px; }}
-            QCheckBox::indicator, QListWidget::indicator {{
-                width:15px; height:15px; border:1px solid {c['border']};
-                border-radius:3px; background:{c['card_bg']};
+            QScrollArea#uvx_preview {{ background:{c['app_bg']}; border:none;
+                border-top-left-radius:12px; border-top-right-radius:12px; }}
+            QTextEdit#uvx_warnings {{
+                background:{c['card_bg']}; color:{c['warning']}; border:none;
+                border-top:1px solid {c['border']}; padding:4px 8px;
             }}
-            QCheckBox::indicator:checked, QListWidget::indicator:checked {{
-                background:{c['accent']}; border-color:{c['accent']};
-            }}
-            QTextEdit {{
-                background:{c['frame_bg']}; color:{c['warning']};
-                border:1px solid {c['border']}; border-radius:6px;
-            }}
-            QProgressBar {{ background:{c['card_bg']}; border:none; border-radius:3px; }}
-            QProgressBar::chunk {{ background:{c['accent']}; border-radius:3px; }}
+            QProgressBar {{ background:{c['card_bg']}; border:none; border-radius:2px; }}
+            QProgressBar::chunk {{ background:{c['accent']}; border-radius:2px; }}
             QSlider::groove:horizontal {{
                 height:4px; background:{c['border']}; border-radius:2px;
             }}
@@ -656,16 +720,13 @@ class UVExporterTab(QWidget):
                 width:14px; margin:-5px 0; border-radius:7px; background:{c['accent']};
             }}
         """)
-        self.preview_scroll.setStyleSheet(
-            f"QScrollArea {{ background:{c['frame_bg']}; border:1px solid {c['border']};"
-            f" border-radius:8px; }}"
-        )
+        self.preview_scroll.viewport().setStyleSheet(f"background:{c['app_bg']};")
         self.preview_label.setStyleSheet(
-            f"color:{c['text_muted']};background:transparent;"
+            f"color:{c['text_muted']};background:transparent;font-size:13px;padding:24px;"
         )
         self.applying_overlay.setStyleSheet(
             f"background:{c['card_bg']};color:{c['text']};"
-            f"border:1px solid {c['border']};border-radius:6px;"
+            f"border:1px solid {c['border']};border-radius:8px;"
             f"padding:8px 16px;font-weight:600;"
         )
         self.group_list.apply_theme()
@@ -678,9 +739,310 @@ class UVExporterTab(QWidget):
         self._retranslate()
         self._refresh_preview()
 
+    def _configs_mode(self) -> bool:
+        return self._mode == "configs"
+
+    def _remembers_selection(self) -> bool:
+        return not self._configs_mode() and self.current_path is not None
+
+    def _apply_mode_ui(self):
+        configs = self._configs_mode()
+        self.config_card.setVisible(configs)
+        self.model_card.setVisible(not configs)
+        self.parts_tools.setVisible(not configs)
+        for w in (self.save_selection_btn, self.clear_selection_btn, self.auto_apply_selection_check):
+            w.setVisible(not configs)
+        if configs:
+            self.selection_status_label.hide()
+        self._update_auto_button()
+        if self.current_mesh is None:
+            self.preview_label.setText(self._empty_preview_text())
+        if configs and not self._configs:
+            self.config_info.setText(self._no_config_text())
+
+    def _on_mode_clicked(self, index: int):
+        mode = "configs" if index == 0 else "legacy"
+        if mode == self._mode:
+            return
+        self._mode = mode
+        preview_store.set_option("uv_exporter_mode", mode)
+        self._clear_loaded_state()
+        self._apply_mode_ui()
+        if not self._carid:
+            return
+        if self._configs_mode():
+            if self._configs_car != self._configs_key():
+                self._submit_configs_job()
+            else:
+                entry = self._config_entry or self._initial_config()
+                if entry is not None:
+                    self._start_config_load(entry)
+        elif self._sources:
+            source = self.model_combo.currentData()
+            self._start_load(source if source is not None else self._sources[0])
+
+    def _set_mode(self, mode: str):
+        if mode == self._mode:
+            return
+        self._mode = mode
+        preview_store.set_option("uv_exporter_mode", mode)
+        (self.mode_configs_btn if mode == "configs" else self.mode_legacy_btn).setChecked(True)
+        self._apply_mode_ui()
+
+    def _empty_preview_text(self) -> str:
+        if self._configs_mode() and not self._carid:
+            return _t("uv_exporter.open_car_hint",
+                      "Open a car from the Car List (UV Template button) to list its configurations,\n"
+                      "or switch to Single model and drop a .dae file.")
+        if self._configs_mode():
+            return _t("uv_exporter.pick_config", "Pick a configuration to see its UV layout")
+        return _t("uv_exporter.preview_empty", "Load a model to preview its UV layout")
+
+    def _no_config_text(self) -> str:
+        if not self._carid:
+            return _t("uv_exporter.no_car", "No car open yet.")
+        if self._configs_car != self._configs_key():
+            return _t("uv_exporter.finding_configs", "Looking for configurations…")
+        return _t("uv_exporter.no_configs",
+                  "No configurations found for this car. Use Single model to load its .dae.")
+
+    def _update_auto_button(self):
+        btn = self.group_list.auto_select_btn
+        if self._configs_mode():
+            btn.setText(_t("uv_exporter.sel_skin", "Skin parts"))
+            btn.setToolTip(_t(
+                "uv_exporter.sel_skin_tip",
+                "Check the meshes of this configuration that take the skin in the game:\n"
+                "the materials of the car's skin template, on the UV set the skin uses."))
+        else:
+            btn.setText(_t("uv_exporter.sel_auto", "Auto"))
+            btn.setToolTip(_t(
+                "uv_exporter.sel_auto_tip",
+                "Automatically check exterior-part names with usable UVs, and "
+                "uncheck mechanical parts, overlay materials, and "
+                "degenerate/out-of-bounds UVs.",
+            ))
+
+    def _update_origin_labels(self):
+        counts: dict[str, int] = {}
+        for e in self._configs:
+            counts[e.origin] = counts.get(e.origin, 0) + 1
+        labels = (("vanilla", _t("uv_exporter.origin_vanilla", "Vanilla")),
+                  ("mod", _t("uv_exporter.origin_mods", "Mods")),
+                  ("custom", _t("uv_exporter.origin_custom", "Custom")))
+        all_label = _t("uv_exporter.origin_all", "All")
+        self._origin_btns[0].setText(f"{all_label} {len(self._configs)}" if self._configs else all_label)
+        for btn, (origin, label) in zip(self._origin_btns[1:], labels):
+            n = counts.get(origin, 0)
+            btn.setText(f"{label} {n}" if n else label)
+            btn.setEnabled(bool(n) or not self._configs)
+
+    def _configs_key(self):
+        return (self._carid or "", self._variant or "")
+
+    def _submit_configs_job(self, force: bool = False):
+        if not self._carid:
+            return
+        if force:
+            self._configs_car = None
+        from core.model_preview.preview_jobs import configs_job
+        carid, variant = self._carid, self._variant or ""
+        ratio = max(1.0, self.devicePixelRatioF() or 1.0)
+        size = (int(ConfigRow.THUMB.width() * ratio), int(ConfigRow.THUMB.height() * ratio))
+        self.config_info.setText(_t("uv_exporter.finding_configs", "Looking for configurations…"))
+        self._jobs.submit("configs", lambda: configs_job(carid, size, variant))
+
+    def _on_job_done(self, kind: str, token: int, result, error: str):
+        if not self._jobs.is_current(kind, token):
+            return
+        if kind == "configs":
+            self._on_configs(result, error)
+        elif kind == "config_load":
+            self._on_config_loaded(result, error)
+
+    def _on_configs(self, result, error: str):
+        if error or result is None:
+            self._configs_car = self._configs_key()
+            self._configs = []
+            self._fill_configs()
+            self.config_info.setText(
+                _t("uv_exporter.configs_failed", "Could not list the configurations: {error}",
+                   error=error or "no result"))
+            return
+        carid, entries, images = result
+        if carid != self._carid:
+            return
+        self._configs_car = self._configs_key()
+        self._configs = list(entries)
+        self._config_images = dict(images)
+        keep = self._config_entry.key if self._config_entry is not None else None
+        self._config_entry = next((e for e in self._configs if e.key == keep), None)
+        self._fill_configs()
+        if self._configs_mode():
+            entry = self._config_entry or self._initial_config()
+            if entry is not None:
+                self._start_config_load(entry)
+
+    def _initial_config(self):
+        if not self._configs:
+            return None
+        saved = preview_store.get_option(f"uvx_config:{self._carid}:{self._variant}", "")
+        hit = next((e for e in self._configs if e.key == saved), None)
+        if hit is not None:
+            return hit
+        vanilla = [e for e in self._configs if e.origin == "vanilla"]
+        if self._variant:
+            key = self._variant.strip().casefold()
+            for e in self._configs:
+                stem = e.stem.casefold()
+                if stem == key or stem.startswith(key + "_") or key in stem.split("_"):
+                    return e
+        return next((e for e in vanilla if e.is_default), None) or (vanilla or self._configs)[0]
+
+    def _fill_configs(self):
+        self.config_list.clear()
+        self._config_rows = {}
+        for entry in self._configs:
+            item = QListWidgetItem()
+            item.setData(Qt.UserRole, entry.key)
+            row = ConfigRow(entry, self._config_images.get(entry.key))
+            item.setSizeHint(QSize(10, row.sizeHint().height()))
+            self.config_list.addItem(item)
+            self.config_list.setItemWidget(item, row)
+            self._config_rows[entry.key] = item
+        self._update_origin_labels()
+        self._filter_configs()
+        self._mark_active_config()
+        if not self._configs:
+            self.config_info.setText(self._no_config_text())
+
+    def _filter_configs(self):
+        terms = self.config_search.text().casefold().split()
+        origin = {1: "vanilla", 2: "mod", 3: "custom"}.get(self._origin_group.checkedId())
+        by_key = {e.key: e for e in self._configs}
+        shown = 0
+        for i in range(self.config_list.count()):
+            item = self.config_list.item(i)
+            e = by_key.get(item.data(Qt.UserRole))
+            if e is None:
+                continue
+            hay = " ".join((e.name, e.stem, e.config_type, e.source_label)).casefold()
+            hide = (origin is not None and e.origin != origin) or not all(t_ in hay for t_ in terms)
+            item.setHidden(hide)
+            shown += 0 if hide else 1
+        if self._configs and shown == 0:
+            self.config_info.setText(_t("uv_exporter.no_config_match", "No configuration matches."))
+        elif self._configs:
+            self._update_config_info()
+
+    def _mark_active_config(self):
+        active = self._config_entry.key if self._config_entry is not None else None
+        for key, item in self._config_rows.items():
+            row = self.config_list.itemWidget(item)
+            if isinstance(row, ConfigRow):
+                row.set_active(key == active)
+        if active in self._config_rows:
+            self.config_list.setCurrentItem(self._config_rows[active])
+            self.config_list.scrollToItem(self._config_rows[active])
+        self._update_config_info()
+
+    def _update_config_info(self):
+        e = self._config_entry
+        if e is None:
+            self.config_info.setText("")
+            return
+        where = {"vanilla": "BeamNG",
+                 "custom": _t("uv_exporter.your_config", "your saved config")}.get(e.origin, e.source_label)
+        text = f"{e.name}  ·  {e.stem}.pc ({where})"
+        if self._config_summary:
+            text += "\n" + self._config_summary
+        self.config_info.setText(text)
+
+    def _on_config_clicked(self, item):
+        key = item.data(Qt.UserRole) if item is not None else None
+        entry = next((e for e in self._configs if e.key == key), None)
+        if entry is None:
+            return
+        if (self._config_entry is not None and entry.key == self._config_entry.key
+                and self.current_mesh is not None and self._current_source is entry):
+            return
+        self._start_config_load(entry)
+
+    def _start_config_load(self, entry):
+        self._config_entry = entry
+        self._config_summary = ""
+        preview_store.set_option(f"uvx_config:{self._carid}:{self._variant}", entry.key)
+        self._mark_active_config()
+        self._current_source = entry
+        self.current_path = selection_key(entry)
+        self.current_mesh = None
+        self._config_model = None
+        self._load_token += 1
+        token = self._load_token
+        self.group_list.populate([])
+        self.uv_channel_row.setVisible(False)
+        self.warnings_box.hide()
+        self.save_selection_btn.setEnabled(False)
+        self.clear_selection_btn.setEnabled(False)
+        self.selection_status_label.hide()
+        self.load_progress.show()
+        self._update_export_enabled()
+        self.preview_label.clear()
+        self.preview_label.setText(_t("uv_exporter.building_config",
+                                      "Building {name}…\nReading every model file its parts use.",
+                                      name=entry.name))
+        self.status_label.setText(_t("uv_exporter.loading", "Loading {name}…", name=f"{entry.stem}.pc"))
+        uv_set = 1
+        carid, variant = self._carid, self._variant
+
+        def job():
+            model = load_config_model(carid, entry)
+            mesh = preview_to_uvmesh(model, uv_set, f"{entry.stem}.pc")
+            skin = skin_group_names(model, mesh, template_skin_bases(carid, variant))
+            return token, entry, model, mesh, skin
+
+        self._jobs.submit("config_load", job)
+
+    def _on_config_loaded(self, result, error: str):
+        if error or result is None:
+            self._on_load_failed(self._load_token, error or "no result")
+            return
+        token, entry, model, mesh, skin = result
+        if token != self._load_token:
+            return
+        self._config_model = model
+        self._config_skin = skin
+        files = {g.source for g in model.groups if g.active and g.source} or {""}
+        self._config_summary = _t(
+            "uv_exporter.config_summary",
+            "{groups} meshes from {files} model file(s) · {skin} take the skin",
+            groups=len(mesh.groups), files=len(files), skin=len(skin))
+        self._update_config_info()
+        self._on_load_success(token, mesh)
+
+    def _select_skin_groups(self, announce: bool = True):
+        if self.current_mesh is None or self._config_model is None:
+            return
+        skin = skin_group_names(self._config_model, self.current_mesh,
+                                template_skin_bases(self._carid or "", self._variant))
+        self._config_skin = skin
+        not_skin = _t("uv_exporter.not_skin_reason",
+                      "Does not take the skin in the game (not a skin-template material, "
+                      "or no UV set for the skin)")
+        reasons = {g.name: not_skin for g in self.current_mesh.groups if g.name not in skin}
+        self.group_list.set_checked_with_reasons(skin, reasons)
+        if announce:
+            self.status_label.setText(_t(
+                "uv_exporter.skin_checked", "Checked {count} mesh(es) that take the skin.",
+                count=len(skin)))
+
     def load_for_car(self, carid: str, display_name: str | None = None, variant: str = ""):
         self._variant = variant or ""
         name = display_name or state.get_vehicle_name(carid)
+        if carid != self._carid:
+            self._configs, self._configs_car, self._config_entry = [], None, None
+            self._config_images = {}
+            self._fill_configs()
         self._carid = carid
         self.car_label.setText(f"{name}  ({carid})")
         self.car_label.show()
@@ -703,6 +1065,17 @@ class UVExporterTab(QWidget):
             self.model_combo.setItemData(self.model_combo.count() - 1, s.label, Qt.ToolTipRole)
         self.model_combo.blockSignals(False)
         self.model_combo.setVisible(len(sources) > 1)
+
+        if self._configs_mode():
+            self._clear_loaded_state()
+            self._apply_mode_ui()
+            if self._configs_car != self._configs_key():
+                self._submit_configs_job()
+            else:
+                entry = self._config_entry or self._initial_config()
+                if entry is not None:
+                    self._start_config_load(entry)
+            return
 
         if not sources:
             self._clear_loaded_state()
@@ -740,14 +1113,14 @@ class UVExporterTab(QWidget):
         self.current_mesh = None
         self.current_path = None
         self._current_source = None
+        self._config_model = None
+        self._config_summary = ""
         self.load_progress.hide()
         self.group_list.populate([])
         self.uv_channel_row.setVisible(False)
         self.warnings_box.hide()
         self.preview_label.clear()
-        self.preview_label.setText(
-            _t("uv_exporter.preview_empty", "Load a model to preview its UV layout")
-        )
+        self.preview_label.setText(self._empty_preview_text())
         self.save_selection_btn.setEnabled(False)
         self.clear_selection_btn.setEnabled(False)
         self.load_beamng_parts_btn.setEnabled(False)
@@ -761,12 +1134,14 @@ class UVExporterTab(QWidget):
 
     def _on_file_chosen(self, path: str):
         if not path.lower().endswith(".dae"):
-            QMessageBox.warning(
+            showwarning(
                 self,
                 _t("uv_exporter.unsupported", "Unsupported file"),
                 _t("uv_exporter.only_dae", "Only .dae (COLLADA) files are supported."),
+                COLORS,
             )
             return
+        self._set_mode("legacy")
         self._carid = None
         self._variant = ""
         self._sources = []
@@ -778,30 +1153,30 @@ class UVExporterTab(QWidget):
     def _on_locate_mod_clicked(self):
         if not self._carid:
             return
-        box = QMessageBox(self)
-        box.setWindowTitle(_t("uv_exporter.locate_title", "Locate mod"))
-        box.setText(_t("uv_exporter.locate_question", "What is the mod?"))
-        b_folder = box.addButton(_t("uv_exporter.locate_folder", "Folder"), QMessageBox.AcceptRole)
-        b_zip = box.addButton(_t("uv_exporter.locate_zip", "ZIP"), QMessageBox.AcceptRole)
-        b_dae = box.addButton(_t("uv_exporter.locate_dae", ".dae file"), QMessageBox.AcceptRole)
-        box.addButton(QMessageBox.Cancel)
-        box.exec()
-        clicked = box.clickedButton()
-        if clicked is b_folder:
+        clicked = ask_choice(
+            self,
+            _t("uv_exporter.locate_title", "Locate mod"),
+            _t("uv_exporter.locate_question", "What is the mod?"),
+            [("folder", _t("uv_exporter.locate_folder", "Folder")),
+             ("zip", _t("uv_exporter.locate_zip", "ZIP")),
+             ("dae", _t("uv_exporter.locate_dae", ".dae file"))],
+        )
+        if clicked == "folder":
             path = QFileDialog.getExistingDirectory(self, _t("uv_exporter.select_mod_folder", "Select mod folder"))
-        elif clicked is b_zip:
+        elif clicked == "zip":
             path, _ = QFileDialog.getOpenFileName(self, _t("uv_exporter.select_mod_zip", "Select mod ZIP"), "", "ZIP (*.zip);;All files (*)")
-        elif clicked is b_dae:
+        elif clicked == "dae":
             path, _ = QFileDialog.getOpenFileName(self, _t("uv_exporter.select_dae", "Select .dae"), "", "COLLADA (*.dae)")
         else:
             return
         if not path:
             return
         if not mod_locations.probe(self._carid, path):
-            QMessageBox.warning(
+            showwarning(
                 self,
                 _t("uv_exporter.locate_title", "Locate mod"),
                 _t("uv_exporter.no_dae_at_location", "No .dae file found at that location."),
+                COLORS,
             )
             return
         mod_locations.register(self._carid, path)
@@ -819,7 +1194,8 @@ class UVExporterTab(QWidget):
             else:
                 path = source
         except (ValueError, OSError, zipfile.BadZipFile, KeyError) as e:
-            QMessageBox.critical(self, _t("uv_exporter.load_failed_title", "Couldn't load model"), str(e))
+            from core.user_errors import describe as _describe
+            showerror(self, _t("uv_exporter.load_failed_title", "Couldn't load model"), _describe(e), COLORS)
             return
 
         self._current_source = source
@@ -880,18 +1256,23 @@ class UVExporterTab(QWidget):
         self._update_uv_channel_combo(mesh)
 
         applied_saved = False
-        if not was_switch and self.auto_apply_selection_check.isChecked() and self.current_path:
+        if (not was_switch and self._remembers_selection()
+                and self.auto_apply_selection_check.isChecked()):
             saved = load_selection(self.current_path)
             if saved:
                 self._apply_saved_selection(saved, group_infos)
                 applied_saved = True
 
-        if self.current_path is not None:
+        if not was_switch and not applied_saved and self._config_model is not None:
+            self._select_skin_groups(announce=False)
+
+        if self._remembers_selection():
             has_saved = load_selection(self.current_path) is not None
             self.save_selection_btn.setEnabled(True)
             self.clear_selection_btn.setEnabled(has_saved)
             if applied_saved:
-                self.selection_status_label.setText("✓ Applied saved selection for this file.")
+                self.selection_status_label.setText(
+                    _t("uv_exporter.applied_saved", "✓ Applied saved selection for this file."))
                 self.selection_status_label.show()
             else:
                 self.selection_status_label.hide()
@@ -904,6 +1285,7 @@ class UVExporterTab(QWidget):
 
         self._update_export_enabled()
         self._refresh_preview()
+        self._preview_timer.start()
 
     def _on_load_failed(self, token: int, message: str):
         if token != self._load_token:
@@ -926,11 +1308,12 @@ class UVExporterTab(QWidget):
             _t("uv_exporter.switch_failed_status", "Failed to switch UV channel.") if was_switch
             else _t("uv_exporter.load_failed_status", "Failed to load model.")
         )
-        QMessageBox.critical(
+        showerror(
             self,
             _t("uv_exporter.switch_failed_title", "Couldn't switch UV channel") if was_switch
             else _t("uv_exporter.load_failed_title", "Couldn't load model"),
             message,
+            COLORS,
         )
 
     def _update_uv_channel_combo(self, mesh: UVMesh):
@@ -948,6 +1331,16 @@ class UVExporterTab(QWidget):
             return
         selected = self.uv_channel_combo.currentData()
         if selected == self.current_mesh.active_uv_set:
+            return
+        if self._config_model is not None:
+            try:
+                mesh = preview_to_uvmesh(self._config_model, int(selected),
+                                         self.current_mesh.source_path)
+            except MeshParseError as e:
+                self._on_load_failed(self._load_token, str(e))
+                return
+            self._reloading_for_channel_switch = True
+            self._on_load_success(self._load_token, mesh)
             return
         self._start_load(self._current_source, uv_channel=selected, channel_switch=True)
 
@@ -1006,13 +1399,14 @@ class UVExporterTab(QWidget):
         }
 
     def _on_save_selection_clicked(self):
-        if self.current_path is None:
+        if not self._remembers_selection():
             return
         save_selection(self.current_path, self._capture_current_selection())
         self.clear_selection_btn.setEnabled(True)
+        name = (self._config_entry.name if self._config_model is not None and self._config_entry
+                else os.path.basename(self.current_path))
         self.selection_status_label.setText(
-            f"✓ Saved selection for {os.path.basename(self.current_path)}."
-        )
+            _t("uv_exporter.saved_selection_for", "✓ Saved selection for {name}.", name=name))
         self.selection_status_label.show()
 
     def _on_clear_selection_clicked(self):
@@ -1060,20 +1454,21 @@ class UVExporterTab(QWidget):
                 return
             model_id, mesh_names, part_count = read_part_export(selected_path)[:3]
         except (OSError, ValueError, json.JSONDecodeError) as e:
-            QMessageBox.warning(
-                self, _t("uv_exporter.parts_load_failed", "Could not load BeamNG parts"), str(e)
+            from core.user_errors import describe as _describe
+            showwarning(
+                self, _t("uv_exporter.parts_load_failed", "Could not load BeamNG parts"), _describe(e), COLORS
             )
             return
 
         if self._carid and model_id and model_id.casefold() != self._carid.casefold():
-            answer = QMessageBox.question(
+            if not askyesno(
                 self, _t("uv_exporter.model_mismatch_title", "Vehicle model does not match"),
                 _t("uv_exporter.model_mismatch",
                    "The export is for '{model}', but this is '{carid}'. "
                    "Try matching the mesh names anyway?",
                    model=model_id, carid=self._carid),
-            )
-            if answer != QMessageBox.Yes:
+                COLORS,
+            ):
                 return
 
         wanted = {n.casefold() for n in mesh_names}
@@ -1085,12 +1480,13 @@ class UVExporterTab(QWidget):
                 matched.add(g.name)
                 matched_nodes |= hits
         if not matched:
-            QMessageBox.information(
+            showinfo(
                 self, _t("uv_exporter.no_match_title", "No matching groups"),
                 _t("uv_exporter.no_match",
                    "No mesh name from {file} matches a group of this model. "
                    "Check the selected model.",
                    file=os.path.basename(selected_path)),
+                COLORS,
             )
             return
         verdicts, _conflicts = auto_select_groups(self.current_mesh, skip_area_outlier=True)
@@ -1098,12 +1494,13 @@ class UVExporterTab(QWidget):
         reasons = {v.name: v.reason for v in verdicts if not v.include and v.name in matched}
         chosen = matched & exterior
         if not chosen:
-            QMessageBox.information(
+            showinfo(
                 self, _t("uv_exporter.no_exterior_title", "No exterior parts"),
                 _t("uv_exporter.no_exterior",
                    "{count} group(s) matched {file}, but none of them "
                    "is an exterior body part with usable UVs.",
                    count=len(matched), file=os.path.basename(selected_path)),
+                COLORS,
             )
             return
         self.group_list.set_checked_with_reasons(chosen, reasons)
@@ -1120,6 +1517,9 @@ class UVExporterTab(QWidget):
 
     def _on_auto_select_clicked(self):
         if self.current_mesh is None:
+            return
+        if self._config_model is not None:
+            self._select_skin_groups()
             return
         verdicts, conflicts = auto_select_groups(self.current_mesh)
         included = {v.name for v in verdicts if v.include}
@@ -1253,6 +1653,8 @@ class UVExporterTab(QWidget):
         w = self.width_combo.currentData()
         h = self.height_combo.currentData()
         stem = self._carid or os.path.splitext(os.path.basename(self.current_path or "template"))[0]
+        if self._config_model is not None and self._config_entry is not None:
+            stem = f"{self._config_entry.carid}_{self._config_entry.stem}"
         default_name = f"{stem}_uv_{w}x{h}.png"
         out_path, _ = QFileDialog.getSaveFileName(
             self, _t("uv_exporter.export_dialog_title", "Export UV Template"), default_name, "PNG image (*.png)"
@@ -1276,7 +1678,7 @@ class UVExporterTab(QWidget):
         self._render_worker = None
         self._update_export_enabled()
         self.status_label.setText(_t("uv_exporter.saved_to", "Saved to {path}", path=out_path))
-        if self.current_path is not None:
+        if self._remembers_selection():
             save_selection(self.current_path, self._capture_current_selection())
             self.clear_selection_btn.setEnabled(True)
         self._notify(_t("uv_exporter.exported", "UV template saved"), "success", 3000)
@@ -1286,4 +1688,4 @@ class UVExporterTab(QWidget):
         self._render_worker = None
         self._update_export_enabled()
         self.status_label.setText(_t("uv_exporter.export_failed_status", "Export failed."))
-        QMessageBox.critical(self, _t("uv_exporter.export_failed_title", "Export failed"), message)
+        showerror(self, _t("uv_exporter.export_failed_title", "Export failed"), message, COLORS)

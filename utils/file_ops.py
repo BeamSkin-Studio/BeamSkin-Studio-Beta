@@ -169,13 +169,15 @@ def remove_vehicle_from_json(carid):
         print(f"[WARNING] Vehicle {carid} not found in JSON")
         return False
 
-def add_variant_to_json(carid: str, suffix_lower: str) -> bool:
+def add_variant_to_json(carid: str, suffix_lower: str, extra: dict | None = None) -> bool:
     if is_rebadge_suffix(carid, suffix_lower):
         print(f"[ERROR] '{carid}+{suffix_lower}' is a built-in rebadge — refusing to register it as custom")
         raise ValueError(f"'{carid}+{suffix_lower}' is a built-in vehicle and cannot be re-registered")
     key = f"{carid}__{suffix_lower}"
     raw = _load_raw_json()
-    raw.setdefault("__variants__", {})[key] = {"carid": carid, "suffix": suffix_lower}
+    entry = {"carid": carid, "suffix": suffix_lower}
+    entry.update({k: v for k, v in (extra or {}).items() if v not in (None, "")})
+    raw.setdefault("__variants__", {})[key] = entry
     os.makedirs(get_vehicles_dir(), exist_ok=True)
     with open(_added_vehicles_json_path(), 'w', encoding='utf-8') as f:
         json.dump(raw, f, indent=2)
@@ -321,12 +323,32 @@ def _collapse_stages_to_two(stages, variant, prefix, template_by_prefix, templat
 
 
 def _finalize_skin_layer(stage1, identifying_fields, carid):
+    paint_driven = bool(stage1.get("instanceDiffuse"))
+    own_roughness = stage1.get("roughnessFactor")
     for field in _STRIP_FROM_SKIN_LAYER:
         stage1.pop(field, None)
     for field in identifying_fields:
         if field != "baseColorMap":
             stage1.pop(field, None)
     stage1["baseColorMap"] = f"vehicles/{carid}/SKINNAME/{carid}_skin_SKINNAME.dds"
+    if paint_driven:
+        _give_skin_layer_gloss(stage1)
+    elif own_roughness is not None and not stage1.get("roughnessMap"):
+        stage1["roughnessFactor"] = own_roughness
+    return stage1
+
+
+_SKIN_LAYER_METALLIC = 0
+_SKIN_LAYER_ROUGHNESS = 0.15
+_SKIN_LAYER_CLEAR_COAT_ROUGHNESS = 0.05
+
+
+def _give_skin_layer_gloss(stage1):
+    stage1["metallicFactor"] = _SKIN_LAYER_METALLIC
+    if stage1.get("roughnessFactor") is None and not stage1.get("roughnessMap"):
+        stage1["roughnessFactor"] = _SKIN_LAYER_ROUGHNESS
+    if stage1.get("clearCoatFactor") and stage1.get("clearCoatRoughnessFactor") is None:
+        stage1["clearCoatRoughnessFactor"] = _SKIN_LAYER_CLEAR_COAT_ROUGHNESS
     return stage1
 
 
@@ -480,10 +502,36 @@ def edit_material_json(source_json_path, target_folder, carid):
         traceback.print_exc()
         raise
 
+def _source_skin_slot(source_jbeam_path):
+    try:
+        from core.window_parts import parse_sjson
+        with open(source_jbeam_path, "r", encoding="utf-8", errors="replace") as f:
+            data = parse_sjson(f.read())
+    except Exception as e:
+        print(f"[DEBUG] _source_skin_slot: cannot parse {source_jbeam_path!r}: {e}")
+        return "paint_design", ""
+    counts = {}
+    for part in (data.values() if isinstance(data, dict) else ()):
+        if not isinstance(part, dict) or not (part.get("globalSkin") or part.get("skinName")):
+            continue
+        slot = part.get("slotType")
+        if not isinstance(slot, str) or not re.fullmatch(r"[A-Za-z0-9_]+", slot):
+            continue
+        skin_type = part.get("skinType")
+        skin_type = skin_type if isinstance(skin_type, str) and re.fullmatch(r"[A-Za-z0-9_]+", skin_type) else ""
+        counts[(slot, skin_type)] = counts.get((slot, skin_type), 0) + 1
+    if not counts:
+        return "paint_design", ""
+    return max(counts.items(), key=lambda kv: (kv[1], kv[0][0] == "paint_design"))[0]
+
+
 def edit_jbeam_material(source_jbeam_path, target_folder, carid):
     try:
         output_name = os.path.basename(source_jbeam_path)
         target_path = os.path.join(target_folder, output_name)
+
+        slot_type, skin_type = _source_skin_slot(source_jbeam_path)
+        skin_type_line = f'\n        "skinType" : "{skin_type}",' if skin_type else ""
 
         template = f'''{{
     "{carid}_skin_SKINNAME": {{
@@ -492,7 +540,7 @@ def edit_jbeam_material(source_jbeam_path, target_folder, carid):
             "name":"SKIN NAME",
             "value":200
         }},
-        "slotType" : "paint_design",
+        "slotType" : "{slot_type}",{skin_type_line}
         "globalSkin" : "SKINNAME"
     }}
 }}'''

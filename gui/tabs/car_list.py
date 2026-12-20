@@ -15,6 +15,11 @@ from PySide6.QtWidgets import (
 
 from gui.theme import COLORS, font
 from gui.state import state
+from gui.components.dialog_kit import (
+    DialogShell, accent_button, body_label, checkbox_qss, make_checkbox, make_panel, make_scroll,
+    muted, outline_button,
+)
+from core.user_errors import describe as describe_error, describe_text as describe_error_text
 
 try:
     from core.localization import t
@@ -118,20 +123,24 @@ def _get_local_uv_map_paths(carid: str) -> List[str]:
     return results
 
 
-def _get_default_image(carid: str) -> str | None:
-    for base in (_images_dir(), _BUNDLED_IMAGES_DIR):
+def _preview_pictures(carid: str) -> List[Tuple[str, str]]:
+    found: dict = {}
+    for base in (_BUNDLED_IMAGES_DIR, _images_dir()):
         vehicle_dir = os.path.join(base, carid)
         if not os.path.isdir(vehicle_dir):
             continue
-        candidates = [
-            fn for fn in sorted(os.listdir(vehicle_dir))
-            if fn.lower().endswith((".jpg", ".jpeg", ".png")) and not _is_uv_map_file(fn)
-        ]
-        if not candidates:
-            continue
-        preferred = next((f for f in candidates if os.path.splitext(f)[0].lower() == "default"), None)
-        return os.path.join(vehicle_dir, preferred or candidates[0])
-    return None
+        for fn in os.listdir(vehicle_dir):
+            if fn.lower().endswith((".jpg", ".jpeg", ".png")) and not _is_uv_map_file(fn):
+                found[os.path.splitext(fn)[0].lower()] = (fn, os.path.join(vehicle_dir, fn))
+    return sorted(found.values(), key=lambda e: e[0].lower())
+
+
+def _get_default_image(carid: str) -> str | None:
+    pictures = _preview_pictures(carid)
+    if not pictures:
+        return None
+    preferred = next((p for fn, p in pictures if os.path.splitext(fn)[0].lower() == "default"), None)
+    return preferred or pictures[0][1]
 
 
 def _get_variant_images(carid: str) -> List[Tuple[str, str]]:
@@ -142,17 +151,8 @@ def _get_variant_images(carid: str) -> List[Tuple[str, str]]:
         print(f"[WARNING] _get_variant_images: {type(_exc).__name__}: {_exc}")
         rebadge_suffixes = set()
 
-    vehicle_dir = os.path.join(_images_dir(), carid)
-    if not os.path.isdir(vehicle_dir):
-        vehicle_dir = os.path.join(_BUNDLED_IMAGES_DIR, carid)
-        if not os.path.isdir(vehicle_dir):
-            return []
     entries: List[Tuple[str, str]] = []
-    for fn in sorted(os.listdir(vehicle_dir)):
-        if not fn.lower().endswith((".jpg", ".jpeg", ".png")):
-            continue
-        if _is_uv_map_file(fn):
-            continue
+    for fn, path in _preview_pictures(carid):
         stem = os.path.splitext(fn)[0]
         stem_l = stem.lower()
         if any(stem_l == suf or stem_l.endswith(f"_{suf}") for suf in rebadge_suffixes):
@@ -162,127 +162,104 @@ def _get_variant_images(carid: str) -> List[Tuple[str, str]]:
         else:
             base = stem[7:].lstrip("_") if stem_l.startswith("default") and len(stem) > 7 else stem
             label = base.replace("_", " ").title() or "Default"
-        entries.append((label, os.path.join(vehicle_dir, fn)))
+        entries.append((label, path))
     entries.sort(key=lambda x: (x[0] != "Default", x[0].lower()))
     return entries
 
 
 def _get_rebadge_images(carid: str, suffix: str) -> List[Tuple[str, str]]:
-    vehicle_dir = os.path.join(_images_dir(), carid)
-    if not os.path.isdir(vehicle_dir):
-        vehicle_dir = os.path.join(_BUNDLED_IMAGES_DIR, carid)
-        if not os.path.isdir(vehicle_dir):
-            return []
     suf_l = suffix.lower()
     candidates = [f"{suf_l}", f"default_{suf_l}", f"default{suf_l}"]
-    for fn in sorted(os.listdir(vehicle_dir)):
-        if not fn.lower().endswith((".jpg", ".jpeg", ".png")):
-            continue
-        stem_l = os.path.splitext(fn)[0].lower()
-        if stem_l in candidates:
-            return [("Default", os.path.join(vehicle_dir, fn))]
+    for fn, path in _preview_pictures(carid):
+        if os.path.splitext(fn)[0].lower() in candidates:
+            return [("Default", path)]
     return []
 
 
-class _UVSelectDialog(QDialog):
+class _UVSelectDialog(DialogShell):
+
     def __init__(
         self,
         parent: QWidget,
         carid: str,
         found_files: List[Tuple[str, str]],
     ):
-        super().__init__(parent)
-        self.setWindowTitle(t("car_list.select_uv_title"))
-        self.setMinimumSize(600, 400)
-        self.setModal(True)
-        self.setStyleSheet(f"background:{COLORS['app_bg']};")
+        title = t("car_list.select_uv_title")
+        super().__init__(parent, title, 540, subtitle=carid)
+        self.setWindowTitle(title)
 
         self.selected_files: List[Tuple[str, str]] = []
         self._checkboxes: dict = {}
 
-        layout = QVBoxLayout(self)
-        layout.setContentsMargins(20, 20, 20, 20)
-        layout.setSpacing(12)
+        self.body.addWidget(body_label(t("car_list.select_uv_prompt"), secondary=True, size=12))
 
-        title = QLabel(
-            f"Multiple UV maps found for <b>{carid}</b><br>"
-            + t("car_list.select_uv_prompt")
-        )
-        title.setFont(font(13, "bold"))
-        title.setWordWrap(True)
-        title.setStyleSheet(f"color:{COLORS['text']};background:transparent;border:none;")
-        layout.addWidget(title)
-
-        scroll = QScrollArea()
-        scroll.setWidgetResizable(True)
-        scroll.setStyleSheet(
-            "QScrollArea{background:transparent;border:none;}"
-            "QScrollArea>QWidget>QWidget{background:transparent;}"
-        )
-        inner = QWidget()
-        inner.setStyleSheet("background:transparent;")
-        inner_col = QVBoxLayout(inner)
-        inner_col.setContentsMargins(8, 8, 8, 8)
-        inner_col.setSpacing(6)
-
-        main_zip = found_files[0][1] if found_files else ""
-        for file_path, source_zip in found_files:
-            filename = os.path.basename(file_path)
-            source_name = os.path.basename(source_zip)
-            display = (
-                f"{filename} (from {source_name})"
-                if source_zip != main_zip else filename
-            )
-            cb = QCheckBox(display)
+        rows = QWidget()
+        col = QVBoxLayout(rows)
+        col.setContentsMargins(14, 10, 14, 10)
+        col.setSpacing(10)
+        main_source = found_files[0][1] if found_files else ""
+        for file_path, source in found_files:
+            row = QHBoxLayout()
+            row.setSpacing(10)
+            cb = make_checkbox(os.path.basename(file_path))
             cb.setFont(font(12))
-            cb.setStyleSheet(f"color:{COLORS['text']};background:transparent;border:none;")
-            inner_col.addWidget(cb)
-            self._checkboxes[(file_path, source_zip)] = cb
+            cb.setStyleSheet(checkbox_qss() + f"QCheckBox {{ color:{COLORS['text']}; }}")
+            cb.setToolTip(file_path)
+            cb.toggled.connect(self._sync)
+            row.addWidget(cb, 1)
+            if source and source not in (file_path, main_source):
+                src = QLabel(os.path.basename(source))
+                src.setFont(font(10))
+                src.setToolTip(source)
+                src.setStyleSheet(f"color:{muted()};background:transparent;border:none;")
+                row.addWidget(src)
+            col.addLayout(row)
+            self._checkboxes[(file_path, source)] = cb
+        col.addStretch()
 
-        inner_col.addStretch()
-        scroll.setWidget(inner)
-        layout.addWidget(scroll, 1)
+        panel, panel_lay = make_panel("uvPickList", margins=(0, 4, 0, 4), spacing=0)
+        scroll = make_scroll(rows)
+        scroll.setMaximumHeight(320)
+        panel_lay.addWidget(scroll)
+        self.body.addWidget(panel)
 
-        btn_row = QHBoxLayout()
-        btn_row.setSpacing(8)
-        btn_row.addWidget(self._mk_btn(t("car_list.select_all"),   self._select_all))
-        btn_row.addWidget(self._mk_btn(t("car_list.deselect_all"), self._deselect_all))
-        btn_row.addStretch()
-        btn_row.addWidget(self._mk_btn(t("dialog.cancel"), self.reject, "danger"))
-        btn_row.addWidget(self._mk_btn(t("dialog.ok"),     self._on_ok, "primary"))
-        layout.addLayout(btn_row)
+        self._toggle_btn = outline_button(t("car_list.select_all"), height=38, font_size=12, bold=False)
+        self._toggle_btn.clicked.connect(self._toggle_all)
+        cancel_btn = outline_button(t("dialog.cancel"), height=38, font_size=12)
+        cancel_btn.clicked.connect(self.reject)
+        self._ok_btn = accent_button(t("dialog.ok"), height=38, font_size=12)
+        self._ok_btn.setMinimumWidth(90)
+        self._ok_btn.clicked.connect(self._on_ok)
+        self.footer.addWidget(self._toggle_btn)
+        self.footer.addStretch(1)
+        self.footer.addWidget(cancel_btn)
+        self.footer.addWidget(self._ok_btn)
+        self.add_footer()
+        self._sync()
+        first = next(iter(self._checkboxes.values()), None)
+        if first is not None:
+            first.setFocus()
 
-    def _mk_btn(self, text: str, cmd, style: str = "secondary") -> QPushButton:
-        btn = QPushButton(text)
-        btn.setFont(font(12, "bold"))
-        btn.setFixedHeight(36)
-        btn.setCursor(Qt.PointingHandCursor)
-        if style == "primary":
-            bg, bgh, tc = COLORS["accent"], COLORS["accent_hover"], COLORS["accent_text"]
-        elif style == "danger":
-            bg  = COLORS.get("error", "#e74c3c")
-            bgh = COLORS.get("error_hover", "#c0392b")
-            tc  = "white"
-        else:
-            bg, bgh, tc = COLORS["card_bg"], COLORS["card_hover"], COLORS["text"]
-        btn.setStyleSheet(f"""
-            QPushButton {{
-                background:{bg};color:{tc};
-                border-radius:8px;border:1px solid {COLORS['border']};
-                padding:4px 16px;
-            }}
-            QPushButton:hover {{ background:{bgh}; }}
-        """)
-        btn.clicked.connect(cmd)
-        return btn
+    def _all_checked(self) -> bool:
+        return bool(self._checkboxes) and all(cb.isChecked() for cb in self._checkboxes.values())
+
+    def _sync(self, *_):
+        self._ok_btn.setEnabled(any(cb.isChecked() for cb in self._checkboxes.values()))
+        self._toggle_btn.setText(
+            t("car_list.deselect_all") if self._all_checked() else t("car_list.select_all"))
+
+    def _toggle_all(self):
+        self._set_all(not self._all_checked())
+
+    def _set_all(self, checked: bool):
+        for cb in self._checkboxes.values():
+            cb.setChecked(checked)
 
     def _select_all(self):
-        for cb in self._checkboxes.values():
-            cb.setChecked(True)
+        self._set_all(True)
 
     def _deselect_all(self):
-        for cb in self._checkboxes.values():
-            cb.setChecked(False)
+        self._set_all(False)
 
     def _on_ok(self):
         self.selected_files = [
@@ -1151,7 +1128,7 @@ class CarListTab(QWidget):
         mw = self.window()
         tab = getattr(mw, "tabs", {}).get("uv_exporter")
         if tab is None or not hasattr(tab, "load_for_car"):
-            self._notify("UV Exporter tab is not available.", "error", 4000)
+            self._notify(t("car_list.uv_exporter_unavailable"), "error", 4000)
             return
         topbar = getattr(mw, "topbar", None)
         if topbar is not None:
@@ -1198,7 +1175,7 @@ class CarListTab(QWidget):
                 self._notify(t("car_list.uv_extracted"), "success", 3000)
             except Exception as e:
                 print(f"[WARNING] _save_uv_files_local: {type(e).__name__}: {e}")
-                self._notify(t('car_list.failed_save_uv', error=e), 'error', 4000)
+                self._notify(t('car_list.failed_save_uv', error=describe_error(e)), 'error', 4000)
         else:
             dest_folder = QFileDialog.getExistingDirectory(
                 self, t("car_list.save_uv_folder")
@@ -1254,7 +1231,7 @@ class CarListTab(QWidget):
             return
         except Exception as e:
             print(f"[WARNING] _get_uv_map: {type(e).__name__}: {e}")
-            self._notify(t('car_list.failed_search_zip', error=e), 'error', 4000)
+            self._notify(t('car_list.failed_search_zip', carid=carid, error=describe_error(e)), 'error', 4000)
             import traceback
             traceback.print_exc()
             return
@@ -1350,7 +1327,7 @@ class CarListTab(QWidget):
                 print(f"[DEBUG] UV Map extracted: {file_path} → {dest}")
             except Exception as e:
                 print(f"[WARNING] _save_uv_files: {type(e).__name__}: {e}")
-                self._notify(t('car_list.failed_save_uv', error=e), 'error', 4000)
+                self._notify(t('car_list.failed_save_uv', error=describe_error(e)), 'error', 4000)
         else:
             dest_folder = QFileDialog.getExistingDirectory(
                 self, t("car_list.save_uv_folder")

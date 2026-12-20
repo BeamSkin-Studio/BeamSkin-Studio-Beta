@@ -1,11 +1,14 @@
 from __future__ import annotations
 
+import os
 import xml.etree.ElementTree as ET
 from dataclasses import dataclass, field, replace
 
 import numpy as np
 
 from .jbeam_reader import FlexbodyPlacement
+
+_DEBUG_DUMP = os.environ.get("BEAMSKIN_PLACEMENT_DEBUG", "0").strip() not in ("", "0")
 
 
 @dataclass
@@ -22,6 +25,23 @@ class PreviewGroup:
     source: str = ""
     part: str = ""
     active: bool = True
+    node_offset: tuple = (0.0, 0.0, 0.0)
+    parent_offset: tuple = (0.0, 0.0, 0.0)
+    node_rotation: tuple = ()
+
+
+def _node_rotation(lin: np.ndarray, axis_fix: np.ndarray) -> tuple:
+    try:
+        u, _, vt = np.linalg.svd(np.asarray(lin, dtype=np.float64))
+    except np.linalg.LinAlgError:
+        return ()
+    rotation = u @ vt
+    if np.linalg.det(rotation) < 0:
+        return ()
+    rotation = axis_fix @ rotation @ axis_fix.T
+    if np.abs(rotation - np.eye(3)).max() < 1e-6:
+        return ()
+    return tuple(float(v) for v in rotation.reshape(-1))
 
 
 @dataclass
@@ -34,23 +54,99 @@ class PreviewModel:
     uv_set_count: int = 1
     skin_materials: frozenset[str] | None = None
     variant_skin_materials: frozenset[str] = frozenset()
+    template_skin_bases: frozenset[str] | None = None
     material_defs: dict = field(default_factory=dict)
     material_vfs: object = None
+    assembly_summary: str = ""
+    paints: tuple = ()
+    plate_text: str = ""
+    colors: np.ndarray | None = None
 
     @property
     def triangle_count(self) -> int:
         return int(self.vertices.shape[0] // 3)
 
 
+from .jbeam_reader import GAME_FORMULA as _GAME_FORMULA
+
+
 class DaeParseError(Exception):
     pass
+
+
+def _placement_is_local_asset(vertices: np.ndarray) -> bool:
+    positions = vertices[:, :3]
+    lower = positions.min(axis=0)
+    upper = positions.max(axis=0)
+    center = (lower + upper) * 0.5
+    center_distance = float(np.linalg.norm(center))
+    origin_inside = bool(np.all(lower <= 0.0) and np.all(upper >= 0.0))
+    extent = float(np.linalg.norm(upper - lower))
+    return center_distance <= 0.25 or (
+        origin_inside and center_distance <= 0.75 and extent <= 1.5
+    )
+
+
+def _placement_key(placement) -> tuple:
+    return (
+        tuple(round(float(v), 4) for v in placement.position),
+        tuple(round(float(v), 3) for v in placement.rotation),
+    )
+
+
+def _prop_is_local_asset(source_center, placements, axis, local_keys=frozenset()) -> bool:
+    if not any(_placement_key(p) in local_keys for p in placements):
+        return False
+    origin_distance = float(np.linalg.norm(source_center))
+    if origin_distance > 0.75:
+        return False
+    targets = [axis @ np.asarray(p.position, dtype=np.float64) for p in placements]
+    return all(
+        float(np.linalg.norm(source_center - target)) > 2.0 * origin_distance
+        for target in targets
+    )
+
+
+def _lateral_hub_anchor(group: PreviewGroup, placements: tuple[FlexbodyPlacement, ...]):
+    folded = group.node.casefold()
+    if len(placements) != 1 or not (
+        folded.startswith("wheelhub_") or "_hub_" in folded
+    ):
+        return None
+    placement = placements[0]
+    if len(set(placement.anchor_groups)) > 1:
+        return None
+    if abs(placement.position[0]) < 1e-6:
+        return None
+    return placement.position[0]
+
+
+def _is_wheel_anchored_attachment(
+    group: PreviewGroup,
+    placements: tuple[FlexbodyPlacement, ...],
+) -> bool:
+    if any(
+        placement.position_from_anchor or placement.wheel_anchored
+        for placement in placements
+    ):
+        return True
+    label = " ".join((group.name, group.node, group.part)).casefold()
+    if any(token in label for token in ("tire", "tyre", "rim", "hubcap")):
+        return True
+    return bool(placements) and all(
+        placement.node_transform_only for placement in placements
+    ) and any(
+        token in label for token in ("caliper", "disc", "rotor")
+    )
 
 
 def apply_flexbody_placements(
     model: PreviewModel,
     placements: dict[str, tuple[FlexbodyPlacement, ...]],
+    wheel_group_positions: dict[str, tuple[float, float, float]] | None = None,
+    flex_meshes=frozenset(),
 ) -> None:
-    if not placements:
+    if not placements and not (_GAME_FORMULA and flex_meshes):
         return
 
     axis = np.array([
@@ -58,15 +154,31 @@ def apply_flexbody_placements(
         [0.0, 0.0, 1.0],
         [0.0, -1.0, 0.0],
     ])
+    wheel_centers = [
+        axis @ np.asarray(position, dtype=np.float64)
+        for position in (wheel_group_positions or {}).values()
+    ]
     new_groups: list[PreviewGroup] = []
     blocks: list[np.ndarray] = []
     matched: set[str] = set()
     cursor = 0
+    local_prop_keys = {
+        _placement_key(p)
+        for group in model.groups
+        for p in placements.get(group.node, ())
+        if p.is_prop and _placement_is_local_asset(
+            model.vertices[group.first:group.first + group.count]
+        )
+    }
 
+    flex_cf = {str(m).casefold() for m in flex_meshes}
     for group in model.groups:
         group_placements = placements.get(group.node)
         if not group_placements:
             block = model.vertices[group.first:group.first + group.count]
+            if _GAME_FORMULA and any(group.node_offset) and group.node.casefold() in flex_cf:
+                block = block.copy()
+                block[:, :3] -= np.asarray(group.node_offset, dtype=block.dtype)
             new_groups.append(replace(group, first=cursor))
             blocks.append(block)
             cursor += block.shape[0]
@@ -74,7 +186,52 @@ def apply_flexbody_placements(
 
         matched.add(group.node)
         original = model.vertices[group.first:group.first + group.count]
-        for placement_index, placement in enumerate(group_placements, start=1):
+        game_flexbody = _GAME_FORMULA and not any(p.is_prop for p in group_placements)
+        node_local = bool(group_placements) and all(p.node_local for p in group_placements)
+        drop_rotation = node_local and all(p.node_local_rotation for p in group_placements)
+        if node_local and (any(group.node_offset) or (drop_rotation and group.node_rotation)):
+            original = original.copy()
+            original[:, :3] -= np.asarray(group.node_offset, dtype=original.dtype)
+            if drop_rotation and group.node_rotation:
+                rotation = np.asarray(group.node_rotation, dtype=np.float64).reshape(3, 3)
+                original[:, :3] = original[:, :3] @ rotation
+                original[:, 3:6] = original[:, 3:6] @ rotation
+        elif _GAME_FORMULA and not game_flexbody and any(group.parent_offset):
+            original = original.copy()
+            original[:, :3] -= np.asarray(group.parent_offset, dtype=original.dtype)
+        if game_flexbody and any(group.node_offset):
+            original = original.copy()
+            original[:, :3] -= np.asarray(group.node_offset, dtype=original.dtype)
+        game_exact = all(p.game_exact for p in group_placements)
+        local_asset = (game_flexbody or game_exact or node_local
+                       or _placement_is_local_asset(original))
+        source_center = (
+            (original[:, :3].min(axis=0) + original[:, :3].max(axis=0)) * 0.5
+        )
+        if not local_asset and any(p.is_prop for p in group_placements):
+            local_asset = _prop_is_local_asset(
+                source_center, group_placements, axis, local_prop_keys
+            )
+        if not local_asset:
+            target_x = _lateral_hub_anchor(group, group_placements)
+            if target_x is not None:
+                block = original.copy()
+                delta_x = target_x - float(source_center[0])
+                block[:, 0] += delta_x
+                if _DEBUG_DUMP:
+                    print(
+                        f"[DEBUG] model preview hub anchor: node='{group.node}' "
+                        f"source_x={source_center[0]:.4f} target_x={target_x:.4f} "
+                        f"delta_x={delta_x:.4f}"
+                    )
+                new_groups.append(replace(group, first=cursor))
+                blocks.append(block)
+                cursor += block.shape[0]
+                continue
+
+        wheel_attachment = _is_wheel_anchored_attachment(group, group_placements)
+        transforms = []
+        for placement in group_placements:
             rx, ry, rz = np.radians(placement.rotation)
             sx, sy, sz = placement.scale
             cx, cy, cz = np.cos([rx, ry, rz])
@@ -94,18 +251,78 @@ def apply_flexbody_placements(
                 [sin_z, cz, 0.0],
                 [0.0, 0.0, 1.0],
             ])
-            linear = axis @ rotate_z @ rotate_y @ rotate_x @ np.diag([sx, sy, sz]) @ axis.T
+            linear = axis @ rotate_y @ rotate_x @ rotate_z @ np.diag([sx, sy, sz]) @ axis.T
             translation = axis @ np.asarray(placement.position, dtype=np.float64)
-            block = original.copy()
-            block[:, :3] = block[:, :3] @ linear.T + translation
+            transforms.append((placement, linear, translation))
+
+        has_authored_transform = any(
+            not placement.position_from_anchor and not placement.node_transform_only
+            for placement, _, _ in transforms
+        )
+        absolute_wheel_targets = (
+            not game_flexbody
+            and bool(wheel_centers)
+            and has_authored_transform
+            and not any(placement.is_prop for placement, _, _ in transforms)
+            and all(
+                min(
+                    float(np.linalg.norm(
+                        linear @ source_center + translation - wheel_center
+                    ))
+                    for wheel_center in wheel_centers
+                ) <= 1.0
+                for _, linear, translation in transforms
+            )
+        )
+        world_space_rows = not local_asset and not absolute_wheel_targets and (
+            not wheel_attachment
+            or all(placement.position_from_anchor for placement, _, _ in transforms)
+        )
+        reference_linear = np.eye(3)
+        reference_translation = np.zeros(3)
+        inverse_reference = np.eye(3)
+        if world_space_rows:
+            reference_index = min(
+                range(len(transforms)),
+                key=lambda index: np.linalg.norm(
+                    transforms[index][2] - source_center
+                ),
+            )
+            _, reference_linear, reference_translation = transforms[reference_index]
             try:
-                normal_matrix = np.linalg.inv(linear).T
+                inverse_reference = np.linalg.inv(reference_linear)
             except np.linalg.LinAlgError:
-                normal_matrix = np.linalg.pinv(linear).T
+                inverse_reference = np.linalg.pinv(reference_linear)
+
+        for placement_index, (placement, linear, translation) in enumerate(
+            transforms, start=1
+        ):
+            block = original.copy()
+            if world_space_rows:
+                applied_linear = linear @ inverse_reference
+                relative_translation = translation - reference_translation
+                block[:, :3] = (
+                    (block[:, :3] - source_center) @ applied_linear.T
+                    + source_center + relative_translation
+                )
+            elif local_asset:
+                applied_linear = linear
+                block[:, :3] = block[:, :3] @ applied_linear.T + translation
+            else:
+                applied_linear = linear
+                block[:, :3] = block[:, :3] @ applied_linear.T + translation
+            try:
+                normal_matrix = np.linalg.inv(applied_linear).T
+            except np.linalg.LinAlgError:
+                normal_matrix = np.linalg.pinv(applied_linear).T
             normals = block[:, 3:6] @ normal_matrix.T
             lengths = np.linalg.norm(normals, axis=1, keepdims=True)
             lengths[lengths == 0] = 1.0
             block[:, 3:6] = normals / lengths
+            if np.linalg.det(applied_linear) < 0 and block.shape[0] % 3 == 0:
+                triangles = block.reshape((-1, 3, block.shape[1]))
+                triangles[:, [1, 2], :] = triangles[:, [2, 1], :]
+                block = triangles.reshape((-1, block.shape[1]))
 
             name = group.name
             if len(group_placements) > 1:
@@ -190,10 +407,12 @@ def _triangulate(vcount: np.ndarray) -> np.ndarray:
 
 
 class _Prim:
-    __slots__ = ("symbol", "pos", "nrm", "uv", "uv_sets", "uv_fallback", "uv0")
+    __slots__ = ("symbol", "pos", "nrm", "uv", "uv_sets", "uv_fallback", "uv0", "uv1", "col")
 
-    def __init__(self, symbol, pos, nrm, uv, uv_sets=1, uv_fallback=False, uv0=None):
+    def __init__(self, symbol, pos, nrm, uv, uv_sets=1, uv_fallback=False, uv0=None, uv1=None, col=None):
+        self.col = col
         self.uv0 = uv0
+        self.uv1 = uv1
         self.symbol = symbol
         self.pos = pos
         self.nrm = nrm
@@ -211,7 +430,7 @@ def _flat_normals(pos: np.ndarray) -> np.ndarray:
     return np.repeat(n, 3, axis=0)
 
 
-def _parse_geometry(geom, uv_set: int, warnings: list[str]) -> list[_Prim]:
+def _parse_geometry(geom, uv_set: int, warnings: list[str], read_colors: bool = False) -> list[_Prim]:
     mesh = _child(geom, "mesh")
     if mesh is None:
         return []
@@ -272,6 +491,7 @@ def _parse_geometry(geom, uv_set: int, warnings: list[str]) -> list[_Prim]:
         pos_src = nrm_src = None
         pos_off = nrm_off = None
         uv_candidates = []
+        col_input = None
         for semantic, source, offset, set_no in inputs:
             if semantic == "VERTEX":
                 vm = vertices_map.get(source, {})
@@ -283,6 +503,8 @@ def _parse_geometry(geom, uv_set: int, warnings: list[str]) -> list[_Prim]:
                 nrm_src, nrm_off = source, offset
             elif semantic == "TEXCOORD":
                 uv_candidates.append((set_no, source, offset))
+            elif semantic == "COLOR" and set_no == 0 and read_colors:
+                col_input = (source, offset)
         if pos_src is None or pos_src not in sources:
             continue
 
@@ -304,6 +526,7 @@ def _parse_geometry(geom, uv_set: int, warnings: list[str]) -> list[_Prim]:
 
         uv = None
         uv0 = None
+        uv1 = None
         if uv_candidates:
             uv_candidates.sort(key=lambda c: c[0])
             _, usrc0, uoff0 = uv_candidates[0]
@@ -312,6 +535,13 @@ def _parse_geometry(geom, uv_set: int, warnings: list[str]) -> list[_Prim]:
                 ui0 = sel[:, uoff0]
                 if ui0.size and ui0.max() < ud0.shape[0] and ui0.min() >= 0:
                     uv0 = ud0[ui0]
+            if len(uv_candidates) > 1:
+                _, usrc1, uoff1 = uv_candidates[1]
+                if usrc1 in sources:
+                    ud1 = sources[usrc1][0][:, :2]
+                    ui1 = sel[:, uoff1]
+                    if ui1.size and ui1.max() < ud1.shape[0] and ui1.min() >= 0:
+                        uv1 = ud1[ui1]
             chosen = next((c for c in uv_candidates if c[0] == uv_set), uv_candidates[min(uv_set, len(uv_candidates) - 1)])
             _, usrc, uoff = chosen
             if usrc in sources:
@@ -320,12 +550,22 @@ def _parse_geometry(geom, uv_set: int, warnings: list[str]) -> list[_Prim]:
                 if ui.size and ui.max() < ud.shape[0] and ui.min() >= 0:
                     uv = ud[ui]
 
+        col = None
+        if col_input is not None and col_input[0] in sources:
+            cd = sources[col_input[0]][0]
+            ci = sel[:, col_input[1]]
+            if cd.shape[1] >= 3 and ci.size and ci.max() < cd.shape[0] and ci.min() >= 0:
+                col = np.ones((ci.shape[0], 4))
+                col[:, :min(4, cd.shape[1])] = cd[ci, :4]
+
         prims.append(
             _Prim(
                 el.get("material") or "", pos, nrm, uv,
                 len(uv_candidates),
                 bool(uv_candidates) and uv_set >= len(uv_candidates),
                 uv0,
+                uv1,
+                col,
             )
         )
     return prims
@@ -368,7 +608,7 @@ def _node_matrix(node) -> np.ndarray:
     return m
 
 
-def parse_dae(path: str, uv_set: int = 0) -> PreviewModel:
+def parse_dae(path: str, uv_set: int = 0, read_colors: bool = False) -> PreviewModel:
     try:
         tree = ET.parse(path)
     except (ET.ParseError, OSError) as e:
@@ -377,8 +617,19 @@ def parse_dae(path: str, uv_set: int = 0) -> PreviewModel:
     warnings: list[str] = []
 
     up_axis = "Y_UP"
+    unit_meter = 1.0
     asset = _child(root, "asset")
     if asset is not None:
+        unit = _child(asset, "unit")
+        if unit is not None:
+            try:
+                unit_meter = float(unit.get("meter", "1.0"))
+            except ValueError:
+                warnings.append("Invalid COLLADA asset unit; using meters.")
+                unit_meter = 1.0
+            if not np.isfinite(unit_meter) or unit_meter <= 0.0:
+                warnings.append("Invalid COLLADA asset unit; using meters.")
+                unit_meter = 1.0
         ua = _child(asset, "up_axis")
         if ua is not None and ua.text:
             up_axis = ua.text.strip().upper()
@@ -390,7 +641,7 @@ def parse_dae(path: str, uv_set: int = 0) -> PreviewModel:
         for g in _children(lib_geo, "geometry"):
             gid = g.get("id")
             geo_names[gid] = g.get("name") or gid
-            geometries[gid] = _parse_geometry(g, uv_set, warnings)
+            geometries[gid] = _parse_geometry(g, uv_set, warnings, read_colors)
 
     materials: dict[str, str] = {}
     lib_mat = _child(root, "library_materials")
@@ -422,7 +673,7 @@ def parse_dae(path: str, uv_set: int = 0) -> PreviewModel:
                         for im in _children(tc, "instance_material"):
                             target = _ref(im.get("target"))
                             binds[im.get("symbol")] = materials.get(target, target)
-                instances.append((node_name, _ref(c.get("url")), world, binds))
+                instances.append((node_name, _ref(c.get("url")), world, binds, parent))
             elif kind == "instance_node":
                 target = lib_nodes.get(_ref(c.get("url")))
                 if target is not None:
@@ -438,7 +689,7 @@ def parse_dae(path: str, uv_set: int = 0) -> PreviewModel:
 
     if not instances:
         for gid in geometries:
-            instances.append((geo_names.get(gid, gid), gid, np.eye(4), {}))
+            instances.append((geo_names.get(gid, gid), gid, np.eye(4), {}, np.eye(4)))
 
     if up_axis == "Z_UP":
         axis_fix = np.array([[1, 0, 0], [0, 0, 1], [0, -1, 0]], dtype=np.float64)
@@ -449,9 +700,11 @@ def parse_dae(path: str, uv_set: int = 0) -> PreviewModel:
 
     groups: list[PreviewGroup] = []
     blocks: list[np.ndarray] = []
+    color_blocks: list[np.ndarray] = []
+    any_color = False
     used_names: dict[str, int] = {}
     cursor = 0
-    for node_name, gid, world, binds in instances:
+    for node_name, gid, world, binds, parent_world in instances:
         prims = geometries.get(gid)
         if not prims:
             continue
@@ -461,9 +714,12 @@ def parse_dae(path: str, uv_set: int = 0) -> PreviewModel:
             nrm_mat = np.linalg.inv(lin).T
         except np.linalg.LinAlgError:
             nrm_mat = np.eye(3)
+        node_offset = tuple(float(v) for v in (trans * unit_meter) @ axis_fix.T)
+        parent_offset = tuple(float(v) for v in (parent_world[:3, 3] * unit_meter) @ axis_fix.T)
+        node_rotation = _node_rotation(lin, axis_fix)
         for prim in prims:
             material = binds.get(prim.symbol) or materials.get(prim.symbol) or prim.symbol or "material"
-            pos = (prim.pos @ lin.T + trans) @ axis_fix.T
+            pos = ((prim.pos @ lin.T + trans) * unit_meter) @ axis_fix.T
             nrm = (prim.nrm @ nrm_mat.T) @ axis_fix.T
             ln_ = np.linalg.norm(nrm, axis=1, keepdims=True)
             ln_[ln_ == 0] = 1.0
@@ -471,7 +727,19 @@ def parse_dae(path: str, uv_set: int = 0) -> PreviewModel:
             has_uv = prim.uv is not None
             uv = prim.uv if has_uv else np.zeros((pos.shape[0], 2))
             uv0 = prim.uv0 if prim.uv0 is not None else uv
-            block = np.concatenate([pos, nrm, uv, uv0], axis=1).astype(np.float32)
+            uv1 = prim.uv1 if prim.uv1 is not None else uv0
+            block = np.concatenate([pos, nrm, uv, uv0, uv1], axis=1).astype(np.float32)
+            col = prim.col if prim.col is not None else np.ones((pos.shape[0], 4))
+            any_color = any_color or prim.col is not None
+            col = col.astype(np.float32)
+            if np.linalg.det(lin) < 0 and block.shape[0] % 3 == 0:
+                tris = block.reshape((-1, 3, block.shape[1]))
+                tris[:, [1, 2], :] = tris[:, [2, 1], :]
+                block = tris.reshape((-1, block.shape[1]))
+                ctris = col.reshape((-1, 3, 4))
+                ctris[:, [1, 2], :] = ctris[:, [2, 1], :]
+                col = ctris.reshape((-1, 4))
+            color_blocks.append(col)
             base = f"{node_name}:{material}"
             used_names[base] = used_names.get(base, 0) + 1
             name = base if used_names[base] == 1 else f"{base}#{used_names[base]}"
@@ -483,6 +751,8 @@ def parse_dae(path: str, uv_set: int = 0) -> PreviewModel:
                 PreviewGroup(
                     name, node_name, material, cursor, block.shape[0], has_uv,
                     prim.uv_sets, prim.uv_fallback, uv_range,
+                    node_offset=node_offset, parent_offset=parent_offset,
+                    node_rotation=node_rotation,
                 )
             )
             blocks.append(block)
@@ -503,7 +773,110 @@ def parse_dae(path: str, uv_set: int = 0) -> PreviewModel:
         bounds_max=vertices[:, :3].max(axis=0),
         warnings=warnings,
         uv_set_count=uv_set_count,
+        colors=np.ascontiguousarray(np.concatenate(color_blocks, axis=0)) if any_color else None,
     )
+
+
+PARSE_CACHE_BYTES = 768 * 1024 * 1024
+_PARSE_LOCK = __import__("threading").Lock()
+_PARSE_CACHE: dict = {}
+_PARSE_SIZES: dict = {}
+_PARSE_TOTAL = [0]
+_PARSE_INFLIGHT: dict = {}
+
+
+def _shape_key(path: str, uv_set: int):
+    try:
+        st = os.stat(path)
+    except OSError:
+        return None
+    return (os.path.normcase(os.path.abspath(str(path))), st.st_mtime_ns, st.st_size, int(uv_set))
+
+
+def copy_model(model: PreviewModel) -> PreviewModel:
+    return replace(
+        model,
+        groups=[replace(g) for g in model.groups],
+        vertices=model.vertices.copy(),
+        bounds_min=np.array(model.bounds_min, copy=True),
+        bounds_max=np.array(model.bounds_max, copy=True),
+        warnings=list(model.warnings),
+        colors=None if model.colors is None else model.colors.copy(),
+        material_defs=dict(model.material_defs),
+    )
+
+
+def _model_bytes(model: PreviewModel) -> int:
+    n = int(model.vertices.nbytes)
+    if model.colors is not None:
+        n += int(model.colors.nbytes)
+    return n + 256 * len(model.groups)
+
+
+def _parse_shape_uncached(path: str, uv_set: int) -> PreviewModel:
+    from .cdae_geometry import is_compiled_shape, parse_cdae
+
+    if is_compiled_shape(str(path)):
+        return parse_cdae(path, uv_set=uv_set)
+    return parse_dae(path, uv_set=uv_set)
+
+
+def parse_shape(path: str, uv_set: int = 0) -> PreviewModel:
+    import threading
+
+    key = _shape_key(path, uv_set)
+    if key is None:
+        return _parse_shape_uncached(path, uv_set)
+    while True:
+        with _PARSE_LOCK:
+            hit = _PARSE_CACHE.get(key)
+            if hit is not None:
+                _PARSE_CACHE[key] = _PARSE_CACHE.pop(key)
+                return copy_model(hit)
+            event = _PARSE_INFLIGHT.get(key)
+            if event is None:
+                event = _PARSE_INFLIGHT[key] = threading.Event()
+                mine = True
+            else:
+                mine = False
+        if not mine:
+            event.wait()
+            with _PARSE_LOCK:
+                if key not in _PARSE_CACHE:
+                    break
+            continue
+        try:
+            model = _parse_shape_uncached(path, uv_set)
+            size = _model_bytes(model)
+            with _PARSE_LOCK:
+                if size <= PARSE_CACHE_BYTES:
+                    _PARSE_CACHE[key] = model
+                    _PARSE_SIZES[key] = size
+                    _PARSE_TOTAL[0] += size
+                    while _PARSE_TOTAL[0] > PARSE_CACHE_BYTES and len(_PARSE_CACHE) > 1:
+                        old = next(iter(_PARSE_CACHE))
+                        del _PARSE_CACHE[old]
+                        _PARSE_TOTAL[0] -= _PARSE_SIZES.pop(old, 0)
+            return copy_model(model) if size <= PARSE_CACHE_BYTES else model
+        finally:
+            with _PARSE_LOCK:
+                _PARSE_INFLIGHT.pop(key, None)
+            event.set()
+    return _parse_shape_uncached(path, uv_set)
+
+
+def prefetch_shape(path: str, uv_set: int = 0) -> None:
+    try:
+        parse_shape(path, uv_set)
+    except Exception:
+        pass
+
+
+def clear_parse_cache() -> None:
+    with _PARSE_LOCK:
+        _PARSE_CACHE.clear()
+        _PARSE_SIZES.clear()
+        _PARSE_TOTAL[0] = 0
 
 
 def merge_models(models: list[PreviewModel], labels: list[str],

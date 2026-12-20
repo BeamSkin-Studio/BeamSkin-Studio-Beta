@@ -8,8 +8,7 @@
         "ambientOcclusionMap": "/vehicles/common/eu_truck/eu_truck_flatbed_ao.data.png",
         "baseColorMap": "/vehicles/common/eu_truck/eu_truck_flatbed_b.color.png",
         "metallicMap": "/vehicles/common/eu_truck/eu_truck_flatbed_m.data.png",
-        "metallicFactor": 0,
-        "roughnessFactor": 0.15,
+        "metallicFactor": 1,
         "normalMap": "/vehicles/common/eu_truck/eu_truck_flatbed_nm.normal.png",
         "roughnessMap": "/vehicles/common/eu_truck/eu_truck_flatbed_r.data.png"
       },
