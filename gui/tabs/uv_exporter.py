@@ -44,12 +44,12 @@ from gui.components.uv_exporter_widgets import (
 from core.model_preview import store as preview_store
 from core.model_preview.preview_jobs import PreviewJobs
 from core.uv_exporter.auto_select import auto_select_groups
+from core.skin_shape import has_own_texture, shape_of_layout, shape_of_skins, template_uv_set, texture_bases
 from core.uv_exporter.config_mesh import (
     load_config_model,
     preview_to_uvmesh,
     selection_key,
     skin_group_names,
-    template_skin_bases,
 )
 from core.uv_exporter.car_models import (
     CarModelSource,
@@ -81,6 +81,7 @@ except ImportError as _exc:
             return text
 
 RESOLUTION_PRESETS = [512, 1024, 2048, 4096, 8192, 16384]
+_PREVIEW_PADDING = 24
 
 
 def _t(key: str, default: str, **kw) -> str:
@@ -259,6 +260,8 @@ class UVExporterTab(QWidget):
         self._config_model = None
         self._config_skin: set[str] = set()
         self._config_summary = ""
+        self._shape: float | None = None
+        self._shape_set_for: tuple | None = None
         self._jobs = PreviewJobs(self)
         self._jobs.finished.connect(self._on_job_done)
 
@@ -722,7 +725,8 @@ class UVExporterTab(QWidget):
         """)
         self.preview_scroll.viewport().setStyleSheet(f"background:{c['app_bg']};")
         self.preview_label.setStyleSheet(
-            f"color:{c['text_muted']};background:transparent;font-size:13px;padding:24px;"
+            f"color:{c['text_muted']};background:transparent;font-size:13px;"
+            f"padding:{_PREVIEW_PADDING}px;"
         )
         self.applying_overlay.setStyleSheet(
             f"background:{c['card_bg']};color:{c['text']};"
@@ -883,15 +887,22 @@ class UVExporterTab(QWidget):
             if entry is not None:
                 self._start_config_load(entry)
 
+    def _choice_key(self) -> str:
+        return f"uvx_choice:{self._carid}:{self._variant}" if self._variant else f"uvx_config:{self._carid}:"
+
     def _initial_config(self):
         if not self._configs:
             return None
-        saved = preview_store.get_option(f"uvx_config:{self._carid}:{self._variant}", "")
+        saved = preview_store.get_option(self._choice_key(), "")
         hit = next((e for e in self._configs if e.key == saved), None)
         if hit is not None:
             return hit
         vanilla = [e for e in self._configs if e.origin == "vanilla"]
         if self._variant:
+            from core.model_preview import configs as configs_mod
+            hit = configs_mod.with_body_of(vanilla, self._carid, self._variant)
+            if hit is not None:
+                return hit
             key = self._variant.strip().casefold()
             for e in self._configs:
                 stem = e.stem.casefold()
@@ -966,12 +977,12 @@ class UVExporterTab(QWidget):
         if (self._config_entry is not None and entry.key == self._config_entry.key
                 and self.current_mesh is not None and self._current_source is entry):
             return
+        preview_store.set_option(self._choice_key(), entry.key)
         self._start_config_load(entry)
 
     def _start_config_load(self, entry):
         self._config_entry = entry
         self._config_summary = ""
-        preview_store.set_option(f"uvx_config:{self._carid}:{self._variant}", entry.key)
         self._mark_active_config()
         self._current_source = entry
         self.current_path = selection_key(entry)
@@ -992,14 +1003,16 @@ class UVExporterTab(QWidget):
                                       "Building {name}…\nReading every model file its parts use.",
                                       name=entry.name))
         self.status_label.setText(_t("uv_exporter.loading", "Loading {name}…", name=f"{entry.stem}.pc"))
-        uv_set = 1
         carid, variant = self._carid, self._variant
 
         def job():
+            uv_set = template_uv_set(carid, variant)
             model = load_config_model(carid, entry)
             mesh = preview_to_uvmesh(model, uv_set, f"{entry.stem}.pc")
-            skin = skin_group_names(model, mesh, template_skin_bases(carid, variant))
-            return token, entry, model, mesh, skin
+            bases = texture_bases(carid, variant)
+            skin = skin_group_names(model, mesh, bases)
+            shape = shape_of_skins(carid, bases) or shape_of_layout(model, skin, uv_set)
+            return token, entry, model, mesh, skin, shape
 
         self._jobs.submit("config_load", job)
 
@@ -1007,24 +1020,44 @@ class UVExporterTab(QWidget):
         if error or result is None:
             self._on_load_failed(self._load_token, error or "no result")
             return
-        token, entry, model, mesh, skin = result
+        token, entry, model, mesh, skin, shape = result
         if token != self._load_token:
             return
         self._config_model = model
+        self._take_shape(shape)
         self._config_skin = skin
         files = {g.source for g in model.groups if g.active and g.source} or {""}
         self._config_summary = _t(
             "uv_exporter.config_summary",
             "{groups} meshes from {files} model file(s) · {skin} take the skin",
             groups=len(mesh.groups), files=len(files), skin=len(skin))
+        if has_own_texture(self._carid or "", self._variant):
+            self._config_summary += "\n" + _t(
+                "uv_exporter.own_texture_hint",
+                "This body has a texture of its own, so only its meshes are checked. For the rest of "
+                "the vehicle, export the template of the normal version.")
         self._update_config_info()
         self._on_load_success(token, mesh)
+
+    def _take_shape(self, shape: float | None):
+        self._shape = shape
+        if shape and self._shape_set_for != (self._carid, self._variant):
+            self._shape_set_for = (self._carid, self._variant)
+            self._set_size(max(self.width_combo.currentData(), self.height_combo.currentData()), shape)
+        self._update_resolution_hint()
+
+    def _set_size(self, longest: int, shape: float):
+        width, height = (longest, round(longest / shape)) if shape >= 1 else (round(longest * shape), longest)
+        for combo, value in ((self.width_combo, width), (self.height_combo, height)):
+            place = combo.findData(value)
+            if place >= 0:
+                combo.setCurrentIndex(place)
 
     def _select_skin_groups(self, announce: bool = True):
         if self.current_mesh is None or self._config_model is None:
             return
         skin = skin_group_names(self._config_model, self.current_mesh,
-                                template_skin_bases(self._carid or "", self._variant))
+                                texture_bases(self._carid or "", self._variant))
         self._config_skin = skin
         not_skin = _t("uv_exporter.not_skin_reason",
                       "Does not take the skin in the game (not a skin-template material, "
@@ -1037,7 +1070,10 @@ class UVExporterTab(QWidget):
                 count=len(skin)))
 
     def load_for_car(self, carid: str, display_name: str | None = None, variant: str = ""):
+        if (variant or "") != self._variant:
+            self._config_entry = None
         self._variant = variant or ""
+        self._take_shape(None)
         name = display_name or state.get_vehicle_name(carid)
         if carid != self._carid:
             self._configs, self._configs_car, self._config_entry = [], None, None
@@ -1096,6 +1132,7 @@ class UVExporterTab(QWidget):
             return
 
         self.model_combo.setCurrentIndex(0)
+        self._take_shape(shape_of_skins(carid, texture_bases(carid, self._variant)))
         self._start_load(sources[0])
 
     def _notify(self, msg: str, kind: str = "info", duration: int = 3000):
@@ -1148,6 +1185,7 @@ class UVExporterTab(QWidget):
         self.car_label.hide()
         self.model_combo.hide()
         self.locate_mod_btn.hide()
+        self._take_shape(None)
         self._start_load(path)
 
     def _on_locate_mod_clicked(self):
@@ -1351,6 +1389,10 @@ class UVExporterTab(QWidget):
             self.group_list.set_checked(checked)
 
         o = saved.get("render_options", {})
+        if self._shape and "shape" not in o and o.get("width") == o.get("height"):
+            if o.get("width") in RESOLUTION_PRESETS:
+                self._set_size(o["width"], self._shape)
+            o = {k: v for k, v in o.items() if k not in ("width", "height")}
         if "width" in o:
             i = self.width_combo.findData(o["width"])
             if i >= 0:
@@ -1387,6 +1429,7 @@ class UVExporterTab(QWidget):
             "render_options": {
                 "width": self.width_combo.currentData(),
                 "height": self.height_combo.currentData(),
+                "shape": self._shape,
                 "line_width": self.line_width_spin.value(),
                 "line_color_rgba": [color.red(), color.green(), color.blue(), color.alpha()],
                 "color_by_group": self.color_by_group_check.isChecked(),
@@ -1563,15 +1606,21 @@ class UVExporterTab(QWidget):
             self._refresh_preview_with_overlay()
 
     def _update_resolution_hint(self, *_):
-        largest = max(self.width_combo.currentData(), self.height_combo.currentData())
+        width, height = self.width_combo.currentData(), self.height_combo.currentData()
+        largest, hints = max(width, height), []
+        if self._shape:
+            shape = f"{self._shape:g}:1" if self._shape >= 1 else f"1:{1 / self._shape:g}"
+            if width / height == self._shape:
+                hints.append(_t("uv_exporter.shape_ok", "{shape}, the shape of this vehicle's skins.", shape=shape))
+            else:
+                hints.append(_t("uv_exporter.shape_other",
+                                "This vehicle's skins are {shape}. At this size the picture looks stretched on it.",
+                                shape=shape))
         if largest >= 16384:
-            self.resolution_hint.setText(
-                _t("uv_exporter.hint_16k", "16K exports are large (~1GB working buffer) and can take 10-30s+.")
-            )
+            hints.append(_t("uv_exporter.hint_16k", "16K exports are large (~1GB working buffer) and can take 10-30s+."))
         elif largest >= 8192:
-            self.resolution_hint.setText(_t("uv_exporter.hint_8k", "8K exports may take several seconds."))
-        else:
-            self.resolution_hint.setText("")
+            hints.append(_t("uv_exporter.hint_8k", "8K exports may take several seconds."))
+        self.resolution_hint.setText(" ".join(hints))
 
     def _update_export_enabled(self):
         busy = self._render_worker is not None and self._render_worker.isRunning()
@@ -1627,8 +1676,8 @@ class UVExporterTab(QWidget):
         fw = self.width_combo.currentData()
         fh = self.height_combo.currentData()
         vp = self.preview_scroll.viewport().size()
-        avail_w = max(64, vp.width() - 4)
-        avail_h = max(64, vp.height() - 4)
+        avail_w = max(64, vp.width() - 2 * _PREVIEW_PADDING)
+        avail_h = max(64, vp.height() - 2 * _PREVIEW_PADDING)
         scale = min(avail_w / fw, avail_h / fh, 2048 / max(fw, fh))
         pw, ph = max(1, round(fw * scale)), max(1, round(fh * scale))
 

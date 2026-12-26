@@ -3,18 +3,51 @@ import os, json, re, threading, tempfile, zipfile
 from typing import Dict, List, Optional, Any, Callable
 
 from PySide6.QtCore    import Qt, QThread, QTimer, Signal
-from PySide6.QtCore    import QPointF, QSize, QObject, QEvent
-from PySide6.QtGui     import QPixmap, QKeySequence, QShortcut, QFontMetrics, QIcon, QPainter, QPen, QColor, QImage, QImageReader
+from PySide6.QtCore    import QPoint, QPointF, QSize, QObject, QEvent
+from PySide6.QtGui     import QCursor, QPixmap, QKeySequence, QShortcut, QFontMetrics, QIcon, QPainter, QPen, QColor, QImage, QImageReader
 from PySide6.QtWidgets import QWidget, QFrame, QLabel, QPushButton, QLineEdit, QComboBox, QProgressBar, QScrollArea, QStackedWidget, QVBoxLayout, QHBoxLayout, QGridLayout, QFileDialog, QDialog, QCheckBox, QGraphicsOpacityEffect, QSizePolicy
 
 from gui.theme   import COLORS, font
 from gui.widgets import ToggleSwitch
 from gui.state   import state
+from gui.texture_previews import TexturePreviews
+from gui.components.glow_options import DEFAULTS as GLOW_DEFAULTS, GlowOptions
 
 
 class NoWheelComboBox(QComboBox):
     def wheelEvent(self, event):
         event.ignore()
+
+
+class _RestButton(QPushButton):
+    rested = Signal()
+    left = Signal()
+
+    def __init__(self, text: str):
+        super().__init__(text)
+        self._at = QPoint()
+        self._watch = QTimer(self)
+        self._watch.setInterval(50)
+        self._watch.timeout.connect(self._look)
+
+    def _look(self):
+        at = QCursor.pos()
+        if (at - self._at).manhattanLength() >= 8:
+            self._at = at
+            return
+        self._watch.stop()
+        if self.isEnabled():
+            self.rested.emit()
+
+    def enterEvent(self, event):
+        super().enterEvent(event)
+        self._at = QCursor.pos()
+        self._watch.start()
+
+    def leaveEvent(self, event):
+        super().leaveEvent(event)
+        self._watch.stop()
+        self.left.emit()
 
 
 def _muted() -> str:
@@ -215,7 +248,7 @@ except ImportError:
     def _get_data_dir(): return os.path.join(os.path.expanduser("~"), "BeamSkinStudio")
 
 try:
-    from PIL import Image as _PILImage
+    from PIL import DdsImagePlugin as _PILDds, Image as _PILImage
     _PIL_OK = True
 except Exception as e:
     print(f"[DEBUG] PIL not available: {e}")
@@ -236,10 +269,10 @@ except ImportError as _pb_imp_exc:
     ProjectBrowserDialog = None
 
 try:
-    from gui.components.model_preview_panel import ModelPreviewWindow as _ModelPreviewWindow
+    from core.model_preview import prewarm as _preview_code
 except Exception as _mp_exc:
     print(f"[DEBUG] generator: 3D preview unavailable: {type(_mp_exc).__name__}: {_mp_exc}")
-    _ModelPreviewWindow = None
+    _preview_code = None
 
 
 _PRESET_KIND_LAYER_FACTORS      = "layer_factors"
@@ -448,192 +481,6 @@ def _delete_preset(kind: str, name: str,
 print("[DEBUG] Loading class: GeneratorTab")
 
 
-def _load_pixmap_robust(path: str, max_w: int = 400, max_h: int = 200,
-                        uncapped: bool = False) -> Optional[QPixmap]:
-    print(f"[DEBUG] _load_pixmap_robust: loading {path!r} (max={max_w}x{max_h})")
-
-    _PREVIEW_CAP_W = 16384 if uncapped else 2560
-    _PREVIEW_CAP_H = 16384 if uncapped else 1440
-
-    ext = os.path.splitext(path)[1].lower()
-
-    def _scale(px: QPixmap) -> QPixmap:
-        if px.isNull():
-            return px
-        return px.scaled(max_w, max_h, Qt.KeepAspectRatio, Qt.SmoothTransformation)
-
-    def _qt_load() -> Optional[QPixmap]:
-        if _PIL_OK:
-            try:
-                _PILImage.MAX_IMAGE_PIXELS = None
-                with _PILImage.open(path) as _probe:
-                    native_w, native_h = _probe.size
-                if native_w > _PREVIEW_CAP_W or native_h > _PREVIEW_CAP_H:
-                    print(
-                        f"[DEBUG] _qt_load: native {native_w}x{native_h} exceeds 1440p cap "
-                        f"— deferring to PIL for {os.path.basename(path)}"
-                    )
-                    return None
-            except Exception:
-                pass
-        px = QPixmap(path)
-        return _scale(px) if not px.isNull() else None
-
-    def _pil_load() -> Optional[QPixmap]:
-        if not _PIL_OK:
-            return None
-        try:
-            from PySide6.QtGui import QImage
-            _PILImage.MAX_IMAGE_PIXELS = None
-            img = _PILImage.open(path)
-            img.thumbnail((_PREVIEW_CAP_W, _PREVIEW_CAP_H), _PILImage.Resampling.LANCZOS)
-            img.thumbnail((max_w, max_h), _PILImage.Resampling.LANCZOS)
-            img = img.convert("RGBA")
-            data = img.tobytes("raw", "RGBA")
-            qi = QImage(data, img.width, img.height, QImage.Format.Format_RGBA8888)
-            px = QPixmap.fromImage(qi)
-            return _scale(px) if not px.isNull() else None
-        except Exception as e:
-            print(f"[DEBUG] PIL load failed for {os.path.basename(path)}: {e}")
-            return None
-
-    if ext in (".png", ".jpg", ".jpeg", ".bmp", ".gif", ".tga"):
-        result = _qt_load()
-        if result:
-            print(f"[DEBUG] _load_pixmap_robust: loaded via Qt ({ext}): {os.path.basename(path)}")
-            return result
-        result = _pil_load()
-        if result:
-            print(f"[DEBUG] _load_pixmap_robust: loaded via PIL fallback ({ext}): {os.path.basename(path)}")
-        else:
-            print(f"[DEBUG] _load_pixmap_robust: ALL strategies failed for {ext} file: {os.path.basename(path)}")
-        return result
-
-    elif ext == ".dds":
-        _SRGB_REMAP = {29: 28, 72: 71, 75: 74, 78: 77, 99: 98}
-
-        def _patch_dxgi(data: bytes) -> bytes:
-            import struct as _st
-            if len(data) < 148 or data[:4] != b"DDS " or data[84:88] != b"DX10":
-                return data
-            fmt = _st.unpack_from("<I", data, 128)[0]
-            remapped = _SRGB_REMAP.get(fmt)
-            if remapped is None:
-                return data
-            print(f"[DEBUG] DDS sRGB remap {fmt}→{remapped}: {os.path.basename(path)}")
-            p = bytearray(data)
-            _st.pack_into("<I", p, 128, remapped)
-            return bytes(p)
-
-        def _imageio_load() -> Optional[QPixmap]:
-            try:
-                import io as _io
-                import imageio.v2 as _iio
-                import numpy as _np
-                from PIL import Image as _PilImg
-                from PySide6.QtGui import QImage
-                _PilImg.MAX_IMAGE_PIXELS = None
-                with open(path, "rb") as _fh:
-                    raw = _fh.read()
-                arr = _iio.imread(_io.BytesIO(_patch_dxgi(raw)))
-                if arr is None or arr.size == 0:
-                    return None
-                if arr.ndim == 2:
-                    arr = _np.stack([arr, arr, arr,
-                                     _np.full(arr.shape, 255, dtype=_np.uint8)], axis=-1)
-                elif arr.shape[2] == 3:
-                    arr = _np.dstack([arr, _np.full(arr.shape[:2], 255, dtype=_np.uint8)])
-                arr = arr[:, :, :4].astype(_np.uint8)
-                h, w = arr.shape[:2]
-                if w > _PREVIEW_CAP_W or h > _PREVIEW_CAP_H:
-                    print(
-                        f"[DEBUG] _imageio_load: native {w}x{h} exceeds 1440p cap "
-                        f"— pre-scaling for {os.path.basename(path)}"
-                    )
-                    pil_img = _PilImg.fromarray(arr, "RGBA")
-                    pil_img.thumbnail((_PREVIEW_CAP_W, _PREVIEW_CAP_H), _PilImg.Resampling.LANCZOS)
-                    arr = _np.array(pil_img, dtype=_np.uint8)
-                    h, w = arr.shape[:2]
-                raw_bytes = bytes(arr.tobytes())
-                qi = QImage(raw_bytes, w, h, w * 4, QImage.Format.Format_RGBA8888)
-                qi = qi.copy()
-                if qi.isNull():
-                    return None
-                px = QPixmap.fromImage(qi)
-                return _scale(px) if not px.isNull() else None
-            except Exception as e:
-                print(f"[DEBUG] imageio load failed for {os.path.basename(path)}: {e}")
-                return None
-
-        def _wand_load() -> Optional[QPixmap]:
-            try:
-                from wand.image import Image as WandImage
-                from PySide6.QtGui import QImage
-                from PySide6.QtCore import QByteArray
-                with open(path, "rb") as _fh:
-                    raw = _fh.read()
-                with WandImage(blob=_patch_dxgi(raw), format="dds") as img:
-                    if img.width > _PREVIEW_CAP_W or img.height > _PREVIEW_CAP_H:
-                        print(
-                            f"[DEBUG] _wand_load: native {img.width}x{img.height} exceeds "
-                            f"1440p cap — resizing in Wand for {os.path.basename(path)}"
-                        )
-                        img.transform(resize=f"{_PREVIEW_CAP_W}x{_PREVIEW_CAP_H}>")
-                    blob = img.make_blob("png")
-                qi = QImage()
-                qi.loadFromData(QByteArray(blob))
-                if qi.isNull():
-                    return None
-                px = QPixmap.fromImage(qi)
-                return _scale(px) if not px.isNull() else None
-            except Exception as e:
-                print(f"[DEBUG] Wand load failed for {os.path.basename(path)}: {e}")
-                return None
-
-        result = _imageio_load()
-        if result:
-            print(f"[DEBUG] _load_pixmap_robust: loaded DDS via imageio: {os.path.basename(path)}")
-            return result
-        result = _wand_load()
-        if result:
-            print(f"[DEBUG] _load_pixmap_robust: loaded DDS via Wand fallback: {os.path.basename(path)}")
-            return result
-        result = _pil_load()
-        if result:
-            print(f"[DEBUG] _load_pixmap_robust: loaded DDS via PIL fallback: {os.path.basename(path)}")
-            return result
-        result = _qt_load()
-        if result:
-            print(f"[DEBUG] _load_pixmap_robust: loaded DDS via Qt fallback: {os.path.basename(path)}")
-            return result
-        print(f"[DEBUG] _load_pixmap_robust: ALL DDS strategies failed, showing placeholder: {os.path.basename(path)}")
-        from PySide6.QtGui import QImage, QPainter, QColor, QFont as _QFont
-        placeholder = QImage(max_w, 80, QImage.Format.Format_RGBA8888)
-        placeholder.fill(QColor("#2a2a3a"))
-        painter = QPainter(placeholder)
-        painter.setPen(QColor("#a0a0c0"))
-        f = _QFont(); f.setPointSize(10); f.setBold(True)
-        painter.setFont(f)
-        painter.drawText(
-            placeholder.rect(), Qt.AlignCenter,
-            f"🖼  DDS — {os.path.basename(path)}\n(preview not available)"
-        )
-        painter.end()
-        return QPixmap.fromImage(placeholder)
-
-    else:
-        result = _pil_load()
-        if result:
-            print(f"[DEBUG] _load_pixmap_robust: loaded via PIL ({ext}): {os.path.basename(path)}")
-            return result
-        result = _qt_load()
-        if result:
-            print(f"[DEBUG] _load_pixmap_robust: loaded via Qt fallback ({ext}): {os.path.basename(path)}")
-        else:
-            print(f"[DEBUG] _load_pixmap_robust: ALL strategies failed for {ext} file: {os.path.basename(path)}")
-        return result
-
-
 def _set_entry(entry, text: str, placeholder: bool = False):
     if hasattr(entry, "set_text"):
         entry.set_text(text)
@@ -679,26 +526,42 @@ def _make_cube_icon(color: str, size: int = 48) -> QIcon:
     return QIcon(pix)
 
 
-def _preview_texture_image(path: str, full_res: bool = False):
+def _preview_texture_image(path: str, full_res: bool = False, data=None):
     cap = 16384 if full_res else 2048
+    if _PIL_OK and path.lower().endswith((".dds", ".png")):
+        _PILImage.MAX_IMAGE_PIXELS = None
+        try:
+            from core.model_preview import dds_compat, png_pixels
+            file = data
+            if file is None:
+                with open(path, "rb") as f:
+                    file = f.read()
+            pixels = (png_pixels if bytes(file[:4]) == b"\x89PNG" else dds_compat).load_rgba(file, cap)
+        except Exception:
+            pixels = None
+        if pixels is not None:
+            height, width = pixels.shape[:2]
+            return QImage(pixels, width, height, width * 4, QImage.Format_RGBA8888)
+    if data is not None:
+        return None
     reader = QImageReader(path)
     reader.setAutoTransform(True)
     native = reader.size()
-    if native.isValid():
-        target = native.scaled(cap, cap, Qt.KeepAspectRatio)
-        if target != native:
-            reader.setScaledSize(target)
+    if native.isValid() and max(native.width(), native.height()) > cap:
+        reader.setScaledSize(native.scaled(cap, cap, Qt.KeepAspectRatio))
     image = reader.read()
     if not image.isNull():
         if max(image.width(), image.height()) > cap:
             image = image.scaled(cap, cap, Qt.KeepAspectRatio, Qt.SmoothTransformation)
-        return image.convertToFormat(QImage.Format_RGBA8888)
+        from core.model_preview.mip_cache import as_rgba
+        return as_rgba(image)
 
     if _PIL_OK:
         try:
             _PILImage.MAX_IMAGE_PIXELS = None
-            from core.model_preview.dds_compat import open_image as _open_dds
-            with _open_dds(path) as source:
+            from core.model_preview.dds_compat import open_image as _open_dds, decoded as _decoded
+            with _open_dds(path) as opened:
+                source = _decoded(opened)
                 source.thumbnail((cap, cap), _PILImage.Resampling.LANCZOS)
                 rgba = source.convert("RGBA")
                 data = rgba.tobytes("raw", "RGBA")
@@ -709,6 +572,9 @@ def _preview_texture_image(path: str, full_res: bool = False):
     else:
         print(f"[WARNING] 3D preview: Qt could not decode texture {path!r}: {reader.errorString()}")
     return None
+
+
+_preview_texture_image.takes_data = True
 
 
 def _split_project_key(key: str):
@@ -758,6 +624,7 @@ class GeneratorTab(QWidget):
         self._data_map_path_2  = ""
         self._color_map_path_2 = ""
         self._emissive_dds_path = ""
+        self._emissive_dds_path_2 = ""
 
         self._custom_layers: List[Dict[str, Any]] = []
         self._custom_layer_cards: List[Dict[str, Any]] = []
@@ -1222,7 +1089,9 @@ class GeneratorTab(QWidget):
         self._preview3d_btn = None
         self._preview3d_win = None
         self._preview3d_sig = None
-        if _ModelPreviewWindow is not None:
+        self._preview3d_prepared = False
+        self._preview3d_opened = False
+        if _preview_code is not None:
             self._build_preview3d_button(_skin_head)
 
         self._variant_banner = QLabel("")
@@ -1675,6 +1544,7 @@ class GeneratorTab(QWidget):
         prev_grid.setContentsMargins(0, 0, 0, 0)
         prev_grid.setHorizontalSpacing(8)
         prev_grid.setVerticalSpacing(6)
+        self._texture_previews = TexturePreviews(self)
         self._dds_preview = self._mk_preview_label()
         self._color_map_preview = self._mk_preview_label()
         self._dds_preview_2 = self._mk_preview_label()
@@ -1684,32 +1554,6 @@ class GeneratorTab(QWidget):
         prev_grid.addWidget(self._dds_preview_2, 1, 0)
         prev_grid.addWidget(self._color_map_preview_2, 1, 1)
         tex_body.addLayout(prev_grid)
-
-        glow_row = QHBoxLayout()
-        self._glow_lbl = QLabel(t("project.glowing_skin"))
-        self._glow_lbl.setFont(font(11, "bold"))
-        self._glow_lbl.setStyleSheet(_label_qss())
-        glow_row.addWidget(self._glow_lbl)
-        self._glow_toggle = ToggleSwitch()
-        self._glow_toggle.stateChanged.connect(self._toggle_glow)
-        glow_row.addWidget(self._glow_toggle)
-        glow_row.addStretch()
-        self._glow_row_widget = QWidget()
-        self._glow_row_widget.setStyleSheet("background:transparent;")
-        self._glow_row_widget.setLayout(glow_row)
-        self._glow_row_widget.setVisible(False)
-        tex_body.addWidget(self._glow_row_widget)
-
-        self._glow_widget = QWidget()
-        self._glow_widget.setStyleSheet("background:transparent;")
-        self._glow_widget.setVisible(False)
-        glow_col = QVBoxLayout(self._glow_widget)
-        glow_col.setContentsMargins(0, 0, 0, 4)
-        glow_col.setSpacing(4)
-        self._emissive_lbl = self._mk_label(t("project.emissive_map"), bold=True)
-        self._mk_file_field(glow_col, self._emissive_lbl, "emissive_entry", "_emissive_browse",
-                            self._browse_emissive_dds, "emissive")
-        tex_body.addWidget(self._glow_widget)
 
         col.addWidget(self._mk_separator())
 
@@ -1831,6 +1675,41 @@ class GeneratorTab(QWidget):
         self._mat_props_layout.setSpacing(6)
         extra_body.addWidget(self._material_props_widget)
 
+        self._glow_lbl = QLabel(t("project.glowing_skin"))
+        self._glow_toggle = ToggleSwitch()
+        self._glow_toggle.stateChanged.connect(self._toggle_glow)
+        extra_body.addWidget(self._mk_option_row(
+            self._glow_lbl, "project.opt_glow_desc",
+            "Makes parts of the skin shine, for example neon lines or lava cracks. "
+            "Needs an emissive map: bright areas glow, black areas do not.",
+            self._glow_toggle,
+        )[0])
+
+        self._glow_widget = QWidget()
+        self._glow_widget.setObjectName("glowPanel")
+        self._glow_widget.setStyleSheet(panel_qss.format(
+            name="glowPanel", bg=COLORS['frame_bg'], border=COLORS['border']))
+        self._glow_widget.setVisible(False)
+        glow_col = QVBoxLayout(self._glow_widget)
+        glow_col.setContentsMargins(10, 10, 10, 10)
+        glow_col.setSpacing(4)
+        self._emissive_lbl = self._mk_label(t("project.emissive_map"), bold=True)
+        self._mk_file_field(glow_col, self._emissive_lbl, "emissive_entry", "_emissive_browse",
+                            lambda: self._browse_emissive("emissive"), "emissive")
+        self._emissive_section_2 = QWidget()
+        self._emissive_section_2.setStyleSheet("background:transparent;")
+        self._emissive_section_2.setVisible(False)
+        emissive_sec2_col = QVBoxLayout(self._emissive_section_2)
+        emissive_sec2_col.setContentsMargins(0, 6, 0, 0)
+        emissive_sec2_col.setSpacing(4)
+        self._emissive_lbl_2 = self._mk_label(t("project.emissive_map_variant_body"), bold=True)
+        self._mk_file_field(emissive_sec2_col, self._emissive_lbl_2, "emissive_entry_2", "_emissive_browse_2",
+                            lambda: self._browse_emissive("emissive2"), "emissive2")
+        glow_col.addWidget(self._emissive_section_2)
+        self._glow_options = GlowOptions(self._entry_style(), see_through=True)
+        glow_col.addWidget(self._glow_options)
+        extra_body.addWidget(self._glow_widget)
+
         self._layers_lbl = QLabel(t("project.custom_layers"))
         self._add_layer_btn = self._mk_btn(
             t("project.add_new_layer"),
@@ -1945,7 +1824,8 @@ class GeneratorTab(QWidget):
         "color2":   ("_color_map_path_2",  "color_map_entry_2", "_color_map_preview_2", (".png",)),
         "pc":       ("_pc_file_path",      "pc_file_entry",     None,                   (".pc",)),
         "jpg":      ("_jpg_file_path",     "jpg_file_entry",    None,                   (".jpg", ".jpeg")),
-        "emissive": ("_emissive_dds_path", "emissive_entry",    None,                   (".dds",)),
+        "emissive": ("_emissive_dds_path", "emissive_entry",    None,                   (".dds", ".png")),
+        "emissive2": ("_emissive_dds_path_2", "emissive_entry_2", None,                 (".dds", ".png")),
     }
 
     def _apply_file(self, kind: str, path: str, check_ext: bool = False) -> bool:
@@ -2053,7 +1933,7 @@ class GeneratorTab(QWidget):
                 missing.append(_tw("project.need_pc", ".pc file"))
             if not self._jpg_file_path:
                 missing.append(_tw("project.need_jpg", ".jpg thumbnail"))
-        if self._glow_toggle.isChecked() and not self._emissive_dds_path:
+        if self._glow_toggle.isChecked() and not self._glow_files():
             missing.append(_tw("project.need_emissive", "emissive map"))
         return missing
 
@@ -2218,6 +2098,9 @@ class GeneratorTab(QWidget):
                     _tw("project.empty_pick_vehicle",
                         "Pick a vehicle under \u201cVehicles in project\u201d to add or edit its skins.")
                     if cars else
+                    _tw("project.empty_with_guide",
+                        "Follow the steps above. Your vehicle\u2019s skins will show up here.")
+                    if not self._guide_hidden() else
                     _tw("project.empty_no_vehicles",
                         "Add a vehicle under \u201cAdd vehicle to project\u201d on the left to start."))
 
@@ -2288,6 +2171,7 @@ class GeneratorTab(QWidget):
             print("[DEBUG] refresh_project_display: no cars in project — showing empty-state label")
             lbl = QLabel(t("project.add_from_sidebar"))
             lbl.setFont(font(13))
+            lbl.setWordWrap(True)
             lbl.setStyleSheet(
                 _label_qss("text_secondary")
             )
@@ -2689,6 +2573,7 @@ class GeneratorTab(QWidget):
             t("project.dds_texture_normal_body") if is_var else t("project.dds_texture")
         )
         self._dds_section_2.setVisible(is_var and not is_clr)
+        self._emissive_section_2.setVisible(is_var)
 
         self._clr_body1_lbl.setVisible(is_var and is_clr)
         self._clr_body2_section.setVisible(is_var and is_clr)
@@ -2697,10 +2582,8 @@ class GeneratorTab(QWidget):
             self._clr_body2_lbl.setText(t("project.variant_body_named", variant=self._selected_variant_label()))
 
         if not is_var:
-            self._dds_preview_2.setVisible(False)
-            self._dds_preview_2.clear()
-            self._color_map_preview_2.setVisible(False)
-            self._color_map_preview_2.clear()
+            self._texture_previews.clear(self._dds_preview_2)
+            self._texture_previews.clear(self._color_map_preview_2)
 
         if is_var and self._variant_banner.isVisible():
             requirements = t("project.variant_4_pngs") if is_clr else t("project.variant_2_dds")
@@ -2710,7 +2593,7 @@ class GeneratorTab(QWidget):
                 t("project.variant_banner", name=dname, requirements=requirements, variant=v_suffix)
             )
 
-        if self._custom_layer_cards and any(c["is_var"] != is_var for c in self._custom_layer_cards):
+        if any(c["is_var"] != (is_var and not c.get("apply_to_glass")) for c in self._custom_layer_cards):
             print(f"[DEBUG] _update_variant_ui: is_var changed under existing layer cards — rebuilding "
                   f"{len(self._custom_layer_cards)} custom layer card(s)")
             existing = self._collect_custom_layers()
@@ -2859,14 +2742,14 @@ class GeneratorTab(QWidget):
             print(f"[DEBUG] add_skin_to_selected_car: attached {len(skin_data['custom_layers'])} custom layer(s)")
 
         if self._glow_toggle.isChecked():
-            if not self._emissive_dds_path:
+            if not self._glow_files():
                 print("[DEBUG] add_skin_to_selected_car: aborted — glow enabled but missing emissive map")
                 self.show_notification(
                     t("project.notification.need_emissive_map"),
                     "warning",
                 )
                 return
-            skin_data["emissive_dds_path"] = self._emissive_dds_path
+            skin_data.update(self._collect_glow())
 
         self.project_data["cars"][self.selected_car_for_skin]["skins"].append(skin_data)
         self._mark_dirty()
@@ -2901,6 +2784,8 @@ class GeneratorTab(QWidget):
                     else:
                         if not broadcast_skin.get("dds_path_2"):
                             broadcast_skin["dds_path_2"] = broadcast_skin.get("dds_path", "")
+                    if broadcast_skin.get("emissive_dds_path") and not broadcast_skin.get("emissive_dds_path_2"):
+                        broadcast_skin["emissive_dds_path_2"] = broadcast_skin["emissive_dds_path"]
                     if broadcast_skin.get("custom_layers"):
                         mirrored_layers = []
                         for layer in broadcast_skin["custom_layers"]:
@@ -2929,6 +2814,7 @@ class GeneratorTab(QWidget):
                     broadcast_skin.pop("dds_path_2",       None)
                     broadcast_skin.pop("data_map_path_2",  None)
                     broadcast_skin.pop("color_map_path_2", None)
+                    broadcast_skin.pop("emissive_dds_path_2", None)
                     if broadcast_skin.get("custom_layers"):
                         stripped_layers = []
                         for layer in broadcast_skin["custom_layers"]:
@@ -3006,6 +2892,7 @@ class GeneratorTab(QWidget):
         self.selected_skin_index   = skin_idx
         self.editing_mode          = True
         self._update_button_ui()
+        self._clear_custom_layers_ui()
 
         skin = skins[skin_idx]
         self.skin_name_entry.setText(skin["name"])
@@ -3083,7 +2970,6 @@ class GeneratorTab(QWidget):
             self._material_toggle.setChecked(False)
             self._toggle_material_properties()
 
-        self._clear_custom_layers_ui()
         layers = list(skin.get("custom_layers", []))
 
         if "retro_rough_met_path" in skin or "retro_mask_path" in skin:
@@ -3112,14 +2998,7 @@ class GeneratorTab(QWidget):
         for layer in layers:
             self._add_custom_layer(layer)
 
-        if "emissive_dds_path" in skin:
-            self._glow_toggle.setChecked(True)
-            self._toggle_glow()
-            self._emissive_dds_path = skin["emissive_dds_path"]
-            self.emissive_entry.setText(os.path.basename(self._emissive_dds_path))
-        else:
-            self._glow_toggle.setChecked(False)
-            self._toggle_glow()
+        self._load_glow(skin)
 
         self._show_skin_form(True)
         self._update_variant_ui()
@@ -3231,16 +3110,17 @@ class GeneratorTab(QWidget):
         skin.pop("retro_mask_path_2", None)
 
         if self._glow_toggle.isChecked():
-            if not self._emissive_dds_path:
+            if not self._glow_files():
                 print("[DEBUG] update_skin: aborted — glow enabled but missing emissive map")
                 self.show_notification(
                     t("project.notification.need_emissive_map"),
                     "warning",
                 )
                 return
-            skin["emissive_dds_path"] = self._emissive_dds_path
-        else:
-            skin.pop("emissive_dds_path", None)
+        for key in ("emissive_dds_path", "emissive_dds_path_2", *GLOW_DEFAULTS):
+            skin.pop(key, None)
+        if self._glow_toggle.isChecked():
+            skin.update(self._collect_glow())
 
         self._mark_dirty()
         print(f"[DEBUG] update_skin: saved changes to skin {skin_name!r}")
@@ -3279,6 +3159,7 @@ class GeneratorTab(QWidget):
             (self.color_map_entry_2,  None),
             (self._config_name_entry, None),
             (self.emissive_entry,     None),
+            (self.emissive_entry_2,   None),
         ]:
             try:
                 widget.clear()
@@ -3294,25 +3175,23 @@ class GeneratorTab(QWidget):
         self._pc_file_path    = ""
         self._jpg_file_path   = ""
         self._emissive_dds_path = ""
+        self._emissive_dds_path_2 = ""
+        self._glow_options.set_values({})
 
         try:
-            self._dds_preview.setVisible(False)
-            self._dds_preview.clear()
+            self._texture_previews.clear(self._dds_preview)
         except Exception as exc:
             print(f"[DEBUG] _reset_skin_form_fields: failed to clear dds_preview: {exc}")
         try:
-            self._color_map_preview.setVisible(False)
-            self._color_map_preview.clear()
+            self._texture_previews.clear(self._color_map_preview)
         except Exception as exc:
             print(f"[DEBUG] _reset_skin_form_fields: failed to clear color_map_preview: {exc}")
         try:
-            self._dds_preview_2.setVisible(False)
-            self._dds_preview_2.clear()
+            self._texture_previews.clear(self._dds_preview_2)
         except Exception as exc:
             print(f"[DEBUG] _reset_skin_form_fields: failed to clear dds_preview_2: {exc}")
         try:
-            self._color_map_preview_2.setVisible(False)
-            self._color_map_preview_2.clear()
+            self._texture_previews.clear(self._color_map_preview_2)
         except Exception as exc:
             print(f"[DEBUG] _reset_skin_form_fields: failed to clear color_map_preview_2: {exc}")
 
@@ -3324,10 +3203,10 @@ class GeneratorTab(QWidget):
             except Exception as exc:
                 print(f"[DEBUG] _reset_skin_form_fields: failed to reset toggle {toggle!r}: {exc}")
 
+        self._clear_custom_layers_ui()
         self._toggle_colorable()
         self._toggle_config_data()
         self._toggle_material_properties()
-        self._clear_custom_layers_ui()
         self._toggle_glow()
         self._toggle_info_data()
         self._update_variant_ui()
@@ -3460,37 +3339,10 @@ class GeneratorTab(QWidget):
             print("[DEBUG] _browse_color_map_2: dialog cancelled")
 
     def _load_preview(self, path: str, label: QLabel):
-        print(f"[DEBUG] _load_preview: loading {path!r}")
-        label.setVisible(False)
-        label.clear()
-        if not path:
-            return
-        if not os.path.exists(path):
-            label.setText(f"⚠  File not found:\n{os.path.basename(path)}")
-            label.setStyleSheet(
-                f"color:{COLORS.get('error','#e74c3c')};"
-                "background:transparent;border:none;"
-            )
-            label.setAlignment(Qt.AlignCenter)
-            label.setVisible(True)
-            return
-        if not getattr(state, 'texture_previews_enabled', True):
+        if path and os.path.exists(path) and not getattr(state, 'texture_previews_enabled', True):
             print(f"[DEBUG] _load_preview: previews disabled — skipping display for {path!r}")
-            return
-        px = _load_pixmap_robust(path, 360, _PREVIEW_H)
-        if px and not px.isNull():
-            label.setPixmap(px)
-            label.setStyleSheet("background:transparent;border:none;")
-            label.setToolTip(path)
-        else:
-            label.setText(f"📄  {os.path.basename(path)}")
-            label.setStyleSheet(
-                f"color:{COLORS['text_secondary']};"
-                "background:transparent;border:none;"
-            )
-            label.setAlignment(Qt.AlignCenter)
-        label.setVisible(True)
-
+            path = ""
+        self._texture_previews.show(label, path, (360, _PREVIEW_H))
 
     def _toggle_config_data(self):
         on = self._config_toggle.isChecked()
@@ -3661,23 +3513,40 @@ class GeneratorTab(QWidget):
         on = self._glow_toggle.isChecked()
         print(f"[DEBUG] _toggle_glow: {on}")
         self._glow_widget.setVisible(on)
-        if not on:
-            self._emissive_dds_path = ""
-            self.emissive_entry.clear()
         self._update_ready_state()
 
-    def _browse_emissive_dds(self):
+    def _browse_emissive(self, kind: str):
         path, _ = QFileDialog.getOpenFileName(
             self,
             t("project.dialog_select_emissive"),
             "",
-            "DDS files (*.dds);;All files (*.*)",
+            "Texture files (*.dds *.png);;DDS files (*.dds);;PNG files (*.png);;All files (*.*)",
         )
         if path:
-            print(f"[DEBUG] _browse_emissive_dds: selected {path!r}")
-            self._apply_file("emissive", path)
+            print(f"[DEBUG] _browse_emissive: {kind} selected {path!r}")
+            self._apply_file(kind, path, check_ext=True)
         else:
-            print("[DEBUG] _browse_emissive_dds: dialog cancelled")
+            print("[DEBUG] _browse_emissive: dialog cancelled")
+
+    def _glow_files(self) -> Dict[str, str]:
+        files = {"emissive_dds_path": self._emissive_dds_path}
+        if self._needs_double_layer():
+            files["emissive_dds_path_2"] = self._emissive_dds_path_2
+        return {key: path for key, path in files.items() if path}
+
+    def _collect_glow(self) -> Dict[str, Any]:
+        return {**self._glow_files(), **self._glow_options.values()}
+
+    def _load_glow(self, skin: Dict[str, Any]) -> None:
+        glows = bool(skin.get("emissive_dds_path") or skin.get("emissive_dds_path_2"))
+        self._glow_options.set_values(skin if glows else {}, from_project=glows)
+        for kind in ("emissive", "emissive2"):
+            attr, entry_attr, _preview, _exts = self._FILE_KINDS[kind]
+            setattr(self, attr, "")
+            getattr(self, entry_attr).clear()
+            self._apply_file(kind, skin.get(attr[1:]) or "")
+        self._glow_toggle.setChecked(glows)
+        self._toggle_glow()
 
 
     def _max_new_layers(self) -> int:
@@ -3970,7 +3839,7 @@ class GeneratorTab(QWidget):
         if "" not in added:
             combo.addItem(t("project.window_target_all"), "")
         for target in targets or []:
-            if target["key"] not in added:
+            if target["key"] not in added and target.get("listed", True):
                 combo.addItem(target["label"], target["key"])
         if base_carid in self._window_mesh_target_errors:
             combo.setToolTip(
@@ -4327,6 +4196,7 @@ class GeneratorTab(QWidget):
             "retroreflectivity": 0.0,
             "glowing": False,
             "emissive_dds_path": "", "emissive_dds_path_2": "",
+            **{key: value for key, value in GLOW_DEFAULTS.items() if key != "glow_see_through"},
             "metallic_factor": 0.0,
             "roughness_factor": 0.45,
             "clear_coat_factor": 0.4,
@@ -4375,10 +4245,10 @@ class GeneratorTab(QWidget):
         self._refresh_layers_limit_label()
 
     def _build_layer_card(self, layer_data: Dict[str, Any]) -> Dict[str, Any]:
-        is_var = self._needs_double_layer()
+        apply_to_glass = bool(layer_data.get("apply_to_glass", False))
+        is_var = self._needs_double_layer() and not apply_to_glass
         v_suffix = self._selected_variant_suffix()
 
-        apply_to_glass = bool(layer_data.get("apply_to_glass", False))
         page = self._layer_pages[apply_to_glass]
         frame = QFrame(page)
         frame.setStyleSheet(
@@ -4446,26 +4316,6 @@ class GeneratorTab(QWidget):
         uv_row.addStretch()
         fc.addLayout(uv_row)
         card["diffuse_uv_toggle"] = uv_toggle
-
-        opt_row = QHBoxLayout()
-
-        glow_widget = QWidget(frame)
-        glow_widget.setVisible(False)
-        glow_widget.setStyleSheet("background:transparent;")
-        glow_col = QVBoxLayout(glow_widget)
-        glow_col.setContentsMargins(0, 0, 0, 0)
-        glow_lbl = QLabel(t("project.glowing_skin"))
-        glow_lbl.setFont(font(9))
-        glow_lbl.setStyleSheet(_label_qss("text_secondary"))
-        glow_col.addWidget(glow_lbl)
-        glow_toggle = ToggleSwitch()
-        glow_toggle.setChecked(bool(layer_data.get("glowing", False)))
-        glow_col.addWidget(glow_toggle)
-        opt_row.addWidget(glow_widget)
-
-        opt_row.addStretch()
-        fc.addLayout(opt_row)
-        card.update(glow_toggle=glow_toggle)
 
         dds_widget = QWidget(frame); dds_widget.setStyleSheet("background:transparent;")
         dds_col = QVBoxLayout(dds_widget); dds_col.setContentsMargins(0, 0, 0, 0); dds_col.setSpacing(4)
@@ -4722,7 +4572,7 @@ class GeneratorTab(QWidget):
         inside_box = QWidget(frame); inside_box.setStyleSheet("background:transparent;")
         inside_box.setVisible(apply_to_glass)
         ib_col = QVBoxLayout(inside_box); ib_col.setContentsMargins(0, 4, 0, 0); ib_col.setSpacing(4)
-        ib_col.addWidget(self._mk_label("Inside of the window", bold=True))
+        ib_col.addWidget(self._mk_label(t("project.inside_title", default="Inside of the window"), bold=True))
         inside_combo = NoWheelComboBox()
         inside_combo.setFixedHeight(32)
         inside_combo.setFont(font(10))
@@ -4737,8 +4587,8 @@ class GeneratorTab(QWidget):
             QComboBox:disabled {{ color:{_muted()}; }}
             QComboBox::drop-down {{ border:none; }}
         """)
-        inside_combo.addItem("Double-sided (same artwork, mirrored from inside)", "double_sided")
-        inside_combo.addItem("Custom inside artwork (provide files)", "custom")
+        inside_combo.addItem(t("project.inside_double_sided", default="Double-sided (same artwork, mirrored from inside)"), "double_sided")
+        inside_combo.addItem(t("project.inside_custom", default="Custom inside artwork (provide files)"), "custom")
         inside_mode = layer_data.get("glass_inside_mode") or "double_sided"
         inside_combo.setCurrentIndex(max(inside_combo.findData(inside_mode), 0))
         card["glass_inside_mode"] = inside_combo.currentData()
@@ -4752,7 +4602,7 @@ class GeneratorTab(QWidget):
             f"border-left:2px solid {COLORS['border']};}}"
         )
         if_col = QVBoxLayout(inside_files); if_col.setContentsMargins(14, 2, 0, 0); if_col.setSpacing(4)
-        if_col.addWidget(self._mk_label("Inside color map (DDS)", bold=True))
+        if_col.addWidget(self._mk_label(t("project.inside_color_map", default="Inside color map (DDS)"), bold=True))
         in_dds_entry = QLineEdit(); in_dds_entry.setPlaceholderText(t("common.nofile_selected"))
         in_dds_entry.setReadOnly(True); in_dds_entry.setFixedHeight(32); in_dds_entry.setFont(font(11))
         in_dds_entry.setStyleSheet(self._entry_style())
@@ -4763,7 +4613,7 @@ class GeneratorTab(QWidget):
             "primary", width=90, height=32, font_size=10))
         in_dds_row.addWidget(self._mk_clear_btn(card, "inside_dds_path", in_dds_entry))
         if_col.addLayout(in_dds_row)
-        if_col.addWidget(self._mk_label("Inside opacity map", bold=True))
+        if_col.addWidget(self._mk_label(t("project.inside_opacity_map", default="Inside opacity map"), bold=True))
         in_op_entry = QLineEdit(); in_op_entry.setPlaceholderText(t("common.nofile_selected"))
         in_op_entry.setReadOnly(True); in_op_entry.setFixedHeight(32); in_op_entry.setFont(font(11))
         in_op_entry.setStyleSheet(self._entry_style())
@@ -4775,13 +4625,13 @@ class GeneratorTab(QWidget):
         in_op_row.addWidget(self._mk_clear_btn(card, "inside_opacity_map_path", in_op_entry))
         if_col.addLayout(in_op_row)
 
-        if_col.addWidget(self._mk_label("Inside material values", bold=True))
+        if_col.addWidget(self._mk_label(t("project.inside_material", default="Inside material values"), bold=True))
         in_mat_combo = NoWheelComboBox()
         in_mat_combo.setFixedHeight(32)
         in_mat_combo.setFont(font(10))
         in_mat_combo.setStyleSheet(inside_combo.styleSheet())
-        in_mat_combo.addItem("Same as outside", "same")
-        in_mat_combo.addItem("Independent of outside", "independent")
+        in_mat_combo.addItem(t("project.inside_same", default="Same as outside"), "same")
+        in_mat_combo.addItem(t("project.inside_independent", default="Independent of outside"), "independent")
         in_mat_combo.setCurrentIndex(
             max(in_mat_combo.findData(layer_data.get("inside_material_mode") or "same"), 0)
         )
@@ -4797,9 +4647,9 @@ class GeneratorTab(QWidget):
         )
         ii_col = QVBoxLayout(in_indep); ii_col.setContentsMargins(14, 2, 0, 0); ii_col.setSpacing(4)
         for _label, _key, _attr in (
-            ("Inside roughness map", "inside_roughness_map_path", "inside_rm_entry"),
-            ("Inside metallic map",  "inside_metallic_map_path",  "inside_mm_entry"),
-            ("Inside normal map",    "inside_normal_map_path",    "inside_nm_entry"),
+            (t("project.inside_roughness_map", default="Inside roughness map"), "inside_roughness_map_path", "inside_rm_entry"),
+            (t("project.inside_metallic_map", default="Inside metallic map"), "inside_metallic_map_path", "inside_mm_entry"),
+            (t("project.inside_normal_map", default="Inside normal map"), "inside_normal_map_path", "inside_nm_entry"),
         ):
             ii_col.addWidget(self._mk_label(_label, bold=True))
             _entry = QLineEdit(); _entry.setPlaceholderText(t("common.nofile_selected"))
@@ -4813,7 +4663,7 @@ class GeneratorTab(QWidget):
             _row.addWidget(self._mk_clear_btn(card, _key, _entry))
             ii_col.addLayout(_row)
             card[_attr] = _entry
-        ii_col.addWidget(self._mk_label("Inside layer factors", bold=True))
+        ii_col.addWidget(self._mk_label(t("project.inside_factors", default="Inside layer factors"), bold=True))
         in_factors_row = QHBoxLayout()
         inside_factor_entries: Dict[str, QLineEdit] = {}
         _stored_inside = layer_data.get("inside_factors") or {}
@@ -5051,6 +4901,19 @@ class GeneratorTab(QWidget):
         fc.addWidget(factors_preset_row)
         fc.addLayout(factors_grid)
 
+        glow_row = QHBoxLayout()
+        glow_row.setContentsMargins(0, 6, 0, 0)
+        glow_lbl = QLabel(t("project.glowing_layer"))
+        glow_lbl.setFont(font(10, "bold"))
+        glow_lbl.setStyleSheet(_label_qss())
+        glow_row.addWidget(glow_lbl)
+        glow_toggle = ToggleSwitch()
+        glow_toggle.setChecked(bool(layer_data.get("glowing", False)))
+        glow_row.addWidget(glow_toggle)
+        glow_row.addStretch()
+        fc.addLayout(glow_row)
+        card["glow_toggle"] = glow_toggle
+
         em_widget = QWidget(frame); em_widget.setStyleSheet("background:transparent;")
         em_widget.setVisible(bool(layer_data.get("glowing", False)))
         em_col = QVBoxLayout(em_widget); em_col.setContentsMargins(0, 4, 0, 0); em_col.setSpacing(4)
@@ -5061,7 +4924,7 @@ class GeneratorTab(QWidget):
         em_entry.setStyleSheet(self._entry_style())
         em_row = QHBoxLayout(); em_row.addWidget(em_entry)
         em_browse = self._mk_btn(t("common.browse"),
-                                  lambda: self._browse_layer_file(card, "emissive_dds_path", em_entry, "dds"),
+                                  lambda: self._browse_layer_file(card, "emissive_dds_path", em_entry, "dds_png"),
                                   "primary", width=90, height=32, font_size=10)
         em_row.addWidget(em_browse)
         em_row.addWidget(self._mk_clear_btn(card, "emissive_dds_path", em_entry))
@@ -5077,12 +4940,16 @@ class GeneratorTab(QWidget):
         em2_entry.setStyleSheet(self._entry_style())
         em2_row = QHBoxLayout(); em2_row.addWidget(em2_entry)
         em2_browse = self._mk_btn(t("common.browse"),
-                                   lambda: self._browse_layer_file(card, "emissive_dds_path_2", em2_entry, "dds"),
+                                   lambda: self._browse_layer_file(card, "emissive_dds_path_2", em2_entry, "dds_png"),
                                    "primary", width=90, height=32, font_size=10)
         em2_row.addWidget(em2_browse)
         em2_row.addWidget(self._mk_clear_btn(card, "emissive_dds_path_2", em2_entry))
         em2_col.addLayout(em2_row)
         em_col.addWidget(em_widget_2)
+        glow_options = GlowOptions(self._entry_style())
+        glow_options.set_values(layer_data, from_project=bool(layer_data.get("glowing", False)))
+        em_col.addWidget(glow_options)
+        card["glow_options"] = glow_options
         fc.addWidget(em_widget)
         card.update(em_entry=em_entry, em_entry_2=em2_entry, em_widget=em_widget, em_widget_2=em_widget_2)
 
@@ -5143,6 +5010,13 @@ class GeneratorTab(QWidget):
 
     def _load_layer_card_values(self, card: Dict[str, Any], layer_data: Dict[str, Any]):
         applied = 0
+        if layer_data.get("is_colorable"):
+            layer_data = dict(layer_data)
+            for key in ("roughness_map_path", "metallic_map_path"):
+                for body in ("", "_2"):
+                    path = layer_data.pop(key + body, "")
+                    if path:
+                        layer_data[f"{key}_clr{body}"] = path
         for key, entry_attr in [
             ("dds_path",             "dds_entry"),
             ("dds_path_2",           "dds_entry_2"),
@@ -5321,6 +5195,7 @@ class GeneratorTab(QWidget):
                 layer["emissive_dds_path"] = card.get("emissive_dds_path", "")
                 if card["is_var"]:
                     layer["emissive_dds_path_2"] = card.get("emissive_dds_path_2", "")
+                layer.update(card["glow_options"].values())
 
             for key, fentry in card["factor_entries"].items():
                 val = fentry.text().strip()
@@ -6644,8 +6519,10 @@ class GeneratorTab(QWidget):
 
         self._glow_lbl.setText(t("project.glowing_skin"))
         self._emissive_lbl.setText(t("project.emissive_map"))
-        self.emissive_entry.setPlaceholderText(t("common.nofile_selected"))
         self._emissive_browse.setText(t("common.browse"))
+        self._emissive_lbl_2.setText(t("project.emissive_map_variant_body"))
+        self._emissive_browse_2.setText(t("common.browse"))
+        self._glow_options.retranslate()
 
         if self.selected_car_for_skin:
             info     = self.project_data["cars"].get(self.selected_car_for_skin, {})
@@ -6678,7 +6555,7 @@ class GeneratorTab(QWidget):
 
 
     def _build_preview3d_button(self, head: QHBoxLayout):
-        btn = QPushButton("  3D Preview")
+        btn = _RestButton("  3D Preview")
         icon = _make_cube_icon(COLORS["accent_text"])
         muted_pm = _make_cube_icon(COLORS["text_muted"]).pixmap(QSize(20, 20))
         icon.addPixmap(muted_pm, QIcon.Disabled)
@@ -6688,7 +6565,7 @@ class GeneratorTab(QWidget):
         btn.setFixedHeight(34)
         btn.setMinimumWidth(130)
         btn.setCursor(Qt.PointingHandCursor)
-        btn.setToolTip("Open the 3D preview of this car with your skin")
+        btn.setToolTip(t("project.preview_3d_tip", default="Open the 3D preview of this vehicle with your skin"))
         btn.setStyleSheet(f"""
             QPushButton {{
                 background:{COLORS['accent']};
@@ -6704,6 +6581,9 @@ class GeneratorTab(QWidget):
             }}
         """)
         btn.setVisible(False)
+        btn.rested.connect(self._prepare_preview3d)
+        btn.pressed.connect(self._prepare_preview3d)
+        btn.left.connect(self._unprepare_preview3d)
         btn.clicked.connect(self._open_preview3d)
         head.addWidget(btn)
         self._preview3d_btn = btn
@@ -6712,11 +6592,42 @@ class GeneratorTab(QWidget):
         self._preview3d_timer.setInterval(300)
         self._preview3d_timer.timeout.connect(self._preview3d_tick)
         self._preview3d_timer.start()
+        self._preview3d_drop = QTimer(self)
+        self._preview3d_drop.setSingleShot(True)
+        self._preview3d_drop.setInterval(20000)
+        self._preview3d_drop.timeout.connect(self._drop_preview3d)
+        QTimer.singleShot(3000, _preview_code.start)
+
+    def _make_preview3d(self):
+        if self._preview3d_win is None:
+            from gui.components.model_preview_panel import ModelPreviewWindow
+            _preview_code.graphics()
+            self._preview3d_win = ModelPreviewWindow(_preview_texture_image)
+
+    def _prepare_preview3d(self):
+        self._make_preview3d()
+        if not self._preview3d_win.isVisible():
+            if not self._preview3d_prepared:
+                self._preview3d_sig = None
+            self._preview3d_prepared = True
+            self._preview3d_update()
+
+    def _unprepare_preview3d(self):
+        self._preview3d_prepared = False
+        if self._preview3d_win is not None and not self._preview3d_opened:
+            self._preview3d_drop.start()
+
+    def _drop_preview3d(self):
+        if not (self._preview3d_opened or self._preview3d_prepared):
+            self._preview3d_win.panel.set_car(None)
+            self._preview3d_sig = None
 
     def _open_preview3d(self):
-        if self._preview3d_win is None:
-            self._preview3d_win = _ModelPreviewWindow(_preview_texture_image)
-        self._preview3d_sig = None
+        self._make_preview3d()
+        if not self._preview3d_prepared:
+            self._preview3d_sig = None
+        self._preview3d_prepared = False
+        self._preview3d_opened = True
         win = self._preview3d_win
         win.show()
         win.setWindowState(win.windowState() & ~Qt.WindowMinimized)
@@ -6961,7 +6872,10 @@ class GeneratorTab(QWidget):
 
     def _preview3d_layers(self) -> List[Dict[str, Any]]:
         try:
-            if self._colorable_toggle.isChecked() or not getattr(self, "_dds_path", ""):
+            if self._colorable_toggle.isChecked():
+                if not (self._data_map_path and self._color_map_path):
+                    return []
+            elif not getattr(self, "_dds_path", ""):
                 return []
         except RuntimeError:
             return []
@@ -6991,6 +6905,7 @@ class GeneratorTab(QWidget):
                          "roughness_detail_map_path", "metallic_detail_map_path"]
                 if layer["glowing"]:
                     keys.append("emissive_dds_path")
+                    layer.update(card["glow_options"].values())
                 for key in keys:
                     if card.get(key):
                         layer[key] = card[key]
@@ -7012,6 +6927,21 @@ class GeneratorTab(QWidget):
                 continue
             out.append(layer)
         return out
+
+    def _preview3d_skin(self) -> Dict[str, Any]:
+        try:
+            skin: Dict[str, Any] = {}
+            if self._colorable_toggle.isChecked() and self._data_map_path and self._color_map_path:
+                skin["color_map_path"] = self._color_map_path
+                if self._data_map_path_2 and self._color_map_path_2:
+                    skin["color_map_path_2"] = self._color_map_path_2
+            glow = {key: path for key, path in (("emissive_dds_path", self._emissive_dds_path),
+                                                ("emissive_dds_path_2", self._emissive_dds_path_2)) if path}
+            if glow and self._glow_toggle.isChecked():
+                skin.update(glow, **self._glow_options.values())
+            return skin
+        except RuntimeError:
+            return {}
 
     def _preview3d_material_props(self) -> Dict[str, Any]:
         try:
@@ -7051,7 +6981,11 @@ class GeneratorTab(QWidget):
                     "glass_target": card.get("glass_target", ""),
                     "glass_inside_mode": card.get("glass_inside_mode", "double_sided"),
                     "dds_path": card.get("dds_path", ""),
+                    "glowing": card["glow_toggle"].isChecked(),
                 }
+                if layer["glowing"]:
+                    layer["emissive_dds_path"] = card.get("emissive_dds_path", "")
+                    layer.update(card["glow_options"].values())
                 for key in ("opacity_map_path", "roughness_map_path", "metallic_map_path",
                             "normal_map_path", "opacity_detail_map_path",
                             "roughness_detail_map_path", "metallic_detail_map_path"):
@@ -7090,9 +7024,11 @@ class GeneratorTab(QWidget):
         if btn.isHidden() == want:
             btn.setVisible(want)
         win = self._preview3d_win
-        if win is None or not win.isVisible():
-            return
+        if win is not None and win.isVisible():
+            self._preview3d_update()
 
+    def _preview3d_update(self):
+        win = self._preview3d_win
         key = self.selected_car_for_skin
         carid = ""
         variant = ""
@@ -7100,21 +7036,18 @@ class GeneratorTab(QWidget):
             info = self.project_data.get("cars", {}).get(key, {})
             carid = info.get("base_carid", "") or _split_project_key(key)[0]
             variant = info.get("variant_suffix", "") or ""
-        textures = [
-            ("DDS", getattr(self, "_dds_path", "")),
-            ("DDS (variant)", getattr(self, "_dds_path_2", "")),
-            ("Color map", getattr(self, "_color_map_path", "")),
-            ("Color map (variant)", getattr(self, "_color_map_path_2", "")),
-            ("Data map", getattr(self, "_data_map_path", "")),
-            ("Data map (variant)", getattr(self, "_data_map_path_2", "")),
-        ]
+        names = ("_data_map_path", "_color_map_path") if self._colorable_toggle.isChecked() else ("_dds_path",)
+        skins, variant_skins = ([getattr(self, name + body, "") for name in names] for body in ("", "_2"))
+        if not variant:
+            variant_skins = []
         stage = self._preview3d_stage()
         windows = self._preview3d_windows()
         mat_props = self._preview3d_material_props()
         layers = self._preview3d_layers()
-        sig = (carid, variant, tuple(path for _, path in textures),
+        skin = self._preview3d_skin()
+        sig = (carid, variant, tuple(skins), tuple(variant_skins),
                repr(sorted(stage.items())) if stage else "", repr(windows), repr(mat_props),
-               repr(layers))
+               repr(layers), repr(skin))
         if sig == self._preview3d_sig:
             return
         previous = self._preview3d_sig
@@ -7125,13 +7058,13 @@ class GeneratorTab(QWidget):
         elif previous[0] != carid or previous[1] != variant:
             panel.set_car(carid or None, force=True, variant=variant)
         panel.set_material_stage(stage, self._preview3d_resolve)
-        panel.set_textures(textures)
+        panel.set_textures(skins, variant_skins)
         if hasattr(panel, "set_window_layers"):
             panel.set_window_layers(windows)
         if hasattr(panel, "set_material_overrides"):
             panel.set_material_overrides(mat_props)
         if hasattr(panel, "set_custom_layers"):
-            panel.set_custom_layers(layers)
+            panel.set_custom_layers(layers, skin)
         win.setWindowTitle(f"3D Preview - {carid}" if carid else "3D Preview")
 
     def _mk_card(self) -> QFrame:

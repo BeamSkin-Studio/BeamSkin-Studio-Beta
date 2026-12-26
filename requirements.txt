@@ -9,7 +9,7 @@ imageio>=2.28.0
 
 # ── 3D preview ────────────────────────────────────────────────────────────────
 numpy>=1.24
-wgpu>=0.32,<0.33          # game-accurate renderer (D3D12 / Vulkan / Metal); OpenGL is the fallback
+wgpu>=0.32,<0.33; python_version >= "3.11"   # game-accurate renderer (D3D12 / Vulkan / Metal); OpenGL is the fallback
 msgpack>=1.0             # compiled game meshes (.cdae / .cached.dts) of mods that ship no .dae
 zstandard>=0.21          # zstd-compressed compiled meshes
 
@@ -21,8 +21,8 @@ deep-translator>=1.11.4
 pywin32>=306; sys_platform == 'win32'
 
 # ── Note for Linux users ──────────────────────────────────────────────────────
-# PySide6 bundles its own Qt libraries, so no system Qt packages are needed.
-# You may still need libGL for rendering:
-#   Ubuntu/Debian: sudo apt install libgl1
-#   Fedora:        sudo dnf install mesa-libGL
-#   Arch:          sudo pacman -S mesa
+# PySide6 bundles its own Qt libraries, but these use some of the system's.
+# ./install_linux.sh installs them. By hand:
+#   Ubuntu/Debian: sudo apt install libgl1 libegl1 libopengl0 libxcb-cursor0 libxkbcommon-x11-0 libnss3 libxkbfile1
+#   Fedora:        sudo dnf install mesa-libGL mesa-libEGL libglvnd-opengl xcb-util-cursor libxkbcommon-x11 nss libxkbfile
+#   Arch:          sudo pacman -S mesa libglvnd xcb-util-cursor libxkbcommon-x11 nss libxkbfile

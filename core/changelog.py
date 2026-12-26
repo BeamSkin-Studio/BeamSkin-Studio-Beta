@@ -1,3 +1,5 @@
+from __future__ import annotations
+
 from typing import TypedDict, Literal
 
 
@@ -25,6 +27,61 @@ def separator() -> Entry:
 
 
 CHANGELOGS = [
+
+    {
+        "version": "0.13.0.Beta",
+        "date": "26-12-2026",
+        "entries": [
+            title("🚀 New Features"),
+            subtitle("Skin Maker"),
+            item("Paint skins right inside BeamSkin Studio: a full image editor with layers, masks, groups, blend modes, adjustment layers and layer styles\nSee the skin on the vehicle while you paint. Point at the vehicle and the picture shows the same spot\nThe UV template lies over the picture as a guide, and the paint bucket and magic wand stop at the edges of the body panels\nPaint both sides of the vehicle at once, make colorable skins with a paint mask, and work in sizes up to 16K\nSave to mod puts the skin in the game with one click, and can do it again after every change"),
+            subtitle("Skin Maker Workspaces"),
+            item("Work the way you know: switch between a Photoshop, a GIMP and a Paint.NET workspace, each with its own tools, panels, menus and keyboard shortcuts"),
+            subtitle("Photoshop, GIMP and Paint.NET Files"),
+            item("The Skin Maker opens and saves .psd, .psb, .xcf and .pdn files with their layers\nEdit the layer in sends one layer to Photoshop, GIMP or Paint.NET on your computer and takes it back every time you save there"),
+            subtitle("Brushes and Presets"),
+            item("Drop brushes, patterns, gradients, colors, shapes and layer styles made for Photoshop, GIMP or Paint.NET into the Skin Maker, as files, folders or a .zip\nMake your own effects as plugins, starting from an example"),
+            subtitle("Glowing Skins"),
+            item("Parts of a skin can now give off light in the game, for example neon lines, lava cracks or a logo: turn on Glowing skin and add an emissive map\nCustom layers can glow too, each with its own emissive map and strength\nChoose how strong it glows, if it looks equally bright by day and night, and if it takes the car's paint color\nThe 3D preview shows the glow like the game does"),
+            subtitle("See-Through Skins"),
+            item("Turn on See-through body and the dark parts of the skin disappear. Only the bright and glowing parts stay, for example for a car made of neon lines\nThe darker a part is, the clearer it gets"),
+            separator(),
+            title("⚙️ Improvements"),
+            subtitle("Add Vehicles"),
+            item("Drop mods anywhere on the page: .zip files, unpacked folders or a whole folder of mods\nEvery mod shows how far its scan is, and what was found is listed with pictures. If something can't be added, it says why\nScanning is faster and needs far less disk space, because only the needed files are read from the mod\nVehicles, variants and add-on bodies are now together on one page"),
+            subtitle("3D Preview"),
+            item("Vehicles open 5 to 12 times faster, usually in under a second, and need only about half the memory\nBoth textures of vehicles with a second body, like box trucks and ambulances, are shown together\nNew settings for the renderer, the cache and the memory it may use"),
+            subtitle("Start"),
+            item("BeamSkin Studio starts about four times faster\nThe first start is a short setup that finds your BeamNG.drive folders for you"),
+            subtitle("Window Detection"),
+            item("The list of windows is far more accurate: windows that were missed are found, and parts that are not windows are gone"),
+            subtitle("Settings, About and Car List"),
+            item("Settings are sorted into clear sections, and folders can be opened, pasted or found for you\nThe Car List finds vehicles by name, ID or body in any word order, and can show only the ones you added\nThe About page shows the licenses"),
+            subtitle("Error Reports"),
+            item("Something went wrong? Report a problem makes one file with everything needed to find the cause, ready to paste into Discord or GitHub. It is in Settings, on the About page and in error messages\nCrashes, freezes and errors are now always written down, so nothing has to be turned on and tried again first"),
+            item("The report can include the finished mod of your project, with skins scaled down to 4K. Your own files stay as they are\nIt names the mods your vehicles come from\nIt warns you when the file is over 10 MB, too large for the BeamSkin Studio Discord server without Discord Nitro"),
+            item("Settings shows which 3D preview renderer Automatic used last, also after a restart, and the report includes it"),
+            subtitle("UV Exporter"),
+            item("Templates start in the shape the vehicle's skins have, for example 2:1"),
+            subtitle("How To Use"),
+            item("New chapters for the Skin Maker, its files and presets, window artwork, glowing skins and see-through skins"),
+            separator(),
+            title("🐛 Bug Fixes"),
+            subtitle("Generating Mods"),
+            item("The second texture of trucks and vans with a box, bus or ambulance body now lands on the right parts"),
+            item("DDS files saved without a color mark no longer look washed out in the game"),
+            item("Configurations added to a skin select the skin in the right slot on every vehicle"),
+            subtitle("Window Artwork"),
+            item("Artwork no longer floats in the air on bodies that don't have that window"),
+            item("Window artwork now also shows on the Bruckell Nine, Hirochi Starlander and Ibishu Miramar"),
+            subtitle("Updating"),
+            item("Updating from an old version keeps your folders, language and added vehicles"),
+            separator(),
+            title("📝 Notes"),
+            note("Generate your mods again if they have window artwork, or a skin for a vehicle with a box, bus or ambulance body. The fixes only work in newly generated mods."),
+        ]
+    },
+
 
     {
         "version": "0.12.0.Beta",

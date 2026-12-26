@@ -154,11 +154,24 @@ class InfoDialog(_MessageDialog):
 
         ok_btn = accent_button(button_text or t("dialog.ok", default="OK"))
         ok_btn.clicked.connect(self.accept)
-        self.footer.addStretch(1)
-        self.footer.addWidget(ok_btn, 2)
-        self.footer.addStretch(1)
+        print(f"[NOTICE] {type}: {title}: {message}")
+        from core.user_errors import is_unexplained
+        if type == "error" and is_unexplained(message or ""):
+            report_btn = outline_button(t("problem_report.title", default="Report a problem"))
+            report_btn.clicked.connect(self._report)
+            self.footer.addWidget(report_btn, 1)
+            self.footer.addWidget(ok_btn, 1)
+        else:
+            self.footer.addStretch(1)
+            self.footer.addWidget(ok_btn, 2)
+            self.footer.addStretch(1)
         self.add_footer()
         ok_btn.setFocus()
+
+    def _report(self):
+        from gui.components.report_dialog import open_report
+        open_report(self)
+        self.accept()
 
     def keyPressEvent(self, event):
         if event.key() in (Qt.Key_Escape, Qt.Key_Return, Qt.Key_Enter):

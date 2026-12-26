@@ -11,6 +11,7 @@ import xml.etree.ElementTree as ET
 
 _NS = "http://www.collada.org/2005/11/COLLADASchema"
 _PRIMITIVES = ("triangles", "polylist", "polygons")
+PANE_LIFT = 0.001
 _TOKEN = re.compile(
     r'//[^\n]*|/\*.*?\*/|"(?:\\.|[^"\\])*"|[{}\[\]:=]|[^\s,{}\[\]:="/]+', re.S
 )
@@ -63,29 +64,82 @@ def parse_sjson(text: str):
     return value()
 
 
-def find_glass_parts(vfs, carid: str, meshes: set[str]) -> dict[str, tuple[dict, set]]:
+def _row_mesh(row) -> str:
+    return row[0].casefold() if isinstance(row, list) and row and isinstance(row[0], str) else ""
+
+
+def find_glass_parts(vfs, carid: str, meshes: set[str], prefixes=None) -> dict[str, tuple[dict, set]]:
+    meshes = {mesh.casefold() for mesh in meshes}
     found: dict[str, tuple[dict, set]] = {}
-    for prefix in (f"vehicles/{carid}/", "vehicles/common/"):
+    for prefix in prefixes or (f"vehicles/{carid}/", "vehicles/common/"):
         for path in vfs.files(prefix, ".jbeam"):
             text = vfs.read(path).decode("utf-8-sig", errors="replace")
-            if not any(f'"{mesh}"' in text for mesh in meshes):
+            lowered = text.casefold()
+            if not any(f'"{mesh}"' in lowered for mesh in meshes):
                 continue
             try:
                 parts = parse_sjson(text)
             except (IndexError, TypeError) as exc:
                 print(f"[WARNING] find_glass_parts: could not parse {path!r}: {exc}")
                 continue
-            for part_name, part in parts.items():
+            for part_name, part in parts.items() if isinstance(parts, dict) else ():
                 rows = part.get("flexbodies") if isinstance(part, dict) else None
                 if not isinstance(rows, list):
                     continue
-                present = {
-                    row[0] for row in rows
-                    if isinstance(row, list) and row and row[0] in meshes
-                }
+                present = {_row_mesh(row) for row in rows} & meshes
                 if present:
                     found.setdefault(part_name, (part, present))
     return found
+
+
+_CONTROLLER_NAME = "bssWindows"
+_WINDOW_CONTROLLER = """-- Written by BeamSkin Studio: hides window artwork whose window is not on this car.
+local M = {}
+M.type = "auxiliary"
+
+local command
+local timer = 0
+
+local function hide()
+  if command then obj:queueGameEngineLua(command) end
+end
+
+local function init()
+  local present, panes, calls = {}, {}, {}
+  for _, f in pairs(v.data.flexbodies or {}) do
+    if type(f.mesh) == "string" then
+      if type(f.bssCovers) == "string" and f.bssCovers ~= "" then
+        panes[f.mesh] = f.bssCovers:lower()
+      else
+        present[(f.originalMesh or f.mesh):lower()] = true
+      end
+    end
+  end
+  for mesh, window in pairs(panes) do
+    if not present[window] then
+      table.insert(calls, string.format("o:setMeshAlpha(0,%q,false)", mesh))
+    end
+  end
+  command = #calls > 0 and string.format("local o=getObjectByID(%d) if o then %s end", obj:getId(), table.concat(calls, " ")) or nil
+  timer = 0
+  hide()
+end
+
+local function updateGFX(dt)
+  if not command then return end
+  timer = timer + dt
+  if timer > 0.5 then
+    timer = 0
+    hide()
+  end
+end
+
+M.init = init
+M.reset = hide
+M.updateGFX = updateGFX
+
+return M
+"""
 
 
 def _additive_flexbodies(rows: list, panes: dict[str, tuple]) -> list:
@@ -98,10 +152,10 @@ def _additive_flexbodies(rows: list, panes: dict[str, tuple]) -> list:
             pending.append(row)
         elif isinstance(row, list) and row and row[0] == "mesh":
             result.append(row)
-        elif isinstance(row, list) and row and row[0] in panes:
+        elif _row_mesh(row) in panes:
             result.extend(pending)
             pending = []
-            for pane in (name for name in panes[row[0]] if name):
+            for pane in (name for name in panes[_row_mesh(row)] if name):
                 new_row = copy.deepcopy(row)
                 new_row[0] = pane
                 for extra in new_row[2:]:
@@ -109,7 +163,9 @@ def _additive_flexbodies(rows: list, panes: dict[str, tuple]) -> list:
                         extra["deformMaterialBase"] = pane
                 if sticky_base is not None:
                     result.append({"deformMaterialBase": pane})
+                result.append({"bssCovers": row[0]})
                 result.append(new_row)
+    result.append({"bssCovers": ""})
     return result
 
 
@@ -121,6 +177,100 @@ class _Dae:
         self.geometries = {g.get("id"): g for g in _deep(self.root, "geometry")}
         self.materials = {m.get("id"): m.get("name") or m.get("id")
                           for m in _deep(self.root, "material")}
+
+
+def _compiled_dae(data: bytes, mesh: str) -> bytes:
+    import numpy as np
+
+    from core.model_preview.cdae_geometry import _AXIS_FIX, CompiledShape, Unusual, parse_cdae
+
+    try:
+        model = CompiledShape(data).model(nodes={mesh})
+    except Unusual:
+        model = parse_cdae(data)
+    groups = [g for g in model.groups if g.node == mesh and g.count] if model else []
+    if not groups:
+        raise ValueError(f"Window '{mesh}' has no surface in its compiled model.")
+
+    def text(values, digits) -> str:
+        return " ".join(f"{v:.{digits}g}" for v in np.asarray(values, dtype=np.float64).reshape(-1))
+
+    def add(parent, tag, content=None, **attrs):
+        element = ET.SubElement(parent, tag, {k: str(v) for k, v in attrs.items()})
+        element.text = content
+        return element
+
+    root = ET.Element("COLLADA", xmlns=_NS, version="1.4.1")
+    asset = add(root, "asset")
+    add(asset, "unit", name="meter", meter=1)
+    add(asset, "up_axis", "Z_UP")
+    materials, geometries = add(root, "library_materials"), add(root, "library_geometries")
+    scene = add(add(root, "library_visual_scenes"), "visual_scene", id="Scene")
+
+    first = groups[0]
+    turn = np.array(first.node_rotation or np.eye(3), dtype=np.float64).reshape(3, 3)
+    turn = _AXIS_FIX.T @ turn @ _AXIS_FIX
+    place = np.array(first.node_offset) @ _AXIS_FIX
+    above = np.array(first.parent_offset) @ _AXIS_FIX
+    if above.any():
+        scene = add(scene, "node", id="parent", name="parent", type="NODE")
+        add(scene, "translate", text(above, 9))
+    matrix = np.eye(4)
+    matrix[:3, :3], matrix[:3, 3] = turn, place - above
+    node = add(scene, "node", id=mesh, name=mesh, type="NODE")
+    add(node, "matrix", text(matrix, 9))
+
+    for number, material in enumerate(dict.fromkeys(g.material for g in groups)):
+        rows = np.concatenate([model.vertices[g.first:g.first + g.count] for g in groups
+                               if g.material == material]).astype(np.float64)
+        corners = len(rows)
+        points, at = np.unique(((rows[:, :3] @ _AXIS_FIX - place) @ turn).astype(np.float32),
+                               axis=0, return_inverse=True)
+        geometry = add(geometries, "geometry", id=f"mesh{number}")
+        shape = add(geometry, "mesh")
+        sources = [("position", points, "XYZ"),
+                   ("normal", rows[:, 3:6] @ _AXIS_FIX @ turn, "XYZ"),
+                   ("uv0", rows[:, 8:10], "ST")]
+        if max(g.uv_sets for g in groups) > 1:
+            sources.append(("uv1", rows[:, 10:12], "ST"))
+        for name, values, names in sources:
+            source = add(shape, "source", id=f"mesh{number}-{name}")
+            add(source, "float_array", text(values, 8), id=f"mesh{number}-{name}-array",
+                count=values.size)
+            accessor = add(add(source, "technique_common"), "accessor", count=len(values),
+                           source=f"#mesh{number}-{name}-array", stride=len(names))
+            for letter in names:
+                add(accessor, "param", name=letter, type="float")
+        vertices = add(shape, "vertices", id=f"mesh{number}-vertices")
+        add(vertices, "input", semantic="POSITION", source=f"#mesh{number}-position")
+        surface = add(shape, "triangles", material=material, count=corners // 3)
+        add(surface, "input", semantic="VERTEX", source=f"#mesh{number}-vertices", offset=0)
+        add(surface, "input", semantic="NORMAL", source=f"#mesh{number}-normal", offset=1)
+        for uv_set in range(len(sources) - 2):
+            add(surface, "input", semantic="TEXCOORD", source=f"#mesh{number}-uv{uv_set}",
+                offset=1, set=uv_set)
+        index = np.stack([at.reshape(-1), np.arange(corners)], axis=1).reshape(-1)
+        add(surface, "p", " ".join(map(str, index.tolist())))
+        add(materials, "material", id=material, name=material)
+        common = add(add(add(node, "instance_geometry", url=f"#mesh{number}"), "bind_material"),
+                     "technique_common")
+        add(common, "instance_material", symbol=material, target=f"#{material}")
+    return ET.tostring(root)
+
+
+def _open_shape(vfs, target: dict, opened: dict) -> tuple[_Dae, dict]:
+    from core.model_preview.cdae_geometry import is_compiled_shape
+
+    path = target["dae_path"]
+    if not is_compiled_shape(path):
+        if path not in opened:
+            opened[path] = _Dae(vfs.read(path))
+        return opened[path], target
+    if path not in opened:
+        opened[path] = vfs.read(path)
+    dae = _Dae(_compiled_dae(opened[path], target["node_name"]))
+    index = next(i for i, node in enumerate(dae.nodes) if node.get("id") == target["node_name"])
+    return dae, {**target, "node_index": index}
 
 
 def _inward_copy(geometry, distance: float, symbols: set) -> bool:
@@ -255,6 +405,23 @@ def _outward_copy(geometry, distance: float, symbols: set) -> bool:
     return True
 
 
+def _chain_scale(chain) -> float:
+    volume = 1.0
+    for node in chain:
+        for child in node:
+            kind = _local(child.tag)
+            if kind not in ("matrix", "scale"):
+                continue
+            v = [float(x) for x in (child.text or "").split()]
+            if kind == "scale":
+                volume *= v[0] * v[1] * v[2]
+            else:
+                volume *= (v[0] * (v[5] * v[10] - v[6] * v[9])
+                           - v[1] * (v[4] * v[10] - v[6] * v[8])
+                           + v[2] * (v[4] * v[9] - v[5] * v[8]))
+    return abs(volume) ** (1 / 3) or 1.0
+
+
 def write_pane_dae(
     dae: _Dae, target: dict, name: str, path: str, inside_name: str | None = None
 ) -> bool:
@@ -294,6 +461,7 @@ def write_pane_dae(
 
     units = _deep(_direct(dae.root, "asset")[0], "unit") if _direct(dae.root, "asset") else []
     meter = float(units[0].get("meter", "1")) if units else 1.0
+    lift = PANE_LIFT / meter / _chain_scale(chain)
     outside_made = False
     for count, instance in enumerate(_direct(node, "instance_geometry")):
         symbols = {
@@ -304,7 +472,7 @@ def write_pane_dae(
             continue
         geometry = copy.deepcopy(dae.geometries[instance.get("url").lstrip("#")])
         geometry.set("id", f"{name}-mesh{count}")
-        if not _outward_copy(geometry, 0.001 / meter, symbols):
+        if not _outward_copy(geometry, lift, symbols):
             continue
         library.append(geometry)
         new_instance = add(parent, "instance_geometry", url=f"#{name}-mesh{count}")
@@ -334,7 +502,7 @@ def write_pane_dae(
                 continue
             geometry = copy.deepcopy(dae.geometries[instance.get("url").lstrip("#")])
             geometry.set("id", f"{inside_name}-mesh{count}")
-            if not _inward_copy(geometry, 0.001 / meter, symbols):
+            if not _inward_copy(geometry, lift, symbols):
                 continue
             library.append(geometry)
             new_instance = add(inner, "instance_geometry", url=f"#{inside_name}-mesh{count}")
@@ -358,9 +526,10 @@ def create_window_parts(
     inside_keys: set[str] | None = None,
 ) -> dict[str, dict]:
     inside_keys = inside_keys or set()
-    from core.file_ops import _create_vehicle_vfs, _load_window_materials
+    from core.file_ops import _create_vehicle_vfs, _load_glass_materials
 
-    sources = _load_window_materials(carid)
+    windows, others = _load_glass_materials(carid)
+    sources = {**others, **windows}
     folder = os.path.join(output_root, "vehicles", carid)
     os.makedirs(folder, exist_ok=True)
     panes: dict[str, dict] = {}
@@ -369,10 +538,10 @@ def create_window_parts(
         meshes = {target["node_name"] for target in targets.values()}
         glass_parts = find_glass_parts(vfs, carid, meshes)
         in_parts = set().union(*(present for _, present in glass_parts.values()))
-        daes: dict[str, _Dae] = {}
+        opened: dict = {}
         for key, target in sorted(targets.items()):
             mesh = target["node_name"]
-            if mesh not in in_parts:
+            if mesh.casefold() not in in_parts:
                 raise ValueError(
                     f"Window '{mesh}' is not part of a selectable glass part of "
                     f"'{carid}', so artwork cannot be limited to it."
@@ -383,11 +552,10 @@ def create_window_parts(
                     f"Source glass material '{target['source_material']}' is no longer available."
                 )
             name = f"bss_window_{_digest(mod_name, key)}"
-            if target["dae_path"] not in daes:
-                daes[target["dae_path"]] = _Dae(vfs.read(target["dae_path"]))
+            dae, found = _open_shape(vfs, target, opened)
             inside_name = f"{name}_in" if key in inside_keys else None
             inside_made = write_pane_dae(
-                daes[target["dae_path"]], target, name,
+                dae, found, name,
                 os.path.join(folder, f"{name}.dae"), inside_name,
             )
             if inside_name and not inside_made:
@@ -432,8 +600,13 @@ def create_window_parts(
     finally:
         vfs.close()
 
+    controllers = os.path.join(folder, "lua", "controller")
+    os.makedirs(controllers, exist_ok=True)
+    with open(os.path.join(controllers, f"{_CONTROLLER_NAME}.lua"), "w", encoding="utf-8") as handle:
+        handle.write(_WINDOW_CONTROLLER)
+
     by_mesh = {
-        pane["mesh"]: (pane["material"], pane.get("inside_material"))
+        pane["mesh"].casefold(): (pane["material"], pane.get("inside_material"))
         for pane in panes.values()
     }
     part_by_mesh: dict[str, tuple[str, str]] = {}
@@ -459,8 +632,9 @@ def create_window_parts(
             part_by_mesh.setdefault(mesh, (new_part, label))
         print(f"[INFO] Glass part '{part_name}' -> artwork part '{new_part}' ({label})")
     for pane in panes.values():
-        if pane["mesh"] in part_by_mesh:
-            pane["part"], pane["part_label"] = part_by_mesh[pane["mesh"]]
+        mesh = pane["mesh"].casefold()
+        if mesh in part_by_mesh:
+            pane["part"], pane["part_label"] = part_by_mesh[mesh]
     return panes
 
 
@@ -469,6 +643,8 @@ def add_window_slots(skin_folder: str, parts: dict[str, str]) -> int:
         return 0
     rows = [["name", "allowTypes", "denyTypes", "default", "description"]]
     rows += [[name, [name], [], name, label] for name, label in sorted(parts.items())]
+    controller = [["fileName", "name"],
+                  [_CONTROLLER_NAME, f"{_CONTROLLER_NAME}_{_digest(*sorted(parts))}"]]
     changed = 0
     for root_dir, _, files in os.walk(skin_folder):
         for file in files:
@@ -479,17 +655,20 @@ def add_window_slots(skin_folder: str, parts: dict[str, str]) -> int:
                 content = handle.read()
             match = re.search(r'"slotType"\s*:\s*"paint_design"', content)
             if not match and re.search(r'"(?:globalSkin|skinName)"\s*:', content):
-                match = re.search(r'"slotType"\s*:\s*"[^"]+"', content)
+                match = re.search(r'"slotType"\s*:\s*(?:"[^"]+"|\[[^\]]*\])', content)
             if not match:
                 continue
             if '"slots2"' not in content:
                 text = '"slots2": ' + json.dumps(rows) + ",\n    "
+                if '"controller"' not in content:
+                    text += '"controller": ' + json.dumps(controller) + ",\n    "
                 content = content[: match.start()] + text + content[match.start():]
             else:
                 data = parse_sjson(content)
                 for part in data.values():
                     if isinstance(part, dict) and (part.get("slotType") == "paint_design"
                                                    or part.get("globalSkin") or part.get("skinName")):
+                        part.setdefault("controller", controller)
                         existing = part.get("slots2")
                         if not isinstance(existing, list) or not existing:
                             part["slots2"] = rows

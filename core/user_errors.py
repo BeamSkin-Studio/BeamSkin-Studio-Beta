@@ -3,6 +3,9 @@ from __future__ import annotations
 import errno
 import os
 import re
+from collections import deque
+
+from utils import session_log
 
 try:
     from core.localization import t
@@ -38,7 +41,31 @@ def _clean(text: str) -> str:
     return f"{text}." if text else ""
 
 
+_worth_reporting: deque = deque(maxlen=30)
+
+
+def unexplained(text: str) -> str:
+    _worth_reporting.append(text)
+    return text
+
+
+def is_unexplained(message: str) -> bool:
+    return any(text in message for text in _worth_reporting)
+
+
 def describe(exc: BaseException | None) -> str:
+    text = _describe(exc)
+    if exc is not None:
+        session_log.note_error(exc)
+        full = getattr(exc, "errno", None) == errno.ENOSPC or getattr(exc, "winerror", None) in (
+            _WIN_DISK_FULL, _WIN_SHARING_VIOLATION, _WIN_LOCK_VIOLATION)
+        if not (full or getattr(exc, "user_message", None) or isinstance(exc, (ConnectionError, TimeoutError))
+                or "Timeout" in type(exc).__name__ or "Connection" in type(exc).__name__ or type(exc).__name__ == "URLError"):
+            unexplained(text)
+    return text
+
+
+def _describe(exc: BaseException | None) -> str:
     if exc is None:
         return t("errors.unknown", default="Something went wrong.")
     own = getattr(exc, "user_message", None)
@@ -109,8 +136,7 @@ def describe(exc: BaseException | None) -> str:
     if text and len(text) <= 220 and "Traceback" not in text:
         return text
     return t("errors.unknown_detail",
-             default="Something went wrong. To see why, turn on \u201cLog to File\u201d in Settings "
-                     "and try again.")
+             default="Something went wrong. If it happens again, choose \u201cReport a problem\u201d in Settings.")
 
 
 _TEXT_TYPES = {
@@ -147,9 +173,9 @@ def describe_text(text: str | None) -> str:
         return _clean(text) or t("errors.unknown", default="Something went wrong.")
     kind, message = match.group(1), match.group(2)
     if kind.endswith("Warning"):
-        return t("errors.internal",
-                 default="BeamSkin Studio ran into an internal problem. To see why, turn on "
-                         "\u201cLog to File\u201d in Settings and try again.")
+        return unexplained(t(
+            "errors.internal", default="BeamSkin Studio ran into an internal problem. If it happens again, choose "
+                                       "\u201cReport a problem\u201d in Settings."))
     exc_type = _TEXT_TYPES.get(kind)
     if exc_type is not None:
         exc = exc_type(message)
@@ -165,4 +191,4 @@ def describe_text(text: str | None) -> str:
     return _clean(message) or t("errors.unknown", default="Something went wrong.")
 
 
-__all__ = ["describe", "describe_text"]
+__all__ = ["describe", "describe_text", "is_unexplained", "unexplained"]

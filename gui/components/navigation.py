@@ -285,7 +285,7 @@ class NavPill(QPushButton):
                     color: {COLORS['accent_text']};
                     border-radius: 8px;
                     border: none;
-                    padding: 6px 16px;
+                    padding: 6px 4px;
                     font-size: 13px;
                     font-weight: bold;
                 }}
@@ -300,7 +300,7 @@ class NavPill(QPushButton):
                     color: {COLORS['text']};
                     border-radius: 8px;
                     border: none;
-                    padding: 6px 16px;
+                    padding: 6px 4px;
                     font-size: 13px;
                 }}
                 QPushButton:hover {{
@@ -365,6 +365,7 @@ class Topbar(QFrame):
 
         items = [
             (t("menu.generator"),    "generator"),
+            (t("menu.skin_maker", default="Skin Maker"), "skin_maker"),
             (t("menu.HowToTab"),     "howto"),
             (t("menu.carlist"),      "carlist"),
             (t("menu.uv_exporter", default="UV Exporter"), "uv_exporter"),
@@ -397,12 +398,19 @@ class Topbar(QFrame):
         self.generate_button.clicked.connect(self.generate_clicked)
         layout.addWidget(self.generate_button)
 
+        self.generate_button.ensurePolished()
+        over = (40 + 92 + 10 + self.generate_button.sizeHint().width() - 1300
+                + sum(btn.width() + 8 for btn in self.menu_buttons.values()))
+        if over > 0:
+            less = min(18, -(-over // len(self.menu_buttons)))
+            for btn in self.menu_buttons.values():
+                btn.setFixedWidth(btn.width() - less)
+
         self.set_active("generator")
 
     def _load_logo_pixmap(self) -> Optional[QPixmap]:
-        icon_dir = os.path.join(get_bundle_path(), "gui", "Icons")
-        suffix   = "White" if state.theme_mode == "dark" else "Black"
-        path     = os.path.join(icon_dir, f"BeamSkin_Studio_{suffix}.png")
+        from gui.icon_helper import logo_path
+        path = logo_path(white=state.theme_mode == "dark")
         if os.path.exists(path):
             return QPixmap(path).scaled(80, 40, Qt.KeepAspectRatio, Qt.SmoothTransformation)
         return None
@@ -898,20 +906,20 @@ class Sidebar(QFrame):
 
         all_vehicles = {**state.vehicle_ids, **state.added_vehicles}
         for cid, name in sorted(all_vehicles.items(), key=lambda x: x[1].lower()):
-            if self._is_fully_in_project(cid, project_keys):
-                continue
             variants = _get_vehicle_variants(cid)
+            if self._is_fully_in_project(cid, project_keys, variants):
+                continue
             if len(variants) > 1:
-                self._add_variant_expander(cid, name, variants, add_callback)
+                self._add_variant_expander(cid, name, variants, add_callback, fade=False)
             else:
-                self._add_vehicle_card(cid, name, add_callback)
+                self._add_vehicle_card(cid, name, add_callback, fade=False)
 
             for suffix, rebadge_name in get_rebadges_for(cid).items():
                 from gui.tabs.generator import _make_project_key
                 if _make_project_key(cid, suffix) in project_keys:
                     continue
                 self._add_vehicle_card(cid, rebadge_name, add_callback,
-                                       variant_suffix=suffix)
+                                       variant_suffix=suffix, fade=False)
 
     def _get_generator(self):
         print("[DEBUG] populate_vehicles: rebuilding sidebar vehicle list")
@@ -920,8 +928,7 @@ class Sidebar(QFrame):
             return mw.tabs.get("generator")
         return None
 
-    def _is_fully_in_project(self, carid: str, project_keys: set) -> bool:
-        variants = _get_vehicle_variants(carid)
+    def _is_fully_in_project(self, carid: str, project_keys: set, variants: list) -> bool:
         for suffix, _ in variants:
             from gui.tabs.generator import _make_project_key
             if _make_project_key(carid, suffix) not in project_keys:
@@ -1003,6 +1010,7 @@ class Sidebar(QFrame):
         name:     str,
         variants: List[Tuple[str, str]],
         callback: Callable,
+        fade:     bool = True,
     ):
         is_custom = carid in state.added_vehicles
         expander = VehicleVariantExpander(carid, name, variants, parent=self,
@@ -1012,7 +1020,8 @@ class Sidebar(QFrame):
         )
         self._variant_expanders[carid] = expander
         self._insert_sorted(expander, name)
-        fade_in(expander, 180)
+        if fade:
+            fade_in(expander, 180)
         self._attach_hover_preview(expander._header, carid, "")
         for suffix, label in variants:
             if suffix in expander._buttons:
@@ -1022,7 +1031,7 @@ class Sidebar(QFrame):
                 )
 
     def _add_vehicle_card(self, carid: str, name: str, callback: Callable,
-                          variant_suffix: str = ""):
+                          variant_suffix: str = "", fade: bool = True):
         is_custom = carid in state.added_vehicles
         card = VehicleCard(carid, name, parent=self, is_custom=is_custom)
         card.add_requested.connect(
@@ -1031,7 +1040,8 @@ class Sidebar(QFrame):
         self._vehicle_cards.append(card)
         state.sidebar_vehicle_buttons.append((card, carid, name, variant_suffix))
         self._insert_sorted(card, name)
-        fade_in(card, 180)
+        if fade:
+            fade_in(card, 180)
         self._attach_hover_preview(card, carid, variant_suffix, display_name=name)
 
     def _attach_hover_preview(
@@ -1149,6 +1159,9 @@ class Sidebar(QFrame):
 
     def get_mod_name(self) -> str:
         return self._mod_entry.text()
+
+    def focus_mod_name(self) -> None:
+        self._mod_entry.entry.setFocus(Qt.OtherFocusReason)
 
     def get_author(self) -> str:
         return self._author_entry.text()

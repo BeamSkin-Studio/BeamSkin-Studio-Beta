@@ -32,15 +32,25 @@ def looks_like_software(renderer_name: str) -> bool:
 
 
 def group_bounds(model) -> list[tuple[np.ndarray, np.ndarray]]:
-    out = []
-    for g in model.groups:
-        pos = model.vertices[g.first:g.first + g.count, :3]
+    nan = np.full(3, np.nan)
+    out = [(nan, nan)] * len(model.groups)
+    drawn = [(i, g.first, g.first + g.count) for i, g in enumerate(model.groups) if g.count > 0]
+    known = lows = highs = np.empty(0)
+    if drawn and all(a[2] == b[1] for a, b in zip(drawn, drawn[1:])):
+        start = drawn[0][1]
+        columns = model.vertices[start:drawn[-1][2], :3].T
+        at = np.array([first for _i, first, _end in drawn]) - start
+        lows = np.stack([np.minimum.reduceat(column, at) for column in columns], axis=1)
+        highs = np.stack([np.maximum.reduceat(column, at) for column in columns], axis=1)
+        known = np.isfinite(lows).all(axis=1) & np.isfinite(highs).all(axis=1)
+    for k, (i, first, end) in enumerate(drawn):
+        if len(known) and known[k]:
+            out[i] = lows[k], highs[k]
+            continue
+        pos = model.vertices[first:end, :3]
         pos = pos[np.isfinite(pos).all(axis=1)]
-        if pos.shape[0] == 0:
-            nan = np.full(3, np.nan)
-            out.append((nan, nan))
-        else:
-            out.append((pos.min(axis=0), pos.max(axis=0)))
+        if pos.shape[0]:
+            out[i] = pos.min(axis=0), pos.max(axis=0)
     return out
 
 
@@ -173,6 +183,11 @@ def surface_material_mode(material) -> str:
     return "opaque"
 
 
+def _median(rows: np.ndarray) -> np.ndarray:
+    ordered, half = np.sort(rows, axis=0), len(rows) // 2
+    return ordered[half] if len(rows) % 2 else (ordered[half - 1] + ordered[half]) / 2.0
+
+
 def _fit_box(model, bounds, visible: set[str]):
     if model is None:
         return None
@@ -185,7 +200,7 @@ def _fit_box(model, bounds, visible: set[str]):
         return None
     lows, highs = np.array(lows), np.array(highs)
     centers = (lows + highs) / 2.0
-    dist = np.linalg.norm(centers - np.median(centers, axis=0), axis=1)
+    dist = np.linalg.norm(centers - _median(centers), axis=1)
     keep = dist <= max(float(np.percentile(dist, 90)) * 3.0, 1e-6)
     return lows[keep].min(axis=0), highs[keep].max(axis=0), int(keep.sum()), len(keep)
 

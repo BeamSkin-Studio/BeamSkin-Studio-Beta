@@ -2,14 +2,19 @@
 import os
 import sys
 import threading
-import platform
+from importlib.util import find_spec
 
 if getattr(sys, "frozen", False):
     script_dir = os.path.dirname(sys.executable)
 else:
     script_dir = os.path.dirname(os.path.abspath(__file__))
 
+from utils import session_log
+session_log.start()
+
 os.chdir(script_dir)
+
+os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")
 
 try:
     from core.settings import ensure_first_run_seed
@@ -17,18 +22,20 @@ try:
 except Exception as _e:
     print(f"[WARNING] Could not seed first-run data: {_e}")
 
-try:
-    from core.settings import is_file_logging_enabled, is_file_logging_append
-    from utils.file_logger import start_file_logging
-
-    if is_file_logging_enabled():
-        start_file_logging(append=is_file_logging_append())
-except Exception as _e:
-    print(f"[WARNING] Could not initialize file logging: {_e}")
-
 print(f"[DEBUG] Working directory: {os.getcwd()}")
-print(f"[DEBUG] Platform: {platform.system()}")
+print(f"[DEBUG] Platform: {sys.platform}")
 print(f"[DEBUG] Frozen: {getattr(sys, 'frozen', False)}")
+
+
+def tell_splash_screen():
+    try:
+        import tempfile
+        path = os.path.join(tempfile.gettempdir(), "BeamSkinStudio_ready.signal")
+        with open(path, "w") as f:
+            f.write("ready")
+        print(f"[DEBUG] Wrote ready signal to: {path}")
+    except Exception as e:
+        print(f"[DEBUG] Could not write ready signal: {e}")
 
 
 def show_error_and_exit(title: str, message: str, detail: str = None):
@@ -36,6 +43,7 @@ def show_error_and_exit(title: str, message: str, detail: str = None):
     if detail:
         full_message += f"\n\nDetails:\n{detail}"
 
+    tell_splash_screen()
     print(f"\n[FATAL] {title}")
     print(f"        {message}")
     if detail:
@@ -50,9 +58,17 @@ def show_error_and_exit(title: str, message: str, detail: str = None):
         if detail:
             box.setDetailedText(detail)
         box.setIcon(QMessageBox.Critical)
+        report = None
+        if detail:
+            box.setInformativeText("Create a report and send it to us on Discord or GitHub, so that we can fix it.")
+            report = box.addButton("Create report", QMessageBox.AcceptRole)
+            box.addButton(QMessageBox.Close)
         box.exec()
-    except Exception:
-        pass
+        if report is not None and box.clickedButton() is report:
+            from core import problem_report
+            problem_report.show_in_folder(problem_report.write(f"(from the error message at the start: {title})"))
+    except Exception as e:
+        print(f"[WARNING] show_error_and_exit: {type(e).__name__}: {e}")
 
     sys.exit(1)
 
@@ -64,12 +80,7 @@ REQUIRED_PACKAGES = {
     "numpy":          "numpy",
 }
 
-missing = []
-for module, pip_name in REQUIRED_PACKAGES.items():
-    try:
-        __import__(module)
-    except ImportError:
-        missing.append(pip_name)
+missing = [pip_name for module, pip_name in REQUIRED_PACKAGES.items() if find_spec(module) is None]
 
 if missing:
     show_error_and_exit(
@@ -123,10 +134,11 @@ if __name__ == "__main__":
         show_error_and_exit("Missing Core Files",
                             "A required core module could not be loaded.", str(e))
 
-    from PySide6.QtWidgets import QApplication
     from PySide6.QtCore import Qt, QTimer
+    from gui.application import BeamSkinApplication, prepare_linux
 
-    app = QApplication(sys.argv)
+    prepare_linux()
+    app = BeamSkinApplication(sys.argv)
     app.setApplicationName("BeamSkin Studio")
     app.setApplicationDisplayName("BeamSkin Studio")
     app.setHighDpiScaleFactorRoundingPolicy(
@@ -165,7 +177,8 @@ if __name__ == "__main__":
     print(f"\n[DEBUG] ========================================")
     print(f"[DEBUG] BeamSkin Studio Starting...")
     print(f"[DEBUG] Version: {CURRENT_VERSION}")
-    print(f"[DEBUG] Platform: {platform.system()} {platform.release()}")
+    _version = sys.getwindowsversion()[:3] if sys.platform == "win32" else (os.uname().release,)
+    print(f"[DEBUG] Platform: {sys.platform} {'.'.join(map(str, _version))}")
     print(f"[DEBUG] ========================================\n")
 
     set_app_instance(window, colors)
@@ -177,14 +190,8 @@ if __name__ == "__main__":
     window.raise_()
     window.activateWindow()
 
-    try:
-        import tempfile
-        _signal_path = os.path.join(tempfile.gettempdir(), "BeamSkinStudio_ready.signal")
-        with open(_signal_path, "w") as _f:
-            _f.write("ready")
-        print(f"[DEBUG] Wrote ready signal to: {_signal_path}")
-    except Exception as _e:
-        print(f"[DEBUG] Could not write ready signal: {_e}")
+    tell_splash_screen()
+    QTimer.singleShot(2500, window.look_at_last_session)
 
     def _do_connection_check():
         from utils.connection import check_connection
@@ -231,6 +238,10 @@ if __name__ == "__main__":
 
     def show_startup_sequence():
         print("[DEBUG] show_startup_sequence called")
+        try:
+            window.start_cache_upkeep()
+        except Exception as e:
+            print(f"[WARNING] cache upkeep not started: {type(e).__name__}: {e}")
         try:
             from core.settings import is_setup_complete
             from gui.components.dialogs import run_startup_sequence
@@ -284,10 +295,6 @@ if __name__ == "__main__":
             release_global_lock()
         except Exception:
             pass
-        try:
-            from utils.file_logger import stop_file_logging
-            stop_file_logging()
-        except Exception:
-            pass
+        session_log.ended()
 
     sys.exit(exit_code)

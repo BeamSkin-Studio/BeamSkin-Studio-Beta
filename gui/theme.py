@@ -1,9 +1,10 @@
 from __future__ import annotations
 import re
+import sys
 from typing import Optional
 
 from PySide6.QtCore import QPropertyAnimation, QEasingCurve, QRect, QSequentialAnimationGroup
-from PySide6.QtGui import QColor, QFont
+from PySide6.QtGui import QColor, QFont, QFontMetricsF
 from PySide6.QtWidgets import (QWidget, QGraphicsDropShadowEffect,
                                 QGraphicsOpacityEffect, QApplication)
 
@@ -215,6 +216,24 @@ def _restyle_one(w: QWidget, pattern: re.Pattern, lower_map: dict[str, str]) -> 
 FONT_FAMILY = "Segoe UI"
 FONT_MONO   = "Consolas"
 
+_SAMPLE = "The quick brown fox jumps over the lazy dog, Save as 0123456789"
+_SEGOE_WIDTHS = {QFont.Weight.Normal: 0.4637, QFont.Weight.DemiBold: 0.4763, QFont.Weight.Bold: 0.497}
+_stretches: dict = {}
+
+
+def _fit_width(f: QFont) -> None:
+    weight = f.weight()
+    if weight not in _stretches:
+        if QApplication.instance() is None:
+            return
+        probe = QFont(f)
+        probe.setPixelSize(100)
+        width = QFontMetricsF(probe).horizontalAdvance(_SAMPLE) / 100 / len(_SAMPLE)
+        wanted = _SEGOE_WIDTHS.get(weight, _SEGOE_WIDTHS[QFont.Weight.Normal])
+        _stretches[weight] = max(80, min(100, round(100 * wanted / width))) if width > 0 else 100
+    if _stretches[weight] < 100:
+        f.setStretch(_stretches[weight])
+
 
 def font(size: int = 13, weight: str = "normal", italic: bool = False) -> QFont:
     f = QFont(FONT_FAMILY, size)
@@ -223,6 +242,8 @@ def font(size: int = 13, weight: str = "normal", italic: bool = False) -> QFont:
     elif weight == "semibold":
         f.setWeight(QFont.Weight.DemiBold)
     f.setItalic(italic)
+    if sys.platform != "win32":
+        _fit_width(f)
     return f
 
 

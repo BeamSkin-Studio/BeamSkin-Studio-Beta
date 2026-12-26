@@ -2,7 +2,6 @@ import os
 import sys
 import json
 import shutil
-import platform
 from typing import Optional
 
 
@@ -51,11 +50,11 @@ def get_install_dir() -> str:
 
 
 def _default_data_dir() -> str:
-    system = platform.system()
-    print(f"[DEBUG] _default_data_dir: platform.system()={system!r}")
-    if system == "Windows":
+    system = sys.platform
+    print(f"[DEBUG] _default_data_dir: platform={system!r}")
+    if system == "win32":
         base = os.environ.get("APPDATA") or os.path.expanduser(r"~\AppData\Roaming")
-    elif system == "Darwin":
+    elif system == "darwin":
         base = os.path.expanduser("~/Library/Application Support")
     else:
         base = os.environ.get("XDG_DATA_HOME") or os.path.expanduser("~/.local/share")
@@ -199,6 +198,29 @@ def get_data_dir() -> str:
     return chosen
 
 
+def data_dir_from(chosen: str) -> str:
+    current = os.path.normcase(os.path.abspath(get_data_dir()))
+    wanted = os.path.normcase(os.path.abspath(chosen))
+    if wanted == current:
+        return get_data_dir()
+    if wanted.startswith(current + os.sep):
+        return ""
+    try:
+        trial = os.path.join(chosen, f"beamskin_write_test_{os.getpid()}.tmp")
+        with open(trial, "x"):
+            pass
+        os.remove(trial)
+        names = os.listdir(chosen)
+    except OSError as e:
+        print(f"[DEBUG] data_dir_from: {chosen!r} cannot hold the data: {e}")
+        return ""
+    if (not names or "app_settings.json" in names
+            or os.path.basename(os.path.abspath(chosen)).lower() == APP_DIRNAME.lower()):
+        return chosen
+    inside = os.path.join(chosen, APP_DIRNAME)
+    return get_data_dir() if os.path.normcase(os.path.abspath(inside)) == current else inside
+
+
 def set_data_dir(new_dir: str, migrate: bool = True) -> bool:
     print(f"[DEBUG] set_data_dir: called with new_dir={new_dir!r} migrate={migrate}")
     global _cached_data_dir
@@ -264,6 +286,20 @@ def set_data_dir(new_dir: str, migrate: bool = True) -> bool:
     return ok
 
 
+def skin_template_dir(carid: str, suffix: str = "", vehicles_dir: str = "") -> str:
+    car_dir = os.path.join(vehicles_dir or get_vehicles_dir(), carid)
+    name = f"SKINNAME{suffix.upper()}"
+    path = os.path.join(car_dir, name)
+    if not os.path.isdir(path):
+        try:
+            for entry in os.listdir(car_dir):
+                if entry.lower() == name.lower() and os.path.isdir(os.path.join(car_dir, entry)):
+                    return os.path.join(car_dir, entry)
+        except OSError:
+            pass
+    return path
+
+
 def get_vehicles_dir() -> str:
     global _cached_vehicles_dir
     if _cached_vehicles_dir is not None:
@@ -305,12 +341,6 @@ def get_projects_dir() -> str:
     return path
 
 
-def get_log_path() -> str:
-    path = os.path.join(get_data_dir(), "app_log.txt")
-    print(f"[DEBUG] get_log_path: {path!r}")
-    return path
-
-
 def get_settings_path() -> str:
     path = os.path.join(get_data_dir(), "app_settings.json")
     print(f"[DEBUG] get_settings_path: {path!r}")
@@ -349,14 +379,11 @@ def ensure_first_run_seed() -> None:
 
 
 _DEFAULT_SETTINGS = {
-    "first_launch": True,
     "setup_complete": False,
     "beamng_install": "",
     "mods_folder": "",
     "theme_mode": "dark",
     "texture_previews_enabled": True,
-    "file_logging_enabled": False,
-    "file_logging_append": False,
     "preview_renderer": "auto",
 }
 
@@ -364,21 +391,22 @@ app_settings: dict = dict(_DEFAULT_SETTINGS)
 
 
 def _reload_app_settings() -> None:
-    global app_settings
     path = get_settings_path()
     print(f"[DEBUG] _reload_app_settings: reading {path!r}")
     if os.path.exists(path):
         try:
             with open(path, "r", encoding="utf-8") as f:
                 loaded = json.load(f)
-            app_settings = {**_DEFAULT_SETTINGS, **loaded}
+            app_settings.clear()
+            app_settings.update({**_DEFAULT_SETTINGS, **loaded})
             print(f"[DEBUG] _reload_app_settings: loaded keys={list(loaded.keys())}, "
                   f"merged app_settings={app_settings}")
             return
         except Exception as e:
             print(f"[WARNING] settings: could not read {path}: {e}")
     print("[DEBUG] _reload_app_settings: file missing or unreadable, using defaults")
-    app_settings = dict(_DEFAULT_SETTINGS)
+    app_settings.clear()
+    app_settings.update(_DEFAULT_SETTINGS)
 
 
 def save_settings():
@@ -457,26 +485,6 @@ def mark_setup_complete():
     save_settings()
     print("[DEBUG] First-time setup marked as complete")
 
-def is_file_logging_enabled() -> bool:
-    value = app_settings.get("file_logging_enabled", False)
-    print(f"[DEBUG] is_file_logging_enabled: {value}")
-    return value
-
-def set_file_logging_enabled(enabled: bool):
-    print(f"[DEBUG] set_file_logging_enabled: {bool(enabled)}")
-    app_settings["file_logging_enabled"] = bool(enabled)
-    save_settings()
-
-def is_file_logging_append() -> bool:
-    value = app_settings.get("file_logging_append", False)
-    print(f"[DEBUG] is_file_logging_append: {value}")
-    return value
-
-def set_file_logging_append(append: bool):
-    print(f"[DEBUG] set_file_logging_append: {bool(append)}")
-    app_settings["file_logging_append"] = bool(append)
-    save_settings()
-
 
 def get_preview_renderer() -> str:
     value = str(app_settings.get("preview_renderer", "auto") or "auto")
@@ -497,4 +505,47 @@ def is_discord_presence_enabled() -> bool:
 def set_discord_presence_enabled(enabled: bool):
     print(f"[DEBUG] set_discord_presence_enabled: {bool(enabled)}")
     app_settings["discord_presence"] = bool(enabled)
+    save_settings()
+
+
+def _int_setting(key: str, default: int) -> int:
+    try:
+        return max(0, int(app_settings.get(key, default)))
+    except (TypeError, ValueError):
+        return default
+
+
+def get_preview_ram_limit_mb() -> int:
+    return _int_setting("preview_ram_limit_mb", 0)
+
+
+def set_preview_ram_limit_mb(mb: int):
+    print(f"[DEBUG] set_preview_ram_limit_mb: {mb}")
+    app_settings["preview_ram_limit_mb"] = max(0, int(mb))
+    save_settings()
+
+
+def get_preview_vram_limit_mb() -> int:
+    return _int_setting("preview_vram_limit_mb", 0)
+
+
+def set_preview_vram_limit_mb(mb: int):
+    print(f"[DEBUG] set_preview_vram_limit_mb: {mb}")
+    app_settings["preview_vram_limit_mb"] = max(0, int(mb))
+    save_settings()
+
+
+CACHE_OFF = -1
+
+
+def get_cache_disk_limit_gb() -> int:
+    try:
+        return max(CACHE_OFF, int(app_settings.get("cache_disk_limit_gb", 10)))
+    except (TypeError, ValueError):
+        return 10
+
+
+def set_cache_disk_limit_gb(gb: int):
+    print(f"[DEBUG] set_cache_disk_limit_gb: {gb}")
+    app_settings["cache_disk_limit_gb"] = max(CACHE_OFF, int(gb))
     save_settings()

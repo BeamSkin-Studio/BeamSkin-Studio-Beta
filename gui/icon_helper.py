@@ -23,6 +23,13 @@ def _resolve_icon_path() -> str:
 _ICO_PATH: str = _resolve_icon_path()
 
 
+def logo_path(white: bool = True) -> str:
+    icons = os.path.dirname(_ICO_PATH)
+    name = "BeamSkin_Studio_" + ("White" if white else "Black")
+    small = os.path.join(icons, name + "_small.png")
+    return small if os.path.exists(small) else os.path.join(icons, name + ".png")
+
+
 def set_window_icon(window: QWidget) -> None:
     print(f"[DEBUG] set_window_icon: applying icon to {type(window).__name__}")
     if os.path.exists(_ICO_PATH):

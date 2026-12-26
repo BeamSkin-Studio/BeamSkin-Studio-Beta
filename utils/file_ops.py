@@ -1,3 +1,5 @@
+from __future__ import annotations
+
 import os
 import shutil
 import tempfile
@@ -6,6 +8,8 @@ import re
 import json
 
 from utils import config_helper
+
+from core.settings import skin_template_dir
 
 try:
     from core.settings import get_vehicles_dir, get_vehicle_previews_dir
@@ -36,7 +40,7 @@ def _is_builtin_carid(carid: str) -> bool:
 def _variant_folder_protected(carid: str, suffix_upper: str) -> bool:
     if is_rebadge_suffix(carid, suffix_upper.lower()):
         return True
-    existing = os.path.join(get_vehicles_dir(), carid, f"SKINNAME{suffix_upper}")
+    existing = skin_template_dir(carid, suffix_upper)
     return os.path.isdir(existing)
 
 def sanitize_skin_id(name):
@@ -60,7 +64,7 @@ def create_vehicle_folders(carid):
     if _is_builtin_carid(carid):
         print(f"[ERROR] '{carid}' is a built-in vehicle — refusing to create/overwrite its folder")
         raise ValueError(f"'{carid}' is a built-in vehicle and cannot be overwritten")
-    vehicle_path = os.path.join(get_vehicles_dir(), carid, "SKINNAME")
+    vehicle_path = skin_template_dir(carid)
     os.makedirs(vehicle_path, exist_ok=True)
     return True
 
@@ -68,7 +72,7 @@ def create_variant_folders(carid, suffix_upper):
     if _variant_folder_protected(carid, suffix_upper):
         print(f"[ERROR] '{carid}/SKINNAME{suffix_upper}' already exists — refusing to overwrite it")
         raise ValueError(f"'{carid}+{suffix_upper}' already exists and cannot be overwritten")
-    variant_path = os.path.join(get_vehicles_dir(), carid, f"SKINNAME{suffix_upper}")
+    variant_path = skin_template_dir(carid, suffix_upper)
     os.makedirs(variant_path, exist_ok=True)
     return True
 
@@ -95,7 +99,7 @@ def delete_variant_folders(carid, suffix_upper):
         print(f"[ERROR] '{carid}/SKINNAME{suffix_upper}' is a built-in rebadge — refusing to delete it")
         raise ValueError(f"'{carid}+{suffix_upper}' is a built-in vehicle and cannot be deleted")
     try:
-        variant_path = os.path.join(get_vehicles_dir(), carid, f"SKINNAME{suffix_upper}")
+        variant_path = skin_template_dir(carid, suffix_upper)
         if os.path.exists(variant_path):
             shutil.rmtree(variant_path)
         return True
@@ -621,7 +625,7 @@ def create_single_skin_mod(
         dds_identifier = skin_id
         dds_filename = os.path.basename(dds_path)
 
-        template_path = os.path.join(get_vehicles_dir(), vehicle_id, "SKINNAME")
+        template_path = skin_template_dir(vehicle_id)
 
         if not os.path.exists(template_path):
             raise FileNotFoundError(
@@ -732,7 +736,7 @@ def create_multi_skin_mod(
             dds_identifier = skin_id
             dds_filename = os.path.basename(dds_path)
 
-            template_path = os.path.join(get_vehicles_dir(), vehicle_id, "SKINNAME")
+            template_path = skin_template_dir(vehicle_id)
 
             if not os.path.exists(template_path):
                 print(f"[WARNING] No template found for vehicle '{vehicle_id}', skipping...")

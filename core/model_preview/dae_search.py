@@ -4,19 +4,24 @@ import json
 import os
 import re
 import tempfile
+from concurrent.futures import ThreadPoolExecutor
 from typing import Optional
 
 from .cdae_geometry import COMPILED_SHAPE_EXTS, is_compiled_shape, object_names, shape_stem
-from .mesh_matching import exact_names, match_mesh_names
+from .dae_geometry import keep_text, open_text
+from .mesh_matching import MeshNames
 from .vehicle_fs import VehicleFS
 
 CACHE_DIR = os.path.join(tempfile.gettempdir(), "BeamSkinStudio_preview")
 
+_KEY = "mesh-names"
 _NODE_TAG = re.compile(rb"<(?:[\w.-]+:)?node\b([^>]*)>")
 _ATTR = re.compile(rb'\b(?:name|id)\s*=\s*"([^"]*)"')
 _NAME_MEM: dict[str, frozenset] = {}
 _NAME_DISK = os.path.join(CACHE_DIR, "dae_names.json")
 _disk: Optional[dict] = None
+_unsaved = [False]
+_WORKERS = max(1, min(6, (os.cpu_count() or 2) - 1))
 
 
 def _disk_cache() -> dict:
@@ -24,29 +29,93 @@ def _disk_cache() -> dict:
     if _disk is None:
         try:
             with open(_NAME_DISK, "r", encoding="utf-8") as f:
-                _disk = json.load(f)
-            if not isinstance(_disk, dict):
-                _disk = {}
-        except (OSError, ValueError):
+                _disk = {k: v for k, v in json.load(f).items() if k.startswith(_KEY)}
+        except (OSError, ValueError, AttributeError):
             _disk = {}
     return _disk
 
 
 def _save_disk_cache():
+    from . import disk_cache
+    if not _unsaved[0] or not disk_cache.enabled():
+        return
+    _unsaved[0] = False
     try:
         os.makedirs(CACHE_DIR, exist_ok=True)
         tmp = _NAME_DISK + ".tmp"
         with open(tmp, "w", encoding="utf-8") as f:
-            json.dump(_disk or {}, f)
+            json.dump(dict(_disk or {}), f)
         os.replace(tmp, _NAME_DISK)
     except OSError:
         pass
 
 
+def _node_tags(data: bytes):
+    if b"<COLLADA" not in data[:4096] or len(data) < 65536:
+        yield from _NODE_TAG.finditer(data)
+        return
+    import numpy as np
+    step = 1 << 22
+    chars = np.frombuffer(data, dtype=np.uint8)
+    for start in range(0, len(data), step):
+        for i in np.flatnonzero(chars[start:start + step] == 60).tolist():
+            i += start
+            if data[i + 1:i + 2] == b"n":
+                tag = _NODE_TAG.match(data, i)
+                if tag is not None:
+                    yield tag
+
+
+def _outside_geometry(size: int, read) -> Optional[bytes]:
+    step = 1 << 16
+    head = read(0, step)
+    while (first := head.find(b"<library_geometries")) < 0:
+        if len(head) >= min(size, 1 << 22):
+            return None
+        step *= 8
+        head = read(0, step)
+    step = 1 << 18
+    while True:
+        start = max(first, size - step)
+        tail = read(start, size - start)
+        last = tail.rfind(b"</library_geometries>")
+        if last >= 0:
+            break
+        if start == first:
+            return None
+        step *= 8
+    text = head[:first] + tail[last:]
+    if b"<library_visual_scenes" not in text or b"<instance_node" in text:
+        return None
+    return text
+
+
+def _names_in(vfs: VehicleFS, vpath: str) -> frozenset[str]:
+    shape = vfs.shape_file(vpath)
+    if is_compiled_shape(vpath):
+        return frozenset(object_names(shape))
+    form = shape.compiled() if hasattr(shape, "compiled") else None
+    names = object_names(form) if form is not None else None
+    if names:
+        return frozenset(names)
+    size = vfs.size_in_parts(vpath)
+    if size is not None:
+        text = _outside_geometry(size, lambda start, length: vfs.read_part(vpath, start, length))
+        return _scene_node_names(vfs.read(vpath) if text is None else text)
+    data = open_text(shape)
+    if data is None:
+        data = vfs.read_many([vpath])[0]
+        if data is None:
+            data = vfs.read(vpath)
+        keep_text(shape, data)
+    text = _outside_geometry(len(data), lambda start, length: data[start:start + length])
+    return _scene_node_names(data if text is None else text)
+
+
 def _scene_node_names(data: bytes) -> frozenset[str]:
     return frozenset(
         attribute.decode("utf-8", "replace")
-        for tag in _NODE_TAG.finditer(data)
+        for tag in _node_tags(data)
         for attribute in _ATTR.findall(tag.group(1))
     )
 
@@ -64,22 +133,57 @@ def shape_files(vfs: VehicleFS, prefix: str, recursive: bool = True) -> list[str
     return sorted(out, key=str.lower)
 
 
-def dae_names(vfs: VehicleFS, vpath: str) -> frozenset:
-    key = "scene-nodes|" + "|".join(str(p) for p in vfs.stamp(vpath))
-    hit = _NAME_MEM.get(key)
-    if hit is not None:
-        return hit
+def _name_key(stamp: tuple) -> str:
+    return "|".join((_KEY, *map(str, stamp)))
+
+
+def _keep_names(key: str, names: frozenset) -> None:
     disk = _disk_cache()
-    if key in disk:
-        names = frozenset(disk[key])
-    else:
-        data = vfs.read(vpath)
-        names = (frozenset(object_names(data)) if is_compiled_shape(vpath)
-                 else _scene_node_names(data))
+    if key not in disk:
         disk[key] = sorted(names)
-        _save_disk_cache()
+        _unsaved[0] = True
     _NAME_MEM[key] = names
+
+
+def dae_names(vfs: VehicleFS, vpath: str) -> frozenset:
+    key = _name_key(vfs.stamp(vpath))
+    names = _NAME_MEM.get(key)
+    if names is None:
+        known = _disk_cache().get(key)
+        names = _names_in(vfs, vpath) if known is None else frozenset(known)
+        _keep_names(key, names)
     return names
+
+
+def _read_names(vfs: VehicleFS, vpaths: list) -> None:
+    def read(vpath):
+        try:
+            dae_names(vfs, vpath)
+        except Exception:
+            pass
+
+    if len(vpaths) > 1:
+        _disk_cache()
+        with ThreadPoolExecutor(max_workers=min(_WORKERS, len(vpaths)),
+                                thread_name_prefix="dae-names") as pool:
+            list(pool.map(read, vpaths))
+
+
+def read_common_names(vfs: VehicleFS) -> None:
+    vpaths = shape_files(vfs, "vehicles/common/")
+    for vpath, stamp in zip(vpaths, vfs.stamps(vpaths)):
+        key = _name_key(stamp)
+        if key in _NAME_MEM:
+            continue
+        try:
+            shape = vfs.shape_file(vpath)
+            if not is_compiled_shape(vpath):
+                shape = shape.compiled() if hasattr(shape, "compiled") else None
+            names = object_names(shape) if shape is not None else None
+        except (OSError, ValueError):
+            continue
+        if names:
+            _keep_names(key, frozenset(names))
 
 
 def _squash(text: str) -> str:
@@ -112,20 +216,16 @@ def find_extra_daes(
     extra_dirs=(),
     shallow_dirs=(),
     mesh_dirs=None,
-    exact_only=(),
 ) -> list[tuple[str, frozenset]]:
     if not wanted:
         return []
-    exact_only = {n.casefold() for n in exact_only}
-    names_of: dict[str, tuple] = {}
+    looked_for = MeshNames(wanted)
 
     def hits_of(vpath: str) -> frozenset:
         try:
-            names = dae_names(vfs, vpath)
+            return frozenset(looked_for.find(dae_names(vfs, vpath)))
         except (OSError, KeyError):
             return frozenset()
-        names_of[vpath] = tuple(names)
-        return frozenset(match_mesh_names(wanted, names, exact_only))
 
     found: dict[str, frozenset] = {}
     scanned: set[str] = set()
@@ -138,42 +238,42 @@ def find_extra_daes(
             pack = d[:cut + 1]
             if pack.count("/") >= 3 and (pack, True) not in searches:
                 searches.append((pack, True))
+    todo = []
     for prefix, recursive in searches:
         for vpath in shape_files(vfs, prefix, recursive=recursive):
             if vpath.lower() in scanned:
                 continue
             scanned.add(vpath.lower())
-            hits = hits_of(vpath)
-            if hits:
-                found[vpath] = hits
+            todo.append(vpath)
+    _read_names(vfs, todo)
+    for vpath in todo:
+        hits = hits_of(vpath)
+        if hits:
+            found[vpath] = hits
 
-    covered = set()
-    for vpath in found:
-        covered |= {n for n in wanted if n.casefold() in exact_names(wanted, names_of.get(vpath, ()))}
-    uncovered = set(wanted) - covered
+    uncovered = set(wanted).difference(*found.values())
     if uncovered:
         key = _squash(variant)
         tokens = _common_asset_tokens(uncovered)
+        likely, others = [], []
         for vpath in shape_files(vfs, "vehicles/common/"):
             if vpath.lower() in scanned:
                 continue
             path = _squash(vpath)
-            if not ((key and key in path) or any(token in path for token in tokens)):
-                continue
-            hits = hits_of(vpath) & uncovered
-            if hits:
-                found[vpath] = frozenset(hits)
-
-    exact_anywhere = set(exact_only)
-    for vpath in found:
-        exact_anywhere |= exact_names(wanted, names_of.get(vpath, ()))
-    for vpath in list(found):
-        hits = found[vpath] & frozenset(
-            match_mesh_names(wanted, names_of.get(vpath, ()), exact_anywhere))
-        if hits:
-            found[vpath] = hits
-        else:
-            del found[vpath]
+            named = (key and key in path) or any(token in path for token in tokens)
+            (likely if named else others).append(vpath)
+        for todo in (likely, others):
+            if not uncovered:
+                break
+            _read_names(vfs, todo)
+            read: set = set()
+            for vpath in todo:
+                hits = hits_of(vpath) & uncovered
+                if hits:
+                    found[vpath] = hits
+                    read |= hits
+            uncovered -= read
+    _save_disk_cache()
 
     if mesh_dirs:
         def rank(vpath: str, folder: str) -> int:

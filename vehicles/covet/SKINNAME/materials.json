@@ -10,7 +10,7 @@
         "baseColorMap": "/vehicles/covet/covet_main_b.color.png",
         "metallicMap": "/vehicles/covet/covet_main_m.data.png",
         "metallicFactor": 1,
-        "normalMap": "vehicles/covet/covet_n.dds",
+        "normalMap": "/vehicles/covet/covet_main_nm.normal.png",
         "roughnessMap": "/vehicles/covet/covet_main_r.data.png",
         "useAnisotropic": true
       },
@@ -24,7 +24,7 @@
         "metallicFactor": 0,
         "clearCoatMap": "/vehicles/covet/covet_main_cc.data.png",
         "normalMap": "/vehicles/covet/covet_main_nm.normal.png",
-        "opacityMap": "/vehicles/covet/covet_main_alt_c.data.png",
+        "opacityMap": "/vehicles/covet/covet_main_c.data.png",
         "baseColorMap": "vehicles/covet/SKINNAME/covet_skin_SKINNAME.dds",
 		"detailNormalMap": "/vehicles/common/orange_peel_n.normal.png",
         "detailNormalMapStrength": 0.15,

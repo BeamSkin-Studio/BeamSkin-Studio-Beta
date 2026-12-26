@@ -49,8 +49,16 @@ def layer_refs(layer: dict, variant: bool) -> Optional[dict]:
     return refs
 
 
-def stack_files(layers: list) -> list:
-    out = []
+_SKIN_SOURCES = {"palette": ("color_map_path", "color_map_path_2"),
+                 "emissive": ("emissive_dds_path", "emissive_dds_path_2")}
+
+
+def skin_files(skin: Optional[dict]) -> list:
+    return [path for keys in _SKIN_SOURCES.values() for path in map(_file, map((skin or {}).get, keys)) if path]
+
+
+def stack_files(layers: list, skin: Optional[dict] = None) -> list:
+    out = skin_files(skin)
     for layer in layers or ():
         for variant in (False, True):
             refs = layer_refs(layer, variant)
@@ -62,23 +70,42 @@ def stack_files(layers: list) -> list:
     return list(dict.fromkeys(out))
 
 
-def load_stack_images(layers: list, load: Callable) -> dict:
-    from .preview_jobs import parallel_map
-    from . import mip_cache
+_VALUES = {"opacity", "roughness", "metallic", "opacity_detail", "roughness_detail", "metallic_detail"}
+
+
+def _colour_files(layers: list, skin: Optional[dict] = None) -> set:
+    out = set(skin_files(skin))
+    for layer in layers or ():
+        for variant in (False, True):
+            for name, value in (layer_refs(layer, variant) or {}).items():
+                if name not in _VALUES and value:
+                    out.update(value if isinstance(value, tuple) else (value,))
+    return out
+
+
+def load_stack_images(layers: list, load: Callable, known: Optional[dict] = None,
+                      skin: Optional[dict] = None) -> dict:
+    from .preview_jobs import _stamp, parallel_map
+
+    files, colours = stack_files(layers, skin), _colour_files(layers, skin)
+    before = dict(known or {})
 
     def one(path):
+        key = (_stamp(path), path not in colours)
+        if key[0] is not None and key in before:
+            return key, before[key]
         try:
-            image = load(path)
+            image = load(path, path not in colours)
         except Exception as e:
             print(f"[WARNING] model preview layers: {path}: {type(e).__name__}: {e}")
-            return None
-        if image is None or (hasattr(image, "isNull") and image.isNull()):
-            return None
-        mip_cache.put(image)
-        return image
+            return key, None
+        return key, image
 
-    files = stack_files(layers)
-    return {path: image for path, image in zip(files, parallel_map(one, files)) if image is not None}
+    made = parallel_map(one, files)
+    if known is not None:
+        known.clear()
+        known.update((key, image) for key, image in made if image is not None)
+    return {path: image for path, (_key, image) in zip(files, made) if image is not None}
 
 
 def _skin_stage(material) -> Optional[int]:
@@ -96,6 +123,53 @@ def _stage_for(layer: dict, refs: dict, skin_uv_set, variant: bool) -> dict:
         refs["opacity_detail"], refs["roughness_detail"], refs["metallic_detail"],
         detail_scale_key="detail_scale_2" if variant else "detail_scale",
         skin_uv_set=skin_uv_set)
+
+
+def _palette_layer(layer, path: str):
+    on_uv1 = bool(layer.uv1 & (1 << bm.BASECOLOR))
+    flags = (bm.FLAG_PALETTE_BASECOLOR | bm.FLAG_PALETTE_ROUGHNESS | bm.FLAG_PALETTE_METALLIC
+             | bm.FLAG_PALETTE_CLEARCOAT | bm.FLAG_PALETTE_CLEARCOAT_ROUGHNESS)
+    return dc_replace(layer, maps={**layer.maps, bm.PALETTE: path}, flags=layer.flags | flags,
+                      uv1=(layer.uv1 & ~(1 << bm.PALETTE)) | (on_uv1 << bm.PALETTE))
+
+
+def _glow_layer(layer, path: str, settings: dict):
+    from core.file_ops import glow_stage_fields
+    on_uv1 = bool(layer.uv1 & (1 << bm.BASECOLOR))
+    glow = bm._layer_from_v15(glow_stage_fields(settings, path, on_uv1), lambda value: value)
+    return dc_replace(layer, maps={**layer.maps, bm.EMISSIVE: path},
+                      emissive=glow.emissive, emissive_steady=glow.emissive_steady,
+                      flags=(layer.flags & ~bm.FLAG_INSTANCE_EMISSIVE) | (glow.flags & bm.FLAG_INSTANCE_EMISSIVE),
+                      uv1=(layer.uv1 & ~(1 << bm.EMISSIVE)) | (on_uv1 << bm.EMISSIVE))
+
+
+def apply_skin(templates: dict, skin: Optional[dict], images: dict) -> dict:
+    if not templates or not skin:
+        return templates
+    out = dict(templates)
+    for key, loaded in templates.items():
+        material = getattr(loaded, "material", None)
+        placeholder = placeholder_of(loaded) if material is not None else None
+        if placeholder is None:
+            continue
+        place = _skin_stage(material)
+        layer, used = material.layers[place], []
+        for name, change in (("palette", _palette_layer),
+                             ("emissive", lambda l, path: _glow_layer(l, path, skin))):
+            path = _file(skin.get(_SKIN_SOURCES[name][placeholder == VARIANT_VPATH]))
+            if path in images:
+                layer = change(layer, path)
+                used.append(path)
+        see_through = {}
+        if skin.get("glow_see_through"):
+            see_through = {"translucent": True, "additive": True, "premul": False, "double_sided": True}
+        if used or see_through:
+            layers = list(material.layers)
+            layers[place] = layer
+            out[key] = dc_replace(loaded, material=dc_replace(material, layers=layers, **see_through),
+                                  images={**loaded.images, **{path: images[path] for path in used}},
+                                  srgb={**loaded.srgb, **dict.fromkeys(used, True)})
+    return out
 
 
 def apply_layers(templates: dict, layers: list, images: dict) -> dict:
@@ -118,6 +192,7 @@ def apply_layers(templates: dict, layers: list, images: dict) -> dict:
         if mask_vpath and mask_vpath in loaded.images:
             paint_mask = {"map": mask_vpath, "use_uv": 1 if skin.uv1 & (1 << bm.OPACITY) else None}
         room = max(0, MAX_TOTAL_LAYERS - len(material.layers))
+        place = 1 if skin_i == 0 else len(material.layers)
         new_layers = list(material.layers)
         new_images = dict(loaded.images)
         new_srgb = dict(loaded.srgb)
@@ -136,7 +211,8 @@ def apply_layers(templates: dict, layers: list, images: dict) -> dict:
                 if vpath in images:
                     new_images[vpath] = images[vpath]
                     new_srgb[vpath] = map_type in bm.COLOR_MAPS
-            new_layers.append(built)
+            new_layers.insert(place, built)
+            place += 1
         if len(new_layers) != len(material.layers):
             out[key] = dc_replace(loaded, material=dc_replace(material, layers=new_layers),
                                   images=new_images, srgb=new_srgb)

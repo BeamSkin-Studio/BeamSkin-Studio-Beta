@@ -2,10 +2,12 @@ from __future__ import annotations
 
 import io
 import struct
+from itertools import islice
 
 import numpy as np
 
-from .dae_geometry import DaeParseError, PreviewGroup, PreviewModel, _node_rotation
+from .dae_geometry import (
+    Cancelled, DaeParseError, PreviewGroup, PreviewModel, _always, _node_rotation, bounds)
 
 COMPILED_SHAPE_EXTS = (".cdae", ".cached.dts")
 
@@ -19,6 +21,7 @@ _PACK_VECTORS = (
 )
 _MESH_VECTORS = ("verts", "tverts", "tverts2", "colors", "norms", "encodedNorms",
                  "primitives", "indices", "tangents")
+_SEQUENCE_VALUES = 21
 
 _TYPE_MASK = 3 << 30
 _STRIP = 1 << 30
@@ -53,7 +56,7 @@ def _open_bytes(source) -> bytes:
         return fh.read()
 
 
-def _header(data: bytes) -> tuple[dict, bytes]:
+def _header(data: bytes) -> tuple:
     import msgpack
 
     if len(data) < 8:
@@ -62,7 +65,7 @@ def _header(data: bytes) -> tuple[dict, bytes]:
     if version & 0xFF != _SHAPE_VERSION:
         raise DaeParseError(f"Unsupported compiled shape version {version & 0xFF} (expected 31).")
     header = msgpack.unpackb(data[8:8 + header_size], raw=False, strict_map_key=False)
-    body = data[8 + header_size:]
+    body = memoryview(data)[8 + header_size:]
     if isinstance(header, dict) and header.get("compression"):
         try:
             import zstandard
@@ -75,18 +78,22 @@ def _header(data: bytes) -> tuple[dict, bytes]:
 
 
 def object_names(source) -> list[str]:
-    data = _open_bytes(source) if not isinstance(source, str) else None
-    if data is None:
-        with open(source, "rb") as fh:
-            head = fh.read(8)
-            if len(head) < 8:
-                return []
-            _, header_size = struct.unpack_from("<iI", head, 0)
-            data = head + fh.read(header_size)
+    if hasattr(source, "start"):
+        start = source.start
+    else:
+        data = _open_bytes(source)
+        start = lambda length: data[:length]
+    head = start(1 << 16)
+    if len(head) < 8:
+        return []
+    version, header_size = struct.unpack_from("<iI", head, 0)
+    if version & 0xFF != _SHAPE_VERSION:
+        return []
+    if 8 + header_size > len(head):
+        head = start(8 + header_size)
     try:
         import msgpack
-        _, header_size = struct.unpack_from("<iI", data, 0)
-        header = msgpack.unpackb(data[8:8 + header_size], raw=False, strict_map_key=False)
+        header = msgpack.unpackb(head[8:8 + header_size], raw=False, strict_map_key=False)
     except Exception:
         return []
     names = header.get("objectNames") if isinstance(header, dict) else None
@@ -170,13 +177,13 @@ def parse_cdae(source, uv_set: int = 0) -> PreviewModel:
 
         materials: list[str] = []
         try:
-            for _ in range(int(nxt())):
-                raise DaeParseError("animated shape")
+            for _ in range(int(nxt()) * _SEQUENCE_VALUES):
+                nxt()
             for _ in range(int(nxt())):
                 materials.append(str(nxt()))
                 for _ in range(6):
                     nxt()
-        except (StopIteration, DaeParseError):
+        except (StopIteration, TypeError, ValueError):
             pass
     except StopIteration as e:
         raise DaeParseError("Compiled shape ended early (unsupported variant of the format).") from e
@@ -333,4 +340,225 @@ def parse_cdae(source, uv_set: int = 0) -> PreviewModel:
         bounds_max=vertices[:, :3].max(axis=0),
         warnings=[],
         uv_set_count=2 if has_uv2 else 1,
+        uv_sets_plain=True,
     )
+
+
+class Unusual(DaeParseError):
+    pass
+
+
+def _values(body) -> list:
+    import msgpack
+
+    up = msgpack.Unpacker(io.BytesIO(body), read_size=1 << 16, raw=False, strict_map_key=False,
+                          max_buffer_size=max(len(body), 1 << 20))
+    out: list = []
+    while more := list(islice(up, 4096)):
+        out += more
+    return out
+
+
+def _owners(counts: np.ndarray) -> np.ndarray:
+    ends = np.cumsum(counts)
+    out = np.zeros(int(ends[-1]) + 1, dtype=np.intp)
+    np.add.at(out, ends[:-1], 1)
+    return np.cumsum(out[:-1], out=out[:-1])
+
+
+def _rotations(quats: np.ndarray) -> np.ndarray:
+    q = quats.astype(np.float64) / 32767.0
+    length = np.sqrt((q * q).sum(axis=1, keepdims=True))
+    length[length == 0] = 1.0
+    x, y, z, w = (q / length).T
+    out = np.empty((len(q), 3, 3))
+    out[:, 0, 0], out[:, 1, 0], out[:, 2, 0] = 1 - 2 * (y * y + z * z), 2 * (x * y - z * w), 2 * (x * z + y * w)
+    out[:, 0, 1], out[:, 1, 1], out[:, 2, 1] = 2 * (x * y + z * w), 1 - 2 * (x * x + z * z), 2 * (y * z - x * w)
+    out[:, 0, 2], out[:, 1, 2], out[:, 2, 2] = 2 * (x * z - y * w), 2 * (y * z + x * w), 1 - 2 * (x * x + y * y)
+    return out
+
+
+class CompiledShape:
+
+    def __init__(self, data: bytes):
+        _header_map, body = _header(data)
+        v = _values(body)
+        at = 6
+        vec = {}
+        for name in _PACK_VECTORS:
+            vec[name] = v[at:at + 3]
+            at += 3
+        count = v[at]
+        names = v[at + 1:at + 1 + count]
+        at += 1 + count
+        count = v[at]
+        at += 1
+        meshes = []
+        for _ in range(count):
+            if v[at] != _STANDARD or v[at + 3] >= 0:
+                raise Unusual("a mesh of another kind, or one that shares its parent's vertices")
+            meshes.append(at + 7)
+            at += 9 + 3 * len(_MESH_VECTORS)
+        at += 1 + _SEQUENCE_VALUES * v[at]
+        count = v[at]
+        materials = v[at + 1:at + 1 + 7 * count:7]
+        if len(v) != at + 1 + 7 * count or not all(type(m) is str for m in materials):
+            raise Unusual("something else after the meshes")
+
+        objects = np.frombuffer(vec["objects"][2] or b"", "<i4").reshape(-1, 6)[::-1]
+        details = vec["details"]
+        if (not len(objects) or (objects[:, 1] != 1).any() or details[0] != 1
+                or struct.unpack_from("<i", details[2], 8)[0] != 0):
+            raise Unusual("levels of detail")
+        self._names = [names[i] for i in objects[:, 0].tolist()]
+        starts = [meshes[i] for i in objects[:, 2].tolist()]
+
+        def vector(name: str) -> list:
+            k = 3 * _MESH_VECTORS.index(name) + 2
+            return [v[a + k] or b"" for a in starts]
+
+        self._verts, self._norms = vector("verts"), vector("norms")
+        self._uv0, self._uv1 = vector("tverts"), vector("tverts2")
+        self._indices = vector("indices")
+        self._vertex_counts = np.array([len(b) // 12 for b in self._verts])
+        self._index_counts = np.array([len(b) // 4 for b in self._indices])
+        size = 3 * _MESH_VECTORS.index("indices") + 1
+        for a, n, normals, uv0, uv1 in zip(starts, self._vertex_counts.tolist(), self._norms, self._uv0, self._uv1):
+            if v[a + size] != 4 or len(normals) != 12 * n or len(uv0) != 8 * n or len(uv1) not in (0, 8 * n):
+                raise Unusual("the vectors of a mesh")
+
+        primitives = vector("primitives")
+        counts = np.array([len(b) // 12 for b in primitives])
+        rows = np.frombuffer(b"".join(primitives), "<u4").reshape(-1, 3).astype(np.int64)
+        owner = np.repeat(np.arange(len(starts)), counts)
+        ends = np.cumsum(rows[:, 1])
+        first = np.cumsum(self._index_counts) - self._index_counts
+        if (not counts.all() or (rows[:, 2] & _TYPE_MASK).any() or (rows[:, 1] % 3).any()
+                or ends[-1] != self._index_counts.sum()
+                or not np.array_equal(rows[:, 0] + first[owner], ends - rows[:, 1])):
+            raise Unusual("not plain lists of triangles")
+        self._parts: list = [[] for _ in starts]
+        for i, n, material in zip(owner.tolist(), rows[:, 1].tolist(), rows[:, 2].tolist()):
+            if n:
+                self._parts[i].append((
+                    "material" if material & _NO_MATERIAL else materials[material & _MATERIAL_MASK], n))
+        if not any(self._parts):
+            raise Unusual("no triangles")
+        self._uv_sets = [2 if uv1 else 1 for uv1 in self._uv1]
+
+        nodes = np.frombuffer(vec["nodes"][2] or b"", "<i4").reshape(-1, 5)
+        turn = _rotations(np.frombuffer(vec["defaultRotations"][2] or b"", "<i2").reshape(-1, 4))
+        move = np.frombuffer(vec["defaultTranslations"][2] or b"", "<f4").reshape(-1, 3).astype(np.float64)
+        of = objects[:, 3]
+        if not len(nodes) == len(turn) == len(move) or (of < 0).any():
+            raise Unusual("nodes without a place")
+        for i, parent in enumerate(nodes[:, 1].tolist()):
+            if parent >= i:
+                raise Unusual("the order of the nodes")
+            if parent >= 0:
+                move[i] = turn[parent] @ move[i] + move[parent]
+                turn[i] = turn[parent] @ turn[i]
+        above = nodes[of, 1]
+        self._turn, self._move = turn[of], move[of]
+        self._move_above = np.where(above[:, None] >= 0, move[above], 0.0)
+
+    def nodes(self) -> dict:
+        out: dict = {}
+        for name, parts in zip(self._names, self._parts):
+            if parts:
+                out.setdefault(name, set()).update(material for material, _count in parts)
+        return out
+
+    def nbytes(self) -> int:
+        return sum(len(b) for blobs in (self._verts, self._norms, self._uv0, self._uv1, self._indices)
+                   for b in blobs)
+
+    def _vertices(self, use: list, uv_set: int) -> np.ndarray:
+        vertex_counts, index_counts = self._vertex_counts[use], self._index_counts[use]
+        ends = np.cumsum(vertex_counts)
+        starts = ends - vertex_counts
+
+        def join(blobs: list, dtype: str, per: int) -> np.ndarray:
+            return np.frombuffer(b"".join([blobs[i] for i in use]), dtype).reshape(-1, per)
+
+        index = join(self._indices, "<u4", 1)[:, 0]
+        if (np.maximum.reduceat(index, np.cumsum(index_counts) - index_counts) >= vertex_counts).any():
+            raise Unusual("a triangle without its vertices")
+        position, normal = join(self._verts, "<f4", 3), join(self._norms, "<f4", 3)
+        turn = self._turn[use]
+        turned = np.flatnonzero((turn != np.eye(3)).any(axis=(1, 2))).tolist()
+        if turned:
+            position, normal = position.copy(), normal.copy()
+            for k in turned:
+                rows = slice(int(starts[k]), int(ends[k]))
+                position[rows], normal[rows] = position[rows] @ turn[k].T, normal[rows] @ turn[k].T
+        move, owner = self._move[use].astype(np.float32), _owners(vertex_counts)
+        length = np.sqrt(np.einsum("ij,ij->i", normal, normal))
+        length[length == 0] = 1.0
+        data = np.empty((len(position), 12), dtype=np.float32)
+        for column, axis in ((0, 0), (1, 2), (2, 1)):
+            np.add(position[:, axis], np.take(move[:, axis], owner), out=data[:, column])
+            np.divide(normal[:, axis], length, out=data[:, 3 + column])
+        np.negative(data[:, 2], out=data[:, 2])
+        np.negative(data[:, 5], out=data[:, 5])
+
+        uv = join(self._uv0, "<f4", 2)
+        data[:, 8] = uv[:, 0]
+        np.subtract(1.0, uv[:, 1], out=data[:, 9])
+        data[:, 10:12] = data[:, 8:10]
+        two = np.array([self._uv_sets[i] == 2 for i in use])
+        if two.any():
+            rows = np.take(two, owner)
+            uv = join(self._uv1, "<f4", 2)
+            data[rows, 10] = uv[:, 0]
+            data[rows, 11] = 1.0 - uv[:, 1]
+        data[:, 6:8] = data[:, 10:12] if uv_set == 1 else data[:, 8:10]
+
+        index = index.reshape(-1, 3)
+        base = np.take(starts, _owners(index_counts // 3))
+        corners = np.empty(index.shape, dtype=np.intp)
+        for column, corner in ((0, 0), (1, 2), (2, 1)):
+            np.add(index[:, corner], base, out=corners[:, column], casting="unsafe")
+        return np.take(data, corners.reshape(-1), axis=0)
+
+    def model(self, uv_set: int = 0, nodes=None, wanted=_always) -> PreviewModel | None:
+        use = [i for i, name in enumerate(self._names) if self._parts[i] and (nodes is None or name in nodes)]
+        if not use:
+            return None
+        vertices = self._vertices(use, uv_set)
+        if not wanted():
+            raise Cancelled
+        first, cursor = [], 0
+        for i in use:
+            for _material, count in self._parts[i]:
+                first.append(cursor)
+                cursor += count
+        low = np.minimum.reduceat(vertices[:, 6:8], first, axis=0).tolist()
+        high = np.maximum.reduceat(vertices[:, 6:8], first, axis=0).tolist()
+        offsets, above = (self._move @ _AXIS_FIX.T).tolist(), (self._move_above @ _AXIS_FIX.T).tolist()
+        turns = _AXIS_FIX @ self._turn @ _AXIS_FIX.T
+        level = (np.abs(turns - np.eye(3)).max(axis=(1, 2)) < 1e-6).tolist()
+
+        groups: list[PreviewGroup] = []
+        used: dict[str, int] = {}
+        chosen = set(use)
+        cursor = k = 0
+        for i, (node, parts) in enumerate(zip(self._names, self._parts)):
+            uv_sets = self._uv_sets[i]
+            for material, count in parts:
+                name = f"{node}:{material}"
+                n = used[name] = used.get(name, 0) + 1
+                group = PreviewGroup(name if n == 1 else f"{name}#{n}", node, material, cursor, count,
+                                     True, uv_sets, uv_set == 1 and uv_sets == 1)
+                if i in chosen:
+                    group.uv_range = (*low[k], *high[k])
+                    group.node_offset, group.parent_offset = tuple(offsets[i]), tuple(above[i])
+                    group.node_rotation = () if level[i] else tuple(turns[i].reshape(-1).tolist())
+                    cursor += count
+                    k += 1
+                else:
+                    group.count, group.pending = 0, count
+                groups.append(group)
+        lower, upper = bounds(vertices)
+        return PreviewModel(groups=groups, vertices=vertices, bounds_min=lower, bounds_max=upper,
+                            uv_set_count=2 if 2 in self._uv_sets else 1)

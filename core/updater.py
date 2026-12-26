@@ -11,7 +11,6 @@ import threading
 import time
 import webbrowser
 
-import requests
 from PySide6.QtCore    import Qt, QObject, QThread, Signal, QTimer
 from PySide6.QtGui     import QFont
 from PySide6.QtWidgets import (
@@ -27,6 +26,9 @@ except ImportError as _exc:
     def t(key, **kw):
         return kw.get('default', key)
 
+from utils.later import later
+
+requests = later("requests")
 log = logging.getLogger(__name__)
 
 try:
@@ -463,6 +465,15 @@ def restart_into_staged_exe() -> bool:
         return False
 
 
+def _windowed_python() -> str:
+    exe = sys.executable
+    if sys.platform == "win32" and os.path.basename(exe).lower() == "python.exe":
+        windowed = os.path.join(os.path.dirname(exe), "pythonw.exe")
+        if os.path.exists(windowed):
+            return windowed
+    return exe
+
+
 def _wait_for_pid(pid: int, timeout: float) -> None:
     deadline = time.time() + timeout
     if sys.platform == "win32":
@@ -697,6 +708,8 @@ class _ExtractWorker(QThread):
                     try:
                         shutil.copy2(os.path.join(root, fname),
                                      os.path.join(target_dir, fname))
+                        if sys.platform != "win32" and fname.endswith(".sh"):
+                            os.chmod(os.path.join(target_dir, fname), 0o755)
                         updated += 1
                     except Exception as e:
                         copy_errors += 1
@@ -1946,12 +1959,13 @@ class _UpdateDialog(QDialog):
         elif os.path.exists(py_launcher):
             log.debug("_restart_app: using py_launcher %s", py_launcher)
             subprocess.Popen(
-                ["pythonw" if sys.platform == "win32" else sys.executable, py_launcher],
+                [_windowed_python(), py_launcher, AFTER_UPDATE_ARG, str(os.getpid())],
                 cwd=app_dir,
             )
         else:
             log.debug("_restart_app: falling back to main_script %s", main_script)
-            subprocess.Popen([sys.executable, main_script], cwd=app_dir)
+            subprocess.Popen([_windowed_python(), main_script, AFTER_UPDATE_ARG, str(os.getpid())],
+                             cwd=app_dir)
 
         QApplication.instance().quit()
         return True

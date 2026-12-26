@@ -76,7 +76,29 @@ ScanResultWithReason = Tuple[
 ]
 
 
-def scan_mod(path: str, known_carids: Optional[set] = None) -> ScanResultWithReason:
+class ScanStopped(Exception):
+    pass
+
+
+def _nothing(*_args) -> bool:
+    return False
+
+
+def mods_in(path: str) -> List[str]:
+    if os.path.isdir(path):
+        try:
+            names = sorted(os.listdir(path), key=str.lower)
+        except OSError:
+            return [path]
+        if not any(n.lower() == "vehicles" for n in names):
+            zips = [os.path.join(path, n) for n in names if n.lower().endswith(".zip")]
+            if zips:
+                return zips
+    return [path]
+
+
+def scan_mod(path: str, known_carids: Optional[set] = None,
+             progress=_nothing, stopped=_nothing) -> ScanResultWithReason:
     print(f"[mod_scanner] scan_mod: path={path!r} known_carids={len(known_carids) if known_carids else 0}")
 
     if not os.path.exists(path):
@@ -85,12 +107,12 @@ def scan_mod(path: str, known_carids: Optional[set] = None) -> ScanResultWithRea
 
     if os.path.isfile(path):
         if zipfile.is_zipfile(path):
-            return _scan_zip(path, known_carids)
+            return _scan_zip(path, known_carids, progress, stopped)
         print(f"[mod_scanner] scan_mod: file is not a zip: {path!r}")
         return [], [], None, _t("mod_scanner.not_a_zip")
 
     if os.path.isdir(path):
-        vehicles, variants, reason = _scan_folder(path, known_carids)
+        vehicles, variants, reason = _scan_folder(path, known_carids, progress, stopped)
         print(f"[mod_scanner] scan_mod: folder scan of {path!r} -> "
               f"{len(vehicles)} vehicle(s), {len(variants)} variant(s), reason={reason!r}")
         return vehicles, variants, None, reason
@@ -165,18 +187,62 @@ def scan_mod_for_multiselect(
     }
 
 
-def _scan_zip(zip_path: str, known_carids: Optional[set]) -> "ScanResultWithReason":
+_READ_EXTS = (".json", ".jbeam", ".pc", ".jpg", ".jpeg")
+_MODEL_EXTS = (".dae", ".cdae")
+
+
+def _unpack_needed(z: zipfile.ZipFile, target: str, progress, stopped) -> None:
+    wanted = []
+    for info in z.infolist():
+        name = info.filename.lower()
+        if info.is_dir() or "/vehicles/" not in "/" + name:
+            continue
+        base = name.rsplit("/", 1)[-1]
+        if name.endswith(_READ_EXTS) or base == "default.png" or is_uv_map_name(base):
+            wanted.append((info, True))
+        elif name.endswith(_MODEL_EXTS):
+            wanted.append((info, False))
+    total = sum(i.compress_size for i, read in wanted if read) or 1
+    done, failed, error = 0, 0, None
+    for info, read in wanted:
+        if stopped():
+            raise ScanStopped()
+        try:
+            if read:
+                z.extract(info, target)
+            else:
+                empty = zipfile.ZipInfo(info.filename)
+                parts = [p for p in empty.filename.split("/") if p not in ("", ".", "..") and ":" not in p]
+                path = os.path.join(target, *parts)
+                os.makedirs(os.path.dirname(path), exist_ok=True)
+                open(path, "wb").close()
+        except Exception as e:
+            failed, error = failed + 1, e
+            print(f"[WARNING] mod_scanner: {info.filename!r} not unpacked: {type(e).__name__}: {e}")
+        if read:
+            done += info.compress_size
+            progress(0.8 * (done / total))
+    if error is not None and failed == len(wanted):
+        raise error
+
+
+def _scan_zip(zip_path: str, known_carids: Optional[set],
+              progress=_nothing, stopped=_nothing) -> "ScanResultWithReason":
     tmp = tempfile.mkdtemp(prefix="bss_scan_")
-    print(f"[mod_scanner] _scan_zip: extracting {zip_path!r} -> {tmp!r}")
+    print(f"[mod_scanner] _scan_zip: reading {zip_path!r} -> {tmp!r}")
     try:
         with zipfile.ZipFile(zip_path, "r") as z:
-            z.extractall(tmp)
+            _unpack_needed(z, tmp, progress, stopped)
+        vehicles, variants, reason = _scan_folder(
+            tmp, known_carids, lambda part: progress(0.8 + 0.2 * part), stopped)
+    except ScanStopped:
+        shutil.rmtree(tmp, ignore_errors=True)
+        raise
     except Exception as e:
-        print(f"[ERROR] mod_scanner: failed to extract ZIP {zip_path!r}: {type(e).__name__}: {e}")
+        print(f"[ERROR] mod_scanner: failed to read ZIP {zip_path!r}: {type(e).__name__}: {e}")
         shutil.rmtree(tmp, ignore_errors=True)
         return [], [], None, _t("mod_scanner.extract_failed", error=str(e))
 
-    vehicles, variants, reason = _scan_folder(tmp, known_carids)
     for v in vehicles:
         v.from_zip = True
         v.temp_dir = tmp
@@ -191,6 +257,8 @@ def _scan_zip(zip_path: str, known_carids: Optional[set]) -> "ScanResultWithReas
 def _scan_folder(
     root: str,
     known_carids: Optional[set],
+    progress=_nothing,
+    stopped=_nothing,
 ) -> Tuple[List[DiscoveredVehicle], List[DiscoveredVariant], Optional[str]]:
     vehicles_dir = _find_vehicles_dir(root)
     if not vehicles_dir:
@@ -213,7 +281,10 @@ def _scan_folder(
     _SKIP_EXACT    = {"common"}
     _SKIP_CONTAINS = {"traffic"}
 
-    for carid in entries:
+    for number, carid in enumerate(entries):
+        if stopped():
+            raise ScanStopped()
+        progress(number / len(entries))
         lower = carid.lower()
         if lower in _SKIP_EXACT or any(kw in lower for kw in _SKIP_CONTAINS):
             print(f"[mod_scanner] _scan_folder: skipping {carid!r} (matched skip list)")
@@ -248,13 +319,29 @@ def _scan_folder(
 
 
 def _find_vehicles_dir(root: str) -> Optional[str]:
-    print(f"[DEBUG] _find_vehicles_dir: walking {root!r}")
-    for dirpath, _dirnames, _ in os.walk(root):
-        if os.path.basename(dirpath).lower() == "vehicles":
-            print(f"[DEBUG] _find_vehicles_dir: found {dirpath!r}")
-            return dirpath
+    level = [root]
+    while level:
+        below: List[str] = []
+        for folder in level:
+            if os.path.basename(folder).lower() == "vehicles":
+                print(f"[DEBUG] _find_vehicles_dir: found {folder!r}")
+                return folder
+            try:
+                with os.scandir(folder) as found:
+                    below += sorted(e.path for e in found if e.is_dir())
+            except OSError:
+                continue
+        level = below
     print(f"[DEBUG] _find_vehicles_dir: no vehicles dir under {root!r}")
     return None
+
+
+def car_ids_in(root: str) -> List[str]:
+    vehicles_dir = _find_vehicles_dir(root) if root and os.path.isdir(root) else None
+    if not vehicles_dir:
+        return []
+    with os.scandir(vehicles_dir) as found:
+        return sorted(e.name for e in found if e.is_dir())
 
 
 def _scan_vehicle_dir(carid: str, car_dir: str) -> Optional[DiscoveredVehicle]:
@@ -478,7 +565,7 @@ def _scan_for_addon_variants(carid: str, car_dir: str) -> List[DiscoveredVariant
             for fn in sorted(files):
                 low = fn.lower()
                 path = os.path.join(dirpath, fn)
-                if low.endswith(".dae"):
+                if low.endswith(_MODEL_EXTS):
                     daes.append(path)
                 elif low.endswith("materials.json"):
                     entries = _paint_skin_entries(path)

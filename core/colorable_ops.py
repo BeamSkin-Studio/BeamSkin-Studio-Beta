@@ -1,20 +1,13 @@
 
+from __future__ import annotations
+
 import os
 import shutil
 import json
 import re
 
-
-try:
-    from core.config import is_variant_material, material_match_prefix
-except ImportError as _exc:
-    print(f"[WARNING] config helpers unavailable ({_exc}), using fallback")
-    def is_variant_material(base_carid, variant_suffix, mat_key):
-        return bool(variant_suffix) and mat_key.lower().startswith(
-            f"{variant_suffix.strip().lower()}.skin.")
-    def material_match_prefix(template_name):
-        return (template_name.split(".skin.")[0] + ".skin."
-                if ".skin." in template_name else f"{template_name}.skin.")
+from core.config import is_variant_material, material_match_prefix
+from core.skin_stages import skin_stage_index, uses_second_uv
 
 _copied_file_cache: dict[str, dict[str, str]] = {}
 
@@ -201,6 +194,22 @@ def _apply_skin_id_regexes(content: str, skin_id: str,
     return content
 
 
+def _put_colorable_maps(stages: list, data_path: str, palette_path: str) -> None:
+    skin_index = skin_stage_index(stages)
+    if skin_index != 0 and stages and isinstance(stages[0], dict):
+        stages[0]["colorPaletteMapUseUV"] = None
+    if skin_index >= len(stages) or not isinstance(stages[skin_index], dict):
+        return
+    skin = stages[skin_index]
+    uv = 1 if uses_second_uv(skin) else None
+    for key in [k for k in skin if k.startswith("palette")]:
+        del skin[key]
+    skin["baseColorMap"]         = data_path
+    skin["diffuseMapUseUV"]      = uv
+    skin["colorPaletteMap"]      = palette_path
+    skin["colorPaletteMapUseUV"] = uv
+
+
 def _process_json_files(
     folder_path, vehicle_id, skin_folder_name,
     data_map_filename, color_map_filename, skin_id,
@@ -232,16 +241,7 @@ def _process_json_files(
                     stages = mat_data.get("Stages")
                     if not isinstance(stages, list):
                         continue
-                    for idx in (0, 1):
-                        if idx >= len(stages) or not isinstance(stages[idx], dict):
-                            continue
-                        if idx == 0:
-                            stages[idx]["colorPaletteMapUseUV"] = None
-                        else:
-                            stages[idx]["baseColorMap"]         = data_path
-                            stages[idx]["diffuseMapUseUV"]      = 1
-                            stages[idx]["colorPaletteMap"]      = palette_path
-                            stages[idx]["colorPaletteMapUseUV"] = 1
+                    _put_colorable_maps(stages, data_path, palette_path)
                 content = json.dumps(data, indent=2)
             else:
                 content = raw
@@ -263,10 +263,8 @@ def _process_json_files_variant(
     var_data_path    = f"vehicles/{vehicle_id}/{skin_folder_name}/{var_data_filename}"
     var_palette_path = f"vehicles/{vehicle_id}/{skin_folder_name}/{var_palette_filename}"
 
-    var_prefix = f"{variant_suffix}.skin."
-
     print(f"[DEBUG] _process_json_files_variant: folder_path={folder_path!r} "
-          f"vehicle_id={vehicle_id!r} var_prefix={var_prefix!r} "
+          f"vehicle_id={vehicle_id!r} variant_suffix={variant_suffix!r} "
           f"car_data_path={car_data_path!r} var_data_path={var_data_path!r}")
 
     for root_dir, _, files in os.walk(folder_path):
@@ -299,19 +297,7 @@ def _process_json_files_variant(
 
                     print(f"[DEBUG]   '{mat_key}' → {label}")
 
-                    for idx in (0, 1):
-                        if idx >= len(stages) or not isinstance(stages[idx], dict):
-                            continue
-                        if idx == 0:
-                            stages[idx]["colorPaletteMapUseUV"] = None
-                            print("[DEBUG]     Stage 0 baseColorMap preserved (unchanged)")
-                        else:
-                            stages[idx]["baseColorMap"]         = d_path
-                            stages[idx]["diffuseMapUseUV"]      = 1
-                            stages[idx]["colorPaletteMap"]      = p_path
-                            stages[idx]["colorPaletteMapUseUV"] = 1
-                            print(f"[DEBUG]     Stage 1 baseColorMap = {d_path}")
-                            print(f"[DEBUG]     Stage 1 colorPaletteMap = {p_path}")
+                    _put_colorable_maps(stages, d_path, p_path)
 
                 content = json.dumps(data, indent=2)
             else:
@@ -341,6 +327,7 @@ def _process_material_properties(folder_path, material_props, skin_id):
         print(f"[WARNING] No .materials.json found in {folder_path}")
         return False
 
+    from core.file_ops import stage0_is_vehicle_surface
     try:
         failed_files = []
 
@@ -368,6 +355,9 @@ def _process_material_properties(folder_path, material_props, skin_id):
                         print(f"[WARNING] _process_material_properties: {type(_exc).__name__}: {_exc}")
                         continue
                     if idx >= len(mat_data[actual]["Stages"]):
+                        continue
+                    if idx == 0 and stage0_is_vehicle_surface(mat_data[actual]["Stages"],
+                                                              os.path.basename(folder_path)):
                         continue
                     for k, v in props.items():
                         mat_data[actual]["Stages"][idx][k] = v
@@ -406,11 +396,8 @@ def generate_colorable_skin(
     color_map_source,
     author_name=None,
     material_properties=None,
-    skin_data_ref=None,
     skin_id=None,
 ):
-    from core.file_ops import apply_emissive_glow
-
     skin_id = skin_id or sanitize_skin_id(skin_name)
     print(f"[DEBUG] generate_colorable_skin: '{skin_name}' folder='{skin_folder}' id='{skin_id}'")
     print(f"[DEBUG] generate_colorable_skin: vehicle_id={vehicle_id!r} template_path={template_path!r} "
@@ -437,10 +424,6 @@ def generate_colorable_skin(
         if not _process_material_properties(dest_skin_folder, material_properties, skin_id):
             print(f"[WARNING] Material properties processing failed for {skin_folder}")
 
-    if skin_data_ref and skin_data_ref.get("emissive_dds_path"):
-        if not apply_emissive_glow(skin_data_ref, vehicle_id, skin_folder, dest_skin_folder):
-            print(f"[WARNING] Emissive glow failed for {skin_folder}")
-
     print(f"[DEBUG] generate_colorable_skin complete: {skin_folder}")
 
 
@@ -457,11 +440,8 @@ def generate_colorable_skin_variant(
     color_map_source_2,
     author_name=None,
     material_properties=None,
-    skin_data_ref=None,
     skin_id=None,
 ):
-    from core.file_ops import apply_emissive_glow
-
     skin_id = skin_id or sanitize_skin_id(skin_name)
     print(f"[DEBUG] generate_colorable_skin_variant: '{skin_name}' "
           f"({variant_suffix}) → 4 PNGs, single folder")
@@ -491,9 +471,5 @@ def generate_colorable_skin_variant(
     if material_properties:
         if not _process_material_properties(dest_skin_folder, material_properties, skin_id):
             print(f"[WARNING] Material properties processing failed for {skin_folder}")
-
-    if skin_data_ref and skin_data_ref.get("emissive_dds_path"):
-        if not apply_emissive_glow(skin_data_ref, vehicle_id, skin_folder, dest_skin_folder):
-            print(f"[WARNING] Emissive glow failed for {skin_folder}")
 
     print(f"[DEBUG] generate_colorable_skin_variant complete: {skin_folder}")

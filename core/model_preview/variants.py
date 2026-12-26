@@ -6,24 +6,18 @@ import zipfile
 from typing import Optional
 
 from .jbeam_reader import decode_bytes, parse_loose_json
-from .vehicle_fs import VehicleFS, find_beamng_content
+from .vehicle_fs import VehicleFS, find_beamng_content, for_a_moment, zip_listing
 
 
-def _registered_vehicle_roots(carid: str) -> list[str]:
-    from core.uv_exporter import mod_locations
-
+@for_a_moment
+def _roots_of(carid: str, locations: tuple) -> list[str]:
     roots: list[str] = []
-    for location in mod_locations.locations(carid):
+    for location in locations:
         if os.path.isfile(location) and zipfile.is_zipfile(location):
             try:
-                with zipfile.ZipFile(location) as archive:
-                    if any(
-                        name.replace("\\", "/").lower().startswith(
-                            (f"vehicles/{carid}/", "vehicles/common/")
-                        )
-                        for name in archive.namelist()
-                    ):
-                        roots.append(location)
+                if any(low.startswith((f"vehicles/{carid}/", "vehicles/common/"))
+                       for low, _name, _vpath, _info in zip_listing(location)):
+                    roots.append(location)
             except (OSError, zipfile.BadZipFile) as e:
                 print(f"[WARNING] model_preview: cannot inspect added mod {location!r}: {e}")
             continue
@@ -51,7 +45,8 @@ def _registered_vehicle_roots(carid: str) -> list[str]:
 
 
 def added_mod_roots(carid: str) -> list[str]:
-    return _registered_vehicle_roots(carid)
+    from core.uv_exporter import mod_locations
+    return list(_roots_of(carid, tuple(mod_locations.locations(carid))))
 
 
 def default_roots(carid: str, content_dir: str = "", extra_roots=()) -> list[str]:

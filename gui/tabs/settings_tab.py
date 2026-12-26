@@ -1,9 +1,10 @@
 from __future__ import annotations
 from typing import Dict, Callable
 
-from PySide6.QtCore    import Qt, QTimer
+from PySide6.QtCore    import QPointF, Qt, QTimer, QUrl, Signal
+from PySide6.QtGui     import QColor, QDesktopServices, QPainter, QPen
 from PySide6.QtWidgets import (
-    QWidget, QFrame, QLabel, QPushButton, QCheckBox, QComboBox,
+    QWidget, QFrame, QLabel, QPushButton, QComboBox,
     QScrollArea, QVBoxLayout, QHBoxLayout,
 )
 
@@ -14,7 +15,7 @@ from gui.widgets import ToggleSwitch
 try:
     from core.localization import t, set_language, get_available_languages, get_current_language
 except ImportError as _exc:
-    print(f"[DEBUG] _pipe_tmp.py: import failed ({_exc}), using fallback")
+    print(f"[DEBUG] settings_tab: import failed ({_exc}), using fallback")
     def t(key, **kw):
         return key
     def set_language(lang):
@@ -24,25 +25,13 @@ except ImportError as _exc:
     def get_current_language():
         return 'en_US'
 
+from core.user_errors import describe
+
 try:
     from utils.debug import toggle_debug_mode
 except ImportError as _exc:
-    print(f"[DEBUG] _pipe_tmp.py: import failed ({_exc}), using fallback")
+    print(f"[DEBUG] settings_tab: import failed ({_exc}), using fallback")
     toggle_debug_mode = None
-
-try:
-    from utils.file_logger import start_file_logging, stop_file_logging, is_file_logging_active
-    from core.settings import (
-        is_file_logging_enabled, set_file_logging_enabled,
-        is_file_logging_append, set_file_logging_append,
-    )
-except ImportError as _exc:
-    print(f"[DEBUG] _pipe_tmp.py: import failed ({_exc}), using fallback")
-    start_file_logging = stop_file_logging = is_file_logging_active = None
-    is_file_logging_enabled = lambda: False
-    set_file_logging_enabled = lambda v: None
-    is_file_logging_append = lambda: False
-    set_file_logging_append = lambda v: None
 
 
 try:
@@ -73,9 +62,10 @@ def _muted() -> str:
     return COLORS.get("text_muted", COLORS["text_secondary"])
 
 
-def _lbl_qss(color_key: str = "text") -> str:
+def _lbl_qss(color_key: str = "text", size: int = 13, bold: bool = False) -> str:
     return (
-        f"QLabel {{ color:{COLORS[color_key]}; background:transparent; border:none; }}"
+        f"QLabel {{ color:{COLORS[color_key]}; background:transparent; border:none;"
+        f" font-size:{size}px; font-weight:{'bold' if bold else 'normal'}; }}"
         f"QLabel:disabled {{ color:{_muted()}; }}"
     )
 
@@ -107,7 +97,7 @@ def _btn_primary_qss() -> str:
         QPushButton {{
             background:{COLORS['accent']};
             color:{COLORS['accent_text']};
-            border:none; border-radius:8px; padding:4px 18px;
+            border:none; border-radius:8px; padding:4px 18px; font-weight:bold;
         }}
         QPushButton:hover {{ background:{hover}; }}
         QPushButton:disabled {{
@@ -123,7 +113,7 @@ def _btn_outline_qss() -> str:
             background:transparent;
             color:{COLORS['text']};
             border:1px solid {COLORS['border']};
-            border-radius:8px; padding:4px 18px;
+            border-radius:8px; padding:4px 18px; font-weight:bold;
         }}
         QPushButton:hover {{
             background:{COLORS.get('card_hover', COLORS['card_bg'])};
@@ -135,16 +125,79 @@ def _btn_outline_qss() -> str:
     """
 
 
-def _chip_qss() -> str:
-    return (
-        f"QLabel {{ color:{COLORS['accent']};"
-        f" background:{COLORS.get('accent_dim', COLORS['frame_bg'])};"
-        f" border:none; border-radius:4px; padding:2px 9px; }}"
-    )
+def _link_qss() -> str:
+    return f"""
+        QPushButton {{
+            color:{COLORS['accent']}; background:transparent; border:none;
+            text-decoration:underline; padding:0; font-size:12px; text-align:left;
+        }}
+        QPushButton:hover {{ color:{COLORS.get('accent_hover', COLORS['accent'])}; }}
+    """
+
+
+def _choice_qss(kind: str) -> str:
+    return f"""
+        {kind} {{
+            background:{COLORS['card_bg']};
+            color:{COLORS['text']};
+            border:1px solid {COLORS['border']};
+            border-radius:8px;
+            padding:4px 28px 4px 10px;
+            text-align:left;
+        }}
+        {kind}:hover, {kind}:focus {{ border-color:{COLORS['accent']}; }}
+        QComboBox::drop-down {{ border:none; width:0; }}
+        QComboBox::down-arrow {{ image:none; width:0; height:0; }}
+        QComboBox QAbstractItemView {{
+            background:{COLORS['card_bg']};
+            color:{COLORS['text']};
+            selection-background-color:{COLORS['accent']};
+            selection-color:{COLORS.get('accent_text', COLORS['text'])};
+            border:1px solid {COLORS['border']};
+        }}
+    """
+
+
+def _draw_chevron(widget: QWidget) -> None:
+    with QPainter(widget) as p:
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        p.setPen(QPen(QColor(COLORS["text_secondary"]), 1.6, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
+        x, y = widget.width() - 16, widget.height() / 2
+        p.drawPolyline([QPointF(x - 4, y - 2), QPointF(x, y + 2), QPointF(x + 4, y - 2)])
+
+
+class _Choice(QComboBox):
+    def paintEvent(self, event):
+        super().paintEvent(event)
+        _draw_chevron(self)
+
+    def wheelEvent(self, event):
+        event.ignore()
+
+
+class _ChoiceButton(QPushButton):
+    def paintEvent(self, event):
+        super().paintEvent(event)
+        _draw_chevron(self)
+
+
+class _Row(QFrame):
+
+    def __init__(self, control: QWidget):
+        super().__init__()
+        self.setObjectName("stRow")
+        self._switch = control if isinstance(control, ToggleSwitch) else None
+
+    def mousePressEvent(self, event):
+        super().mousePressEvent(event)
+        switch = self._switch
+        if switch is not None and switch.isEnabled() and event.button() == Qt.LeftButton and (
+                not switch.geometry().contains(event.position().toPoint())):
+            switch.toggle()
 
 
 class _ThemeToggle(QWidget):
-    _BTN_W = 96
+    _BTN_W = 100
     _BTN_H = 32
 
     def __init__(self, parent: QWidget = None):
@@ -155,13 +208,10 @@ class _ThemeToggle(QWidget):
         row.setContentsMargins(0, 0, 0, 0)
         row.setSpacing(0)
 
-        self._dark_btn  = QPushButton("🌙  Dark")
-        self._light_btn = QPushButton("☀️  Light")
-
+        self._dark_btn, self._light_btn = QPushButton(), QPushButton()
         for btn in (self._dark_btn, self._light_btn):
             btn.setFixedSize(self._BTN_W, self._BTN_H)
             btn.setCursor(Qt.PointingHandCursor)
-            btn.setFont(font(12, "bold"))
             row.addWidget(btn)
 
         self._dark_btn.clicked.connect(lambda: self._select("dark"))
@@ -176,38 +226,31 @@ class _ThemeToggle(QWidget):
         self._refresh_styles(mode)
 
     def _refresh_styles(self, active: str) -> None:
-        def _style(left: bool, on: bool) -> str:
-            radius = "8px 0 0 8px" if left else "0 8px 8px 0"
-            if on:
-                return f"""
-                    QPushButton {{
-                        background-color:{COLORS['accent']};
-                        color:{COLORS['accent_text']};
-                        border-radius:{radius};
-                        border:1px solid {COLORS['accent']};
-                        font-size:12px; font-weight:bold;
-                    }}
-                """
-            return f"""
+        self._dark_btn.setText(t("settings.dark", default="Dark"))
+        self._light_btn.setText(t("settings.light", default="Light"))
+        for btn, side, on in ((self._dark_btn, "left", active == "dark"), (self._light_btn, "right", active != "dark")):
+            colors = (f"background:{COLORS['accent']}; color:{COLORS['accent_text']}; border:1px solid {COLORS['accent']};" if on else
+                      f"background:{COLORS['card_bg']}; color:{COLORS['text_secondary']}; border:1px solid {COLORS['border']};")
+            hover = "" if on else f"QPushButton:hover {{ background:{COLORS['card_hover']}; color:{COLORS['text']}; }}"
+            btn.setStyleSheet(f"""
                 QPushButton {{
-                    background-color:{COLORS['card_bg']};
-                    color:{COLORS['text_secondary']};
-                    border-radius:{radius};
-                    border:1px solid {COLORS['border']};
-                    font-size:12px; font-weight:bold;
+                    {colors} font-weight:bold; padding:0;
+                    border-top-{side}-radius:8px; border-bottom-{side}-radius:8px;
                 }}
-                QPushButton:hover {{
-                    background-color:{COLORS['card_hover']};
-                    color:{COLORS['text']};
-                }}
-            """
+                {hover}
+            """)
 
-        dark = active == "dark"
-        self._dark_btn.setStyleSheet(_style(True, dark))
-        self._light_btn.setStyleSheet(_style(False, not dark))
+
+def _dress(widget: QWidget, qss: str) -> None:
+    if widget.styleSheet() != qss:
+        widget.setStyleSheet(qss)
 
 
 class SettingsTab(QWidget):
+    _cache_size_ready = Signal(object, object)
+    _cache_cleared = Signal(object, object)
+    _cache_limited = Signal()
+
     def __init__(
         self,
         parent: QWidget,
@@ -233,8 +276,23 @@ class SettingsTab(QWidget):
         self._rows: list = []
         self._row_titles: list = []
         self._row_descs: list = []
+        self._row_status: list = []
+        self._texts: list = []
 
+        self._cache_deleting = 0
+        self._cache_counting = False
+        self._cache_recount = False
+        self._cache_size = None
+        self._cache_size_ready.connect(self._on_cache_size)
+        self._cache_cleared.connect(self._on_cache_cleared)
+        self._cache_limited.connect(self._on_cache_limited)
+        self._cache_timer = QTimer(self)
+        self._cache_timer.setInterval(5000)
+        self._cache_timer.timeout.connect(
+            lambda: None if self._cache_counting else self._refresh_cache_size())
         self._setup_ui()
+
+    _PAGE_WIDTH = 900
 
     def _setup_ui(self):
         outer = QVBoxLayout(self)
@@ -246,8 +304,8 @@ class SettingsTab(QWidget):
         self._topbar.setFixedHeight(60)
         top_row = QHBoxLayout(self._topbar)
         top_row.setContentsMargins(20, 0, 20, 0)
-        self._main_title = QLabel(t("settings.title", default="Settings"))
-        self._main_title.setFont(font(18, "bold"))
+        self._main_title = QLabel()
+        self._say(self._main_title, lambda: t("settings.title", default="Settings"))
         top_row.addWidget(self._main_title)
         top_row.addStretch()
         outer.addWidget(self._topbar)
@@ -255,371 +313,350 @@ class SettingsTab(QWidget):
         self._scroll = QScrollArea()
         self._scroll.setWidgetResizable(True)
         self._scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
-        outer.addWidget(self._scroll, 1)
 
-        self._page = QWidget()
-        col = QVBoxLayout(self._page)
+        self._page = page = QWidget()
+        across = QHBoxLayout(page)
+        across.setContentsMargins(0, 0, 0, 0)
+        column = QWidget()
+        column.setMaximumWidth(self._PAGE_WIDTH)
+        across.addStretch(1)
+        across.addWidget(column, 100)
+        across.addStretch(1)
+        col = QVBoxLayout(column)
         col.setContentsMargins(20, 20, 20, 20)
         col.setSpacing(12)
-        self._scroll.setWidget(self._page)
-        page = self._page
+        self._scroll.setWidget(page)
 
-        try:
-            from gui.components.path_configuration import PathConfigurationSection
-            self._path_section = PathConfigurationSection(
-                page, notification_callback=self.show_notification
-            )
-            self._path_section.setObjectName("pathConfigSection")
-            self._path_section.setStyleSheet(
-                self._path_section.styleSheet() +
-                "\n#pathConfigSection { border: none; }"
-            )
-            col.addWidget(self._path_section)
-        except Exception as e:
-            print(f"[WARNING] PathConfigurationSection unavailable: {e}")
-            path_stub = self._card(page)
-            stub_lbl  = QLabel("📁  Path configuration — unavailable in this build")
-            stub_lbl.setFont(font(12))
-            stub_lbl.setStyleSheet(_lbl_qss("text_secondary"))
-            path_stub.layout().addWidget(stub_lbl)
-            col.addWidget(path_stub)
+        outer.addWidget(self._scroll, 1)
 
-        appearance_card = self._card(page)
-        a_col = appearance_card.layout()
-        self._appearance_title = self._section_title(
-            t("settings.appearance", default="Appearance"), a_col
-        )
-
-        self._theme_toggle = _ThemeToggle(appearance_card)
-        row, self._theme_label, _ = self._setting_row(
-            t("settings.theme", default="Theme:"), None, self._theme_toggle)
-        a_col.addWidget(row)
-
-        available = get_available_languages()
-        current   = get_current_language()
-        lang_info = available.get(current, {"native": "English"})
-        self._lang_btn = QPushButton(lang_info.get("native", "English"))
-        self._lang_btn.setFont(font(12))
-        self._lang_btn.setFixedSize(200, 32)
-        self._lang_btn.setCursor(Qt.PointingHandCursor)
-        self._lang_btn.setStyleSheet(self._lang_btn_style())
-        self._lang_btn.clicked.connect(self._open_language_selector)
-        row, self._lang_label, _ = self._setting_row(
-            t("settings.language", default="Language:"), None, self._lang_btn)
-        a_col.addWidget(row)
-
-        self._preview_toggle = ToggleSwitch()
-        self._preview_toggle.setChecked(getattr(state, 'texture_previews_enabled', True))
-        self._preview_toggle.stateChanged.connect(self._on_texture_previews_toggled)
-        row, self._preview_label, self._preview_desc = self._setting_row(
-            t("settings.texture_previews", default="Texture Previews (.dds / .png):"),
-            t("settings.texture_previews_desc",
-              default="Show image previews when selecting .dds or .png textures. "
-                      "Disable for faster performance with very large files."),
-            self._preview_toggle)
-        a_col.addWidget(row)
-
-        self._discord_toggle = ToggleSwitch()
-        self._discord_toggle.setChecked(is_discord_presence_enabled())
-        self._discord_toggle.stateChanged.connect(self._on_discord_presence_toggled)
-        row, self._discord_title, self._discord_desc = self._setting_row(
-            t("settings.discord_presence", default="Show on Discord"),
-            t("settings.discord_presence_desc",
-              default="While Discord is open, your Discord profile shows that you are using "
-                      "BeamSkin Studio and which car you are making a skin for. Project names "
-                      "are never shown."),
-            self._discord_toggle)
-        a_col.addWidget(row)
-
-        col.addWidget(appearance_card)
-
-        advanced_card = self._card(page)
-        adv_col = advanced_card.layout()
-        self._advanced_title = self._section_title(
-            t("settings.advanced", default="Advanced"), adv_col
-        )
-
-        self._debug_checkbox = ToggleSwitch()
-        self._debug_checkbox.stateChanged.connect(self._on_debug_toggled)
-        row, self._debug_title, self._debug_desc = self._setting_row(
-            t("settings.debug_mode", default="Debug Mode"),
-            t("settings.debug_mode_desc",
-              default="Opens a debug console window showing application logs."),
-            self._debug_checkbox)
-        adv_col.addWidget(row)
-
-        self._file_log_checkbox = ToggleSwitch()
-        self._file_log_checkbox.setChecked(is_file_logging_enabled())
-        self._file_log_checkbox.stateChanged.connect(self._on_file_logging_toggled)
-        row, self._file_log_title, self._file_log_desc = self._setting_row(
-            t("settings.file_logging", default="Log to File"),
-            t("settings.file_logging_desc",
-              default="Writes all application logs to data/app_log.txt on disk."),
-            self._file_log_checkbox)
-        adv_col.addWidget(row)
-
-        self._file_log_append_checkbox = ToggleSwitch()
-        self._file_log_append_checkbox.setChecked(is_file_logging_append())
-        self._file_log_append_checkbox.setEnabled(is_file_logging_enabled())
-        self._file_log_append_checkbox.stateChanged.connect(self._on_file_logging_append_toggled)
-        row, self._file_log_append_title, self._file_log_append_desc = self._setting_row(
-            t("settings.file_logging_append", default="Append to Existing Log"),
-            t("settings.file_logging_append_desc",
-              default="On: new logs are dated and added on top of the existing file. "
-                      "Off: each launch overwrites the log file with a fresh one."),
-            self._file_log_append_checkbox)
-        adv_col.addWidget(row)
-
-        self._testing_checkbox = ToggleSwitch()
-        self._testing_checkbox.setChecked(state.testing_mode)
-        self._testing_checkbox.stateChanged.connect(self._on_testing_toggled)
-        row, self._testing_title, self._testing_desc = self._setting_row(
-            "🧪  Developer Testing Mode",
-            "Adds an 'Add All Vehicles' button to the sidebar vehicle list, and "
-            "broadcasts any skin added in the Generator to every vehicle currently "
-            "in the project.  For developer use only.",
-            self._testing_checkbox)
-        adv_col.addWidget(row)
-
-        self._confirm_save_checkbox = ToggleSwitch()
-        self._confirm_save_checkbox.setChecked(state.confirm_on_save)
-        self._confirm_save_checkbox.stateChanged.connect(self._on_confirm_save_toggled)
-        row, self._confirm_save_title, self._confirm_save_desc = self._setting_row(
-            t("settings.confirm_on_save", default="💾  Confirm Before Saving"),
-            t("settings.confirm_on_save_desc", default=(
-                "Shows a confirmation dialog every time you save a project, naming "
-                "the file that will be overwritten. Turn this off if you'd rather "
-                "save without being asked each time."
-            )),
-            self._confirm_save_checkbox)
-        adv_col.addWidget(row)
-
-        if _renderers is not None:
-            self._renderer_combo = QComboBox()
-            self._renderer_combo.setFixedSize(270, 32)
-            self._renderer_combo.setFont(font(12))
-            self._renderer_combo.setCursor(Qt.PointingHandCursor)
-            self._renderer_combo.setStyleSheet(self._combo_style())
-            self._populate_renderer_combo()
-            self._renderer_combo.currentIndexChanged.connect(self._on_renderer_changed)
-            row, self._renderer_title, self._renderer_desc = self._setting_row(
-                t("settings.preview_renderer", default="🖥️  3D Preview Renderer"),
-                t("settings.preview_renderer_desc", default=(
-                    "Automatic picks the best working renderer and switches by itself if one "
-                    "fails. Choose a specific one to force it, for example if Automatic picked "
-                    "something slower than your system can do.")),
-                self._renderer_combo)
-            adv_col.addWidget(row)
-
-            self._renderer_status = QLabel("")
-            self._renderer_status.setFont(font(11))
-            self._renderer_status.setWordWrap(True)
-            self._renderer_status.setContentsMargins(14, 0, 14, 4)
-            self._row_descs.append(self._renderer_status)
-            adv_col.addWidget(self._renderer_status)
-            self._refresh_renderer_status()
-
-        col.addWidget(advanced_card)
-
-        updates_card = self._card(page)
-        upd_col = updates_card.layout()
-        self._updates_title = self._section_title(
-            t("settings.updates", default="Updates"), upd_col
-        )
-
-        try:
-            from core.updater import CURRENT_VERSION as _cv
-        except Exception as _exc:
-            print(f"[WARNING] _setup_ui: {type(_exc).__name__}: {_exc}")
-            _cv = 'unknown'
-        self._ver_value = QLabel(_cv)
-        self._ver_value.setFont(font(11, "bold"))
-        self._ver_value.setAlignment(Qt.AlignCenter)
-        row, self._ver_label, _ = self._setting_row(
-            t("settings.current_version", default="Current version:"), None, self._ver_value)
-        upd_col.addWidget(row)
-
-        check_row = QHBoxLayout()
-        check_row.setContentsMargins(0, 4, 0, 0)
-        check_row.setSpacing(8)
-        self._check_update_btn = QPushButton(
-            t("settings.check_for_updates", default="🔍  Check for Updates")
-        )
-        self._check_update_btn.setFont(font(12, "bold"))
-        self._check_update_btn.setFixedHeight(38)
-        self._check_update_btn.setCursor(Qt.PointingHandCursor)
-        self._check_update_btn.setStyleSheet(self._primary_btn_style())
-        self._check_update_btn.clicked.connect(self._on_check_for_updates)
-        check_row.addWidget(self._check_update_btn)
-
-        self._changelog_btn = QPushButton(
-            t("settings.view_changelog", default="📜  Changelog History")
-        )
-        self._changelog_btn.setFont(font(12, "bold"))
-        self._changelog_btn.setFixedHeight(38)
-        self._changelog_btn.setCursor(Qt.PointingHandCursor)
-        self._changelog_btn.setStyleSheet(self._secondary_btn_style())
-        self._changelog_btn.clicked.connect(self._on_view_changelog)
-        check_row.addWidget(self._changelog_btn)
-
-        check_row.addStretch(1)
-        upd_col.addLayout(check_row)
-
-        self._skip_row = QHBoxLayout()
-        self._skip_row.setContentsMargins(0, 0, 0, 0)
-        self._skip_row.setSpacing(8)
-        self._skip_lbl = QLabel("")
-        self._skip_lbl.setFont(font(11))
-        self._skip_clear_btn = QPushButton(
-            t("settings.clear_skipped", default="Clear")
-        )
-        self._skip_clear_btn.setFont(font(11))
-        self._skip_clear_btn.setCursor(Qt.PointingHandCursor)
-        self._skip_clear_btn.setFlat(True)
-        self._skip_clear_btn.clicked.connect(self._on_clear_skipped_version)
-        self._skip_row.addWidget(self._skip_lbl)
-        self._skip_row.addWidget(self._skip_clear_btn)
-        self._skip_row.addStretch(1)
-
-        skip_container = QWidget()
-        skip_container.setStyleSheet("background:transparent;border:none;")
-        skip_container.setLayout(self._skip_row)
-        self._skip_container = skip_container
-        upd_col.addWidget(skip_container)
-
-        self._refresh_skip_indicator()
-
-        col.addWidget(updates_card)
+        self._build_general(col)
+        self._build_folders(col)
+        self._build_preview(col)
+        self._build_cache(col)
+        self._build_updates(col)
+        self._build_advanced(col)
         col.addStretch(1)
+        self._populate_limit_combos()
 
         self._restyle()
 
+    def _build_general(self, col: QVBoxLayout) -> None:
+        rows = self._section(col, lambda: t("settings.general", default="General"))
+
+        self._lang_btn = _ChoiceButton()
+        self._lang_btn.setFixedHeight(34)
+        self._lang_btn.setMinimumWidth(220)
+        self._lang_btn.setCursor(Qt.PointingHandCursor)
+        self._lang_btn.clicked.connect(self._open_language_selector)
+        self._show_language()
+        self._setting_row(rows, lambda: t("settings.language", default="Language"), None, self._lang_btn)
+
+        self._theme_toggle = _ThemeToggle()
+        self._setting_row(rows, lambda: t("settings.theme", default="Theme"), None, self._theme_toggle)
+
+        self._confirm_save_checkbox = self._switch(state.confirm_on_save, self._on_confirm_save_toggled)
+        self._setting_row(
+            rows, lambda: t("settings.confirm_on_save", default="Confirm Before Saving"),
+            lambda: t("settings.confirm_on_save_desc", default=(
+                "Asks every time you save a project, and names the file that will be overwritten.")),
+            self._confirm_save_checkbox)
+
+        self._preview_toggle = self._switch(getattr(state, 'texture_previews_enabled', True), self._on_texture_previews_toggled)
+        self._setting_row(
+            rows, lambda: t("settings.texture_previews", default="Texture Previews (.dds / .png)"),
+            lambda: t("settings.texture_previews_desc",
+                      default="Show image previews when selecting .dds or .png textures. "
+                              "Disable for faster performance with very large files."),
+            self._preview_toggle)
+
+        self._discord_toggle = self._switch(is_discord_presence_enabled(), self._on_discord_presence_toggled)
+        self._setting_row(
+            rows, lambda: t("settings.discord_presence", default="Show on Discord"),
+            lambda: t("settings.discord_presence_desc",
+                      default="While Discord is open, your Discord profile shows that you are using "
+                              "BeamSkin Studio and which car you are making a skin for. Project names "
+                              "are never shown."),
+            self._discord_toggle)
+
+    def _build_folders(self, col: QVBoxLayout) -> None:
+        def name() -> str:
+            return t("settings.folders", default="Folders")
+        rows = self._section(col, name)
+        try:
+            from gui.components.path_configuration import PathConfigurationSection
+            self._path_section = PathConfigurationSection(self._page, notification_callback=self.show_notification)
+            rows.addWidget(self._path_section)
+        except Exception as e:
+            print(f"[WARNING] PathConfigurationSection unavailable: {type(e).__name__}: {e}")
+            missing = QLabel("Path configuration — unavailable in this build")
+            self._row_descs.append(missing)
+            rows.addWidget(missing)
+
+    def _build_preview(self, col: QVBoxLayout) -> None:
+        rows = self._section(col, lambda: t("settings.preview_3d", default="3D preview"))
+        if _renderers is not None:
+            self._renderer_combo = self._limit_combo(270)
+            self._populate_renderer_combo()
+            self._renderer_combo.currentIndexChanged.connect(self._on_renderer_changed)
+            self._renderer_status = self._setting_row(
+                rows, lambda: _tf("settings.preview_renderer", "3D Preview Renderer"),
+                lambda: _tf("settings.preview_renderer_desc", (
+                    "Automatic picks the best working renderer and switches by itself if one "
+                    "fails. Choose a specific one to force it, for example if Automatic picked "
+                    "something slower than your system can do.")),
+                self._renderer_combo, more=True)
+            self._refresh_renderer_status()
+
+        self._ram_combo = self._limit_combo()
+        self._ram_combo.currentIndexChanged.connect(self._on_ram_limit_changed)
+        self._setting_row(rows, self._ram_title, self._ram_desc_text, self._ram_combo)
+
+        self._vram_combo = self._limit_combo()
+        self._vram_combo.currentIndexChanged.connect(self._on_vram_limit_changed)
+        self._vram_usage_lbl = self._setting_row(rows, self._vram_title, self._vram_desc_text, self._vram_combo, more=True)
+
+    def _build_cache(self, col: QVBoxLayout) -> None:
+        rows = self._section(col, lambda: self._cache_text("cache", "Cache"))
+        self._cache_clear_btn = QPushButton(self._cache_text("cache_clear", "Clear cache"))
+        self._cache_clear_btn.setMinimumHeight(34)
+        self._cache_clear_btn.setCursor(Qt.PointingHandCursor)
+        self._cache_clear_btn.clicked.connect(self._on_clear_cache)
+        self._cache_size_lbl = self._setting_row(
+            rows, lambda: self._cache_text("cache_files", "Stored files"), self._cache_desc_text, self._cache_clear_btn, more=True)
+
+        self._disk_combo = self._limit_combo()
+        self._disk_combo.currentIndexChanged.connect(self._on_disk_limit_changed)
+        self._setting_row(rows, self._disk_title, self._disk_desc_text, self._disk_combo)
+
+    def _build_updates(self, col: QVBoxLayout) -> None:
+        rows = self._section(col, lambda: t("settings.updates", default="Updates"))
+        try:
+            from core.updater import CURRENT_VERSION as _cv
+        except Exception as _exc:
+            print(f"[WARNING] _build_updates: {type(_exc).__name__}: {_exc}")
+            _cv = 'unknown'
+        self._ver_value = QLabel(_cv)
+        self._ver_value.setAlignment(Qt.AlignCenter)
+
+        self._changelog_btn = QPushButton()
+        self._say(self._changelog_btn, lambda: t("settings.view_changelog", default="Changelog History"))
+        self._changelog_btn.clicked.connect(self._on_view_changelog)
+        self._check_update_btn = QPushButton()
+        self._say(self._check_update_btn, self._check_text)
+        self._check_update_btn.clicked.connect(self._on_check_for_updates)
+
+        side = QWidget()
+        row = QHBoxLayout(side)
+        row.setContentsMargins(0, 0, 0, 0)
+        row.setSpacing(8)
+        for button in (self._changelog_btn, self._check_update_btn):
+            button.setMinimumHeight(34)
+            button.setCursor(Qt.PointingHandCursor)
+            row.addWidget(button)
+        self._setting_row(rows, lambda: t("settings.current_version", default="Current version"), None, side, beside=self._ver_value)
+
+        self._skip_container = QWidget()
+        skip_row = QHBoxLayout(self._skip_container)
+        skip_row.setContentsMargins(14, 0, 14, 0)
+        skip_row.setSpacing(8)
+        self._skip_lbl = QLabel("")
+        self._row_descs.append(self._skip_lbl)
+        self._skip_clear_btn = QPushButton()
+        self._say(self._skip_clear_btn, lambda: t("settings.clear_skipped", default="Clear"))
+        self._skip_clear_btn.setCursor(Qt.PointingHandCursor)
+        self._skip_clear_btn.clicked.connect(self._on_clear_skipped_version)
+        skip_row.addWidget(self._skip_lbl)
+        skip_row.addWidget(self._skip_clear_btn)
+        skip_row.addStretch(1)
+        rows.addWidget(self._skip_container)
+        self._refresh_skip_indicator()
+
+    def _build_advanced(self, col: QVBoxLayout) -> None:
+        rows = self._section(col, lambda: t("settings.advanced", default="Advanced"))
+
+        self._report_btn = QPushButton()
+        self._say(self._report_btn, lambda: t("problem_report.create", default="Create report"))
+        self._report_btn.setMinimumHeight(34)
+        self._report_btn.setCursor(Qt.PointingHandCursor)
+        self._report_btn.clicked.connect(self._on_report)
+        self._log_open_btn = QPushButton()
+        self._say(self._log_open_btn, lambda: t("settings.open_log", default="Open the log"))
+        self._log_open_btn.setCursor(Qt.PointingHandCursor)
+        self._log_open_btn.clicked.connect(self._open_log)
+        self._setting_row(
+            rows, lambda: t("problem_report.title", default="Report a problem"),
+            lambda: t("problem_report.settings_desc", default=(
+                "Makes one file with everything needed to find out what went wrong. You choose where to send it.")),
+            self._report_btn, under=self._log_open_btn)
+
+        self._debug_checkbox = self._switch(False, self._on_debug_toggled)
+        self._setting_row(
+            rows, lambda: t("settings.debug_mode", default="Debug mode"),
+            lambda: t("settings.debug_mode_desc", default="Opens a window with the app's log, to find out what went wrong."),
+            self._debug_checkbox)
+
+        self._testing_checkbox = self._switch(state.testing_mode, self._on_testing_toggled)
+        self._setting_row(
+            rows, lambda: t("settings.testing", default="Developer Testing Mode"),
+            lambda: t("settings.testing_desc", default=(
+                "For developers: adds an “Add All Vehicles” button to the sidebar, and every skin you add goes to "
+                "all vehicles of the project.")),
+            self._testing_checkbox)
+
+    def _say(self, widget, text) -> None:
+        self._texts.append((widget, text))
+        widget.setText(text())
+
+    @staticmethod
+    def _switch(on: bool, changed) -> ToggleSwitch:
+        switch = ToggleSwitch()
+        switch.setChecked(bool(on))
+        switch.stateChanged.connect(changed)
+        return switch
+
+    @staticmethod
+    def _put(switch: ToggleSwitch, on: bool) -> None:
+        switch.blockSignals(True)
+        switch.setChecked(bool(on))
+        switch.blockSignals(False)
+
+    def _section(self, col: QVBoxLayout, name) -> QVBoxLayout:
+        card = QFrame()
+        card.setObjectName("stCard")
+        lay = QVBoxLayout(card)
+        lay.setContentsMargins(10, 10, 10, 12)
+        lay.setSpacing(8)
+        self._cards.append(card)
+        header = QHBoxLayout()
+        header.setContentsMargins(6, 6, 6, 4)
+        header.setSpacing(8)
+        marker = QFrame()
+        marker.setFixedSize(3, 16)
+        marker.setObjectName("stMarker")
+        header.addWidget(marker)
+        label = QLabel()
+        self._say(label, name)
+        self._section_labels.append(label)
+        header.addWidget(label, 1)
+        lay.addLayout(header)
+        col.addWidget(card)
+        return lay
+
+    def _setting_row(self, rows: QVBoxLayout, title, desc, control: QWidget, more: bool = False,
+                     beside: QWidget = None, under: QWidget = None):
+        row = _Row(control)
+        h = QHBoxLayout(row)
+        h.setContentsMargins(14, 10, 14, 10)
+        h.setSpacing(14)
+        text_col = QVBoxLayout()
+        text_col.setSpacing(3)
+        title_lbl = QLabel()
+        self._say(title_lbl, title)
+        self._row_titles.append(title_lbl)
+        if beside is None:
+            text_col.addWidget(title_lbl)
+        else:
+            line = QHBoxLayout()
+            line.setSpacing(10)
+            line.addWidget(title_lbl)
+            line.addWidget(beside)
+            line.addStretch(1)
+            text_col.addLayout(line)
+        if desc is not None:
+            desc_lbl = QLabel()
+            desc_lbl.setWordWrap(True)
+            self._say(desc_lbl, desc)
+            self._row_descs.append(desc_lbl)
+            text_col.addWidget(desc_lbl)
+        status = None
+        if more:
+            status = QLabel()
+            status.setWordWrap(True)
+            self._row_status.append(status)
+            text_col.addWidget(status)
+        if under is not None:
+            text_col.addWidget(under, 0, Qt.AlignLeft)
+        h.addLayout(text_col, 1)
+        h.addWidget(control, 0, Qt.AlignVCenter)
+        self._rows.append(row)
+        rows.addWidget(row)
+        return status
+
     def _restyle(self):
-        self.setStyleSheet(f"background:{COLORS['app_bg']};")
-        self._topbar.setStyleSheet(f"""
+        _dress(self, f"background:{COLORS['app_bg']};")
+        _dress(self._topbar, f"""
             QFrame#stTopbar {{
                 background-color:{COLORS.get('topbar_bg', COLORS['frame_bg'])};
                 border-bottom:1px solid {COLORS['border']};
             }}
         """)
-        self._main_title.setStyleSheet(_lbl_qss())
-        self._scroll.setStyleSheet(f"""
+        _dress(self._main_title, _lbl_qss(size=20, bold=True))
+        _dress(self._scroll, f"""
             QScrollArea {{ background:{COLORS['app_bg']}; border:none; }}
         """)
-        self._page.setStyleSheet(f"background:{COLORS['app_bg']};")
+        _dress(self._page, f"background:{COLORS['app_bg']};")
 
         for card in self._cards:
-            card.setStyleSheet(_panel_qss("stCard"))
+            _dress(card, _panel_qss("stCard"))
         for row in self._rows:
-            row.setStyleSheet(_row_qss())
+            _dress(row, _row_qss())
         for lbl in self._row_titles:
-            lbl.setStyleSheet(_lbl_qss())
+            _dress(lbl, _lbl_qss(size=14, bold=True))
         for lbl in self._row_descs:
-            lbl.setStyleSheet(_lbl_qss("text_secondary"))
+            _dress(lbl, _lbl_qss("text_secondary", 12))
+        for lbl in self._row_status:
+            _dress(lbl, _lbl_qss("text", 12))
         for lbl in self._section_labels:
-            lbl.setStyleSheet(_lbl_qss())
-
-        if hasattr(self, "_renderer_combo"):
-            self._renderer_combo.setStyleSheet(self._combo_style())
-        self._ver_value.setStyleSheet(_chip_qss())
-        self._lang_btn.setStyleSheet(self._lang_btn_style())
-        self._check_update_btn.setStyleSheet(self._primary_btn_style())
-        self._changelog_btn.setStyleSheet(self._secondary_btn_style())
-        self._skip_lbl.setStyleSheet(_lbl_qss("text_secondary"))
-        self._skip_clear_btn.setStyleSheet(f"""
-            QPushButton {{
-                color:{COLORS['accent']};
-                background:transparent;
-                border:none;
-                text-decoration:underline;
-                padding:0;
-            }}
-            QPushButton:hover {{ color:{COLORS.get('accent_hover', COLORS['accent'])}; }}
-        """)
+            _dress(lbl, _lbl_qss(size=15, bold=True))
+        for box in (self._disk_combo, self._ram_combo, self._vram_combo, getattr(self, "_renderer_combo", None)):
+            if box is not None:
+                _dress(box, _choice_qss("QComboBox"))
+        _dress(self._lang_btn, _choice_qss("QPushButton"))
+        for button in (self._cache_clear_btn, self._changelog_btn, self._report_btn):
+            _dress(button, _btn_outline_qss())
+        _dress(self._check_update_btn, _btn_primary_qss())
+        _dress(self._ver_value, _lbl_qss("accent", 14, bold=True))
+        for button in (self._skip_clear_btn, self._log_open_btn):
+            _dress(button, _link_qss())
+        for holder in (self._skip_container, self._check_update_btn.parentWidget()):
+            _dress(holder, "background:transparent;")
         for m in self.findChildren(QFrame, "stMarker"):
-            m.setStyleSheet(
-                f"background:{COLORS['accent']};border:none;border-radius:1px;"
-            )
+            _dress(m, f"background:{COLORS['accent']};border:none;border-radius:1px;")
         self._theme_toggle._refresh_styles(state.theme_mode)
 
-    def _setting_row(self, title: str, desc, control: QWidget):
-        row = QFrame()
-        row.setObjectName("stRow")
-        h = QHBoxLayout(row)
-        h.setContentsMargins(14, 10, 14, 10)
-        h.setSpacing(14)
+    def _show_language(self) -> None:
+        info = get_available_languages().get(get_current_language(), {"native": "English"})
+        native, name = info.get("native", "English"), info.get("name", "")
+        self._lang_btn.setText(native if not name or name == native or native in name else f"{native} ({name})")
 
-        text_col = QVBoxLayout()
-        text_col.setSpacing(2)
-        title_lbl = QLabel(title)
-        title_lbl.setFont(font(12, "bold"))
-        text_col.addWidget(title_lbl)
-        self._row_titles.append(title_lbl)
+    def _renderer_label(self, rid: str) -> str:
+        known = {_renderers.AUTO: ("renderer_auto", "Automatic (recommended)"), _renderers.GL: ("renderer_gl", "OpenGL (graphics card)"),
+                 _renderers.GL_SOFTWARE: ("renderer_software", "OpenGL (without the graphics card, slow)"),
+                 _renderers.WGPU_AUTO: ("renderer_native", "Best for this computer (wgpu)")}
+        return _tf(f"settings.{known[rid][0]}", known[rid][1]) if rid in known else _renderers.label_for(rid)
 
-        desc_lbl = None
-        if desc:
-            desc_lbl = QLabel(desc)
-            desc_lbl.setFont(font(11))
-            desc_lbl.setWordWrap(True)
-            text_col.addWidget(desc_lbl)
-            self._row_descs.append(desc_lbl)
-
-        h.addLayout(text_col, 1)
-        h.addWidget(control, 0, Qt.AlignVCenter)
-        self._rows.append(row)
-        return row, title_lbl, desc_lbl
-
-    def _primary_btn_style(self) -> str:
-        return _btn_primary_qss()
-
-    def _secondary_btn_style(self) -> str:
-        return _btn_outline_qss()
-
-    def _lang_btn_style(self) -> str:
-        return f"""
-            QPushButton {{
-                background:{COLORS['card_bg']};
-                color:{COLORS['text']};
-                border:1px solid {COLORS['border']};
-                border-radius:8px;
-                padding:4px 10px;
-                text-align:left;
-            }}
-            QPushButton:hover {{
-                background:{COLORS.get('card_hover', COLORS['card_bg'])};
-                border-color:{COLORS['accent']};
-            }}
-        """
-
-    def _combo_style(self) -> str:
-        return f"""
-            QComboBox {{
-                background:{COLORS['card_bg']};
-                color:{COLORS['text']};
-                border:1px solid {COLORS['border']};
-                border-radius:8px;
-                padding:4px 10px;
-            }}
-            QComboBox:hover {{ border-color:{COLORS['accent']}; }}
-            QComboBox QAbstractItemView {{
-                background:{COLORS['card_bg']};
-                color:{COLORS['text']};
-                selection-background-color:{COLORS['accent']};
-                selection-color:{COLORS.get('accent_text', COLORS['text'])};
-                border:1px solid {COLORS['border']};
-            }}
-        """
+    def _renderer_tip(self, opt) -> str:
+        known = {
+            _renderers.AUTO: ("renderer_auto_tip", "Shows materials and light as in the game where the computer can do it, and "
+                                                   "uses the simpler OpenGL preview where it can't."),
+            _renderers.GL: ("renderer_gl_tip", "The simpler preview, drawn by the graphics card. Needs a restart."),
+            _renderers.GL_SOFTWARE: ("renderer_software_tip", "Works on every computer, also over remote desktop or with broken "
+                                                              "graphics drivers. Needs a restart."),
+            _renderers.WGPU_AUTO: ("renderer_native_tip", "Direct3D 12, Vulkan or Metal, whichever fits this computer.")}
+        tip = _tf(f"settings.{known[opt.id][0]}", known[opt.id][1]) if opt.id in known else ""
+        missing = "" if opt.available else _tf(
+            "settings.preview_renderer_wgpu", "Direct3D 12 / Vulkan / Metal need the optional package: pip install wgpu")
+        return "\n".join(part for part in (tip, missing) if part)
 
     def _populate_renderer_combo(self):
         combo = self._renderer_combo
         combo.blockSignals(True)
         combo.clear()
         for opt in _renderers.list_options():
-            label = opt.label if opt.available else f"{opt.label}  (unavailable)"
-            combo.addItem(label, opt.id)
+            label = self._renderer_label(opt.id)
+            combo.addItem(label if opt.available else _tf("settings.renderer_missing", "{name} (not available)", name=label), opt.id)
             i = combo.count() - 1
-            tip = opt.description if opt.available else f"{opt.description}\n{opt.reason}"
-            combo.setItemData(i, tip, Qt.ToolTipRole)
+            combo.setItemData(i, self._renderer_tip(opt) or None, Qt.ToolTipRole)
             if not opt.available:
                 item = combo.model().item(i)
                 if item is not None:
@@ -633,10 +670,13 @@ class SettingsTab(QWidget):
             return
         pref = _renderers.get_preference()
         active = _renderers.get_active()
+        last = _renderers.get_last()
         lines = []
         lines.append(
             _tf("settings.preview_renderer_active", "In use: {name}", name=active)
             if active else
+            _tf("settings.preview_renderer_last", "Last used: {name}", name=last["name"])
+            if last.get("name") and last.get("setting") == pref else
             _tf("settings.preview_renderer_idle",
                 "In use: not detected yet, open the 3D preview to see it."))
         if pref == _renderers.AUTO:
@@ -646,7 +686,7 @@ class SettingsTab(QWidget):
             lines.append(_tf("settings.preview_renderer_forced_note",
                              "Forced: {name}. No automatic fallback, switch back to "
                              "Automatic if the preview stays blank.",
-                             name=_renderers.label_for(pref)))
+                             name=self._renderer_label(pref)))
         if _renderers.restart_required(pref):
             lines.append(_tf("settings.preview_renderer_restart",
                              "Restart BeamSkin Studio to apply the OpenGL mode change."))
@@ -661,7 +701,7 @@ class SettingsTab(QWidget):
             return
         print(f"[DEBUG] _on_renderer_changed: 3D preview renderer -> {rid}")
         restart = _renderers.set_preference(rid)
-        label = _renderers.label_for(rid)
+        label = self._renderer_label(rid)
         if restart:
             self.show_notification(
                 "warning",
@@ -675,52 +715,278 @@ class SettingsTab(QWidget):
         self._refresh_renderer_status()
         QTimer.singleShot(800, self._refresh_renderer_status)
 
-    def _card(self, parent: QWidget) -> QFrame:
-        f = QFrame(parent)
-        f.setObjectName("stCard")
-        f.setStyleSheet(_panel_qss("stCard"))
-        lay = QVBoxLayout(f)
-        lay.setContentsMargins(10, 10, 10, 12)
-        lay.setSpacing(8)
-        self._cards.append(f)
-        return f
+    _DISK_CHOICES = (-1, 1, 2, 3, 5, 10, 15, 20, 30, 50, 75, 100, 0)
+    _RAM_CHOICES = (0, 256, 512, 768, 1024, 1536, 2048, 3072, 4096, 6144,
+                    8192, 12288, 16384, 24576, 32768)
+    _VRAM_CHOICES = (0, 256, 512, 768, 1024, 1536, 2048, 3072, 4096, 5120, 6144,
+                     8192, 10240, 12288, 16384, 20480, 24576)
 
-    def _section_title(self, text: str, layout: QVBoxLayout) -> QLabel:
-        header = QFrame()
-        header.setFixedHeight(30)
-        header.setStyleSheet("background:transparent;border:none;")
-        row = QHBoxLayout(header)
-        row.setContentsMargins(6, 0, 6, 0)
-        row.setSpacing(6)
+    @staticmethod
+    def _cache_text(key: str, default: str, **kw) -> str:
+        return _tf(f"settings.{key}", default, **kw)
 
-        marker = QFrame()
-        marker.setFixedSize(3, 14)
-        marker.setStyleSheet(
-            f"background:{COLORS['accent']};border:none;border-radius:1px;"
+    def _disk_title(self) -> str:
+        return self._cache_text("cache_disk_limit", "Cache size limit")
+
+    def _ram_title(self) -> str:
+        return self._cache_text("ram_limit", "3D preview memory")
+
+    def _vram_title(self) -> str:
+        return self._cache_text("vram_limit", "3D preview video memory")
+
+    def _cache_desc_text(self) -> str:
+        return self._cache_text(
+            "cache_desc",
+            "Game and mod files the 3D preview and UV exporter extracted or read, kept in the temp "
+            "folder so vehicles load faster next time. Clearing it is safe: the next load of each "
+            "vehicle takes longer while it fills again.")
+
+    def _disk_desc_text(self) -> str:
+        return self._cache_text(
+            "cache_disk_limit_desc",
+            "Space the cache may take. When it's full, the files used longest ago are removed first. "
+            "Files used in the last hour always stay. Off keeps nothing between sessions: every "
+            "vehicle loads like the first time, and the files needed while the app runs are deleted "
+            "when it closes.")
+
+    def _ram_desc_text(self) -> str:
+        return self._cache_text(
+            "ram_limit_desc",
+            "Memory the 3D preview keeps for parsed vehicle models and for textures waiting for the "
+            "graphics card. A lower limit uses less memory and loads a bit slower. The preview looks "
+            "the same.")
+
+    def _vram_desc_text(self) -> str:
+        return self._cache_text(
+            "vram_limit_desc",
+            "Video memory for the 3D preview's textures (Direct3D 12 / Vulkan renderers). If a vehicle "
+            "needs more, all its textures are shown at half resolution, or a quarter, until they fit. "
+            "No limit always shows them at full resolution.")
+
+    @staticmethod
+    def _limit_combo(width: int = 220) -> QComboBox:
+        combo = _Choice()
+        combo.setFixedSize(width, 34)
+        combo.setCursor(Qt.PointingHandCursor)
+        combo.setMaxVisibleItems(12)
+        return combo
+
+    def _populate_limit_combos(self):
+        from core.cache_files import format_size
+        from core.model_preview import limits
+        try:
+            from core.settings import (get_cache_disk_limit_gb, get_preview_ram_limit_mb,
+                                       get_preview_vram_limit_mb)
+        except ImportError:
+            return
+        none = self._cache_text("limit_none", "No limit")
+
+        def size_mb(v: int) -> str:
+            return f"{v} MB" if v < 1024 else f"{v / 1024:g} GB"
+
+        installed = limits.physical_memory() // (1024 * 1024)
+        ram_choices = tuple(v for v in self._RAM_CHOICES if not installed or v < installed)
+        specs = (
+            (self._disk_combo, self._DISK_CHOICES, get_cache_disk_limit_gb(),
+             lambda v: (none if v == 0 else self._cache_text("cache_off", "Off") if v < 0
+                        else f"{v} GB")),
+            (self._ram_combo, ram_choices, get_preview_ram_limit_mb(),
+             lambda v: (self._cache_text("limit_auto", "Automatic ({size})",
+                                         size=format_size(limits.auto_ram_bytes()))
+                        if v == 0 else size_mb(v))),
+            (self._vram_combo, self._VRAM_CHOICES, get_preview_vram_limit_mb(),
+             lambda v: none if v == 0 else size_mb(v)),
         )
-        marker.setObjectName("stMarker")
-        row.addWidget(marker)
+        for combo, choices, current, label in specs:
+            combo.blockSignals(True)
+            combo.clear()
+            values = list(choices) if current in choices else sorted(set(choices) | {current},
+                                                                     key=lambda v: (v == 0, v))
+            for value in values:
+                combo.addItem(label(value), value)
+            combo.setCurrentIndex(max(0, combo.findData(current)))
+            combo.blockSignals(False)
 
-        lbl = QLabel(text.upper())
-        lbl.setFont(font(10, "bold"))
-        row.addWidget(lbl)
-        row.addStretch()
-        layout.addWidget(header)
-        self._section_labels.append(lbl)
-        return lbl
+    def _limit_saved(self, title: str, combo: QComboBox):
+        self.show_notification("success", self._cache_text(
+            "limit_saved", "{name} set to {value}.", name=title, value=combo.currentText()))
+
+    def _on_disk_limit_changed(self, index: int):
+        value = self._disk_combo.itemData(index)
+        if value is None:
+            return
+        from core.settings import set_cache_disk_limit_gb
+        set_cache_disk_limit_gb(int(value))
+        self._limit_saved(self._disk_title(), self._disk_combo)
+        self._show_cache_deleting()
+
+        def run():
+            try:
+                if int(value) < 0:
+                    from core.cache_files import clear_cache
+                    clear_cache()
+                else:
+                    from core.model_preview.disk_cache import trim
+                    trim()
+            except Exception as e:
+                print(f"[WARNING] cache limit: {type(e).__name__}: {e}")
+            self._cache_limited.emit()
+
+        import threading
+        threading.Thread(target=run, name="cache-limit", daemon=True).start()
+
+    def _on_cache_limited(self):
+        self._cache_deleting -= 1
+        self._refresh_cache_size()
+
+    def _show_cache_deleting(self):
+        self._cache_deleting += 1
+        self._cache_clear_btn.setEnabled(False)
+        self._cache_size_lbl.setText(self._cache_text("cache_size_counting", "Working out the size…"))
+
+    def _on_ram_limit_changed(self, index: int):
+        value = self._ram_combo.itemData(index)
+        if value is None:
+            return
+        from core.settings import set_preview_ram_limit_mb
+        set_preview_ram_limit_mb(int(value))
+        self._limit_saved(self._ram_title(), self._ram_combo)
+
+    def _on_vram_limit_changed(self, index: int):
+        value = self._vram_combo.itemData(index)
+        if value is None:
+            return
+        from core.settings import set_preview_vram_limit_mb
+        set_preview_vram_limit_mb(int(value))
+        self._limit_saved(self._vram_title(), self._vram_combo)
+        try:
+            from gui.components.wgpu_viewport import limits_changed
+            limits_changed()
+        except Exception as e:
+            print(f"[WARNING] VRAM limit: {type(e).__name__}: {e}")
+        QTimer.singleShot(1500, self._refresh_vram_usage)
+
+    def _refresh_vram_usage(self):
+        if not hasattr(self, "_vram_usage_lbl"):
+            return
+        usage = []
+        try:
+            import sys
+            if "gui.components.wgpu_viewport" in sys.modules:
+                usage = sys.modules["gui.components.wgpu_viewport"].texture_usage()
+        except Exception as e:
+            print(f"[WARNING] VRAM usage: {type(e).__name__}: {e}")
+        if not usage:
+            self._vram_usage_lbl.setText(self._cache_text(
+                "vram_usage_none", "Open the 3D preview to see how much video memory its textures need."))
+            return
+        from core.cache_files import format_size
+        need, skip = max(usage)
+        if skip:
+            text = self._cache_text(
+                "vram_usage_reduced",
+                "Open 3D preview: its textures need {size} at full resolution, shown at 1/{scale} "
+                "resolution to fit the limit.", size=format_size(need), scale=2 ** skip)
+        else:
+            text = self._cache_text(
+                "vram_usage", "Open 3D preview: its textures need {size} at full resolution.",
+                size=format_size(need))
+        self._vram_usage_lbl.setText(text)
+
+    def _refresh_cache_size(self):
+        if not hasattr(self, "_cache_size_lbl") or self._cache_deleting:
+            return
+        if self._cache_counting:
+            self._cache_recount = True
+            return
+        self._cache_counting = True
+        if self._cache_size is None:
+            self._cache_size_lbl.setText(self._cache_text("cache_size_counting", "Working out the size…"))
+
+        def run():
+            try:
+                from core.cache_files import cache_size
+                size, count = cache_size()
+            except Exception as e:
+                print(f"[WARNING] cache size: {type(e).__name__}: {e}")
+                size, count = None, None
+            self._cache_size_ready.emit(size, count)
+
+        import threading
+        threading.Thread(target=run, name="cache-size", daemon=True).start()
+
+    def _on_cache_size(self, size, count):
+        self._cache_counting = False
+        again, self._cache_recount = self._cache_recount, False
+        if self._cache_deleting:
+            return
+        if again:
+            self._refresh_cache_size()
+            return
+        if size is None:
+            self._cache_size = None
+            self._cache_size_lbl.setText("")
+            self._cache_clear_btn.setEnabled(True)
+            return
+        from core.cache_files import format_size
+        self._cache_size = int(size)
+        self._cache_size_lbl.setText(self._cache_text(
+            "cache_size", "Using {size} in {count} files.", size=format_size(size), count=f"{count:,}"))
+        self._cache_clear_btn.setEnabled(size > 0)
+
+    def _on_clear_cache(self):
+        if self._cache_deleting:
+            return
+        from core.cache_files import format_size
+        from gui.confirmation_dialog import askyesno
+        size = self._cache_size
+        if not askyesno(
+                self, self._cache_text("cache_clear_title", "Clear the cache?"),
+                self._cache_text("cache_clear_confirm",
+                                 "The cache uses {size}. Vehicles you open next load slower while it "
+                                 "fills again.", size=format_size(size or 0)),
+                COLORS, icon="🧹", danger=True):
+            return
+        self._show_cache_deleting()
+        self._cache_clear_btn.setText(self._cache_text("cache_clearing", "Clearing…"))
+
+        def run():
+            try:
+                from core.cache_files import clear_cache
+                freed, kept = clear_cache()
+            except Exception as e:
+                print(f"[WARNING] clear cache: {type(e).__name__}: {e}")
+                freed, kept = 0, 0
+            self._cache_cleared.emit(freed, kept)
+
+        import threading
+        threading.Thread(target=run, name="cache-clear", daemon=True).start()
+
+    def _on_cache_cleared(self, freed, kept):
+        from core.cache_files import format_size
+        self._cache_deleting -= 1
+        self._cache_clear_btn.setText(self._cache_text("cache_clear", "Clear cache"))
+        if kept:
+            text = self._cache_text("cache_cleared_kept",
+                                    "Cache cleared, {size} freed. {kept} stays because the 3D preview "
+                                    "is using it right now.", size=format_size(freed), kept=format_size(kept))
+        else:
+            text = self._cache_text("cache_cleared", "Cache cleared, {size} freed.", size=format_size(freed))
+        self.show_notification("success", text)
+        self._refresh_cache_size()
+
+    def _check_text(self) -> str:
+        return (t("settings.check_for_updates", default="Check for Updates") if self._check_update_btn.isEnabled() else
+                t("settings.checking_updates", default="Checking…"))
 
     def _on_check_for_updates(self):
         print("[DEBUG] SettingsTab._on_check_for_updates: triggered by user")
         self._check_update_btn.setEnabled(False)
-        self._check_update_btn.setText(
-            t("settings.checking_updates", default="⏳  Checking…")
-        )
+        self._check_update_btn.setText(self._check_text())
 
         def _done():
             self._check_update_btn.setEnabled(True)
-            self._check_update_btn.setText(
-                t("settings.check_for_updates", default="🔍  Check for Updates")
-            )
+            self._check_update_btn.setText(self._check_text())
             self._refresh_skip_indicator()
 
         try:
@@ -728,13 +994,12 @@ class SettingsTab(QWidget):
             check_for_updates_manual(on_done=_done)
         except Exception as e:
             print(f"[WARNING] check_for_updates_manual unavailable: {e}")
-            self.show_notification("error", f"Update check failed: {e}")
+            self.show_notification("error", t("settings.update_check_failed", default="Checking for updates failed.") + " " + describe(e))
             _done()
 
     def _on_view_changelog(self):
         print("[DEBUG] SettingsTab._on_view_changelog: opening changelog history")
         from PySide6.QtWidgets import QToolTip
-        from PySide6.QtCore import QTimer
         QToolTip.hideText()
         QTimer.singleShot(50, self._open_changelog_browser)
 
@@ -744,7 +1009,7 @@ class SettingsTab(QWidget):
             show_changelog_browser(self.window())
         except Exception as e:
             print(f"[WARNING] show_changelog_browser unavailable: {e}")
-            self.show_notification("error", f"Could not open changelog: {e}")
+            self.show_notification("error", t("settings.changelog_failed", default="The changelog couldn’t be opened.") + " " + describe(e))
 
     def _on_clear_skipped_version(self):
         print("[DEBUG] SettingsTab._on_clear_skipped_version: clearing skipped version")
@@ -790,37 +1055,24 @@ class SettingsTab(QWidget):
             ))
 
 
-    def _on_file_logging_toggled(self, checked: bool):
-        print(f"[DEBUG] _on_file_logging_toggled: file logging -> {checked}")
-        set_file_logging_enabled(checked)
-        self._file_log_append_checkbox.setEnabled(checked)
+    def _on_report(self):
+        from gui.components.report_dialog import open_report
+        open_report(self)
 
-        if start_file_logging is None:
-            return
-
-        if checked:
-            ok = start_file_logging(append=is_file_logging_append())
-            if not ok:
-                self.show_notification(
-                    "error",
-                    t("settings.file_logging_start_failed",
-                      default="Could not start file logging. Check folder permissions.")
-                )
-                self._file_log_checkbox.blockSignals(True)
-                self._file_log_checkbox.setChecked(False)
-                self._file_log_checkbox.blockSignals(False)
-                set_file_logging_enabled(False)
-                self._file_log_append_checkbox.setEnabled(False)
-        else:
-            stop_file_logging()
-
-    def _on_file_logging_append_toggled(self, checked: bool):
-        print(f"[DEBUG] _on_file_logging_append_toggled: append -> {checked}")
-        set_file_logging_append(checked)
-        if is_file_logging_active and is_file_logging_active():
-            stop_file_logging()
-            start_file_logging(append=checked)
-
+    def _open_log(self):
+        import os
+        import tempfile
+        from utils import session_log
+        path = os.path.join(tempfile.gettempdir(), "BeamSkinStudio_log.txt")
+        try:
+            with open(path, "w", encoding="utf-8") as f:
+                f.write(session_log.text())
+            opened = QDesktopServices.openUrl(QUrl.fromLocalFile(path))
+        except OSError as e:
+            print(f"[WARNING] _open_log: {type(e).__name__}: {e}")
+            opened = False
+        if not opened:
+            self.show_notification("error", t("settings.log_open_failed", default="The log couldn’t be opened."))
 
     def _on_testing_toggled(self, checked: bool):
         print(f"[DEBUG] _on_testing_toggled: testing mode -> {checked}")
@@ -856,7 +1108,6 @@ class SettingsTab(QWidget):
                 ok = set_language(new_lang)
                 if ok:
                     lang_info = available.get(new_lang, {"native": new_lang})
-                    self._lang_btn.setText(lang_info.get("native", new_lang))
                     self._refresh_all_ui()
                     self.show_notification(
                         "success",
@@ -938,6 +1189,9 @@ class SettingsTab(QWidget):
     def showEvent(self, event):
         super().showEvent(event)
         self._refresh_renderer_status()
+        self._refresh_vram_usage()
+        self._refresh_cache_size()
+        self._cache_timer.start()
         if hasattr(self, "_path_section") and hasattr(self._path_section, "reload_paths"):
             try:
                 self._path_section.reload_paths()
@@ -945,94 +1199,32 @@ class SettingsTab(QWidget):
                 print(f"[WARNING] path reload on show: {e}")
 
 
+    def hideEvent(self, event):
+        super().hideEvent(event)
+        self._cache_timer.stop()
+
     def refresh_ui(self):
+        for widget, text in self._texts:
+            widget.setText(text())
+        self._show_language()
         self._restyle()
-
-        self._main_title.setText(t("settings.title", default="Settings"))
-        self._appearance_title.setText(t("settings.appearance", default="Appearance").upper())
-        self._theme_label.setText(t("settings.theme", default="Theme:"))
-        self._lang_label.setText(t("settings.language", default="Language:"))
-        available = get_available_languages()
-        current   = get_current_language()
-        lang_info = available.get(current, {"native": "English"})
-        self._lang_btn.setText(lang_info.get("native", "English"))
-
-        self._preview_label.setText(t("settings.texture_previews", default="Texture Previews (.dds / .png):"))
-        self._preview_toggle.blockSignals(True)
-        self._preview_toggle.setChecked(getattr(state, 'texture_previews_enabled', True))
-        self._preview_toggle.blockSignals(False)
-        self._preview_desc.setText(
-            t("settings.texture_previews_desc",
-              default="Show image previews when selecting .dds or .png textures. "
-                      "Disable for faster performance with very large files.")
-        )
-
-        self._discord_title.setText(t("settings.discord_presence", default="Show on Discord"))
-        self._discord_desc.setText(t(
-            "settings.discord_presence_desc",
-            default="While Discord is open, your Discord profile shows that you are using "
-                    "BeamSkin Studio and which car you are making a skin for. Project names "
-                    "are never shown."))
-
-        if hasattr(self, "_path_section") and hasattr(self._path_section, "refresh_ui"):
+        self._put(self._preview_toggle, getattr(state, 'texture_previews_enabled', True))
+        self._put(self._testing_checkbox, state.testing_mode)
+        self._put(self._confirm_save_checkbox, state.confirm_on_save)
+        if hasattr(self, "_path_section"):
             try:
                 self._path_section.refresh_ui()
             except Exception as e:
-                print(f"[WARNING] PathConfigurationSection.refresh_ui: {e}")
-
-        self._advanced_title.setText(t("settings.advanced", default="Advanced").upper())
-        self._debug_title.setText(t("settings.debug_mode", default="Debug Mode"))
-        self._debug_desc.setText(
-            t("settings.debug_mode_desc",
-              default="Opens a debug console window showing application logs.")
-        )
-        self._file_log_title.setText(t("settings.file_logging", default="Log to File"))
-        self._file_log_desc.setText(
-            t("settings.file_logging_desc",
-              default="Writes all application logs to data/app_log.txt on disk.")
-        )
-        self._file_log_append_title.setText(
-            t("settings.file_logging_append", default="Append to Existing Log")
-        )
-        self._file_log_append_desc.setText(
-            t("settings.file_logging_append_desc",
-              default="On: new logs are dated and added on top of the existing file. "
-                      "Off: each launch overwrites the log file with a fresh one.")
-        )
-
-        self._testing_checkbox.blockSignals(True)
-        self._testing_checkbox.setChecked(state.testing_mode)
-        self._testing_checkbox.blockSignals(False)
-
-        self._confirm_save_title.setText(
-            t("settings.confirm_on_save", default="💾  Confirm Before Saving")
-        )
-        self._confirm_save_checkbox.blockSignals(True)
-        self._confirm_save_checkbox.setChecked(state.confirm_on_save)
-        self._confirm_save_checkbox.blockSignals(False)
-        self._confirm_save_desc.setText(
-            t("settings.confirm_on_save_desc", default=(
-                "Shows a confirmation dialog every time you save a project, naming "
-                "the file that will be overwritten. Turn this off if you'd rather "
-                "save without being asked each time."
-            ))
-        )
-
-        if _renderers is not None and hasattr(self, "_renderer_combo"):
-            self._renderer_title.setText(t("settings.preview_renderer", default="🖥️  3D Preview Renderer"))
+                print(f"[WARNING] PathConfigurationSection.refresh_ui: {type(e).__name__}: {e}")
+        if hasattr(self, "_renderer_combo"):
             self._populate_renderer_combo()
             self._refresh_renderer_status()
-
-        self._updates_title.setText(t("settings.updates", default="Updates").upper())
-        self._ver_label.setText(t("settings.current_version", default="Current version:"))
-        if self._check_update_btn.isEnabled():
-            self._check_update_btn.setText(
-                t("settings.check_for_updates", default="🔍  Check for Updates")
-            )
-        self._changelog_btn.setText(
-            t("settings.view_changelog", default="📜  Changelog History")
-        )
-        self._skip_clear_btn.setText(t("settings.clear_skipped", default="Clear"))
+        self._populate_limit_combos()
+        self._refresh_vram_usage()
+        if not self._cache_deleting:
+            self._cache_clear_btn.setText(self._cache_text("cache_clear", "Clear cache"))
+        self._cache_size = None
+        self._refresh_cache_size()
         self._refresh_skip_indicator()
 
 
@@ -1079,14 +1271,13 @@ class _LanguageSelectorDialog:
         )
         title_row.addWidget(marker)
         title = QLabel(t("settings.select_language_title"))
-        title.setFont(font(16, "bold"))
-        title.setStyleSheet(_lbl_qss())
+        title.setStyleSheet(_lbl_qss(size=18, bold=True))
         title_row.addWidget(title)
         title_row.addStretch()
         col.addLayout(title_row)
 
         search = QLineEdit()
-        search.setPlaceholderText("Search languages…")
+        search.setPlaceholderText(t("language_selection.search", default="Search languages…"))
         search.setFixedHeight(36)
         search.setFont(font(12))
         search.setStyleSheet(f"""

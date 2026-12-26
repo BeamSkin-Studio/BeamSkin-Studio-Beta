@@ -1,6 +1,7 @@
 
+from __future__ import annotations
+
 import os
-import platform
 import subprocess
 import sys
 import tempfile
@@ -13,8 +14,8 @@ from PySide6.QtWidgets import (
 
 
 READY_SIGNAL     = os.path.join(tempfile.gettempdir(), "BeamSkinStudio_ready.signal")
-POLL_INTERVAL_MS = 100
-POLL_TIMEOUT_MS  = 15_000
+POLL_INTERVAL_MS = 40
+POLL_TIMEOUT_MS  = 30_000
 PROGRESS_STEP_MS = 21
 
 COLORS = {
@@ -25,9 +26,6 @@ COLORS = {
     "text":           "#f5f5f5",
     "text_secondary": "#999999",
 }
-
-print(f"[DEBUG] Loading class: QuickLauncher")
-print(f"[DEBUG] Platform: {platform.system()}")
 
 
 class SplashWindow(QWidget):
@@ -135,8 +133,11 @@ class SplashWindow(QWidget):
     def _find_logo() -> str | None:
         script_dir = os.path.dirname(os.path.abspath(__file__))
         parent_dir = os.path.dirname(script_dir)
-        candidate = os.path.join(parent_dir, "gui", "Icons", "BeamSkin_Studio_White.png")
-        return candidate if os.path.exists(candidate) else None
+        for name in ("BeamSkin_Studio_White_small.png", "BeamSkin_Studio_White.png"):
+            candidate = os.path.join(parent_dir, "gui", "Icons", name)
+            if os.path.exists(candidate):
+                return candidate
+        return None
 
     @staticmethod
     def _font(size: int, bold: bool = False) -> QFont:
@@ -199,17 +200,25 @@ class QuickLauncher:
         script_dir  = os.path.dirname(os.path.abspath(__file__))
         parent_dir  = os.path.dirname(script_dir)
         main_py     = os.path.join(parent_dir, "main.py")
-        system      = platform.system()
 
-        if system == "Windows":
+        try:
+            os.remove(READY_SIGNAL)
+        except OSError:
+            pass
+
+        python = sys.executable
+        if sys.platform == "win32":
+            windowed = os.path.join(os.path.dirname(python), "pythonw.exe")
+            if os.path.basename(python).lower() == "python.exe" and os.path.exists(windowed):
+                python = windowed
             self.process = subprocess.Popen(
-                ["pythonw", main_py],
+                [python, main_py, *sys.argv[1:]],
                 cwd=parent_dir,
                 creationflags=subprocess.CREATE_NO_WINDOW,
             )
         else:
             self.process = subprocess.Popen(
-                ["python3", main_py],
+                [python, main_py, *sys.argv[1:]],
                 cwd=parent_dir,
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
@@ -224,8 +233,6 @@ class QuickLauncher:
 
         if self._progress_step >= 100:
             self._progress_timer.stop()
-            print("[DEBUG] Progress complete, waiting for ready signal...")
-            self._poll_timer.start()
 
 
     def _poll_for_ready(self):
@@ -240,12 +247,18 @@ class QuickLauncher:
             self._close()
             return
 
+        if self.process.poll() is not None:
+            print(f"[DEBUG] main.py ended (exit code {self.process.returncode}) — closing splash")
+            self._close()
+            return
+
         if self._poll_elapsed_ms >= POLL_TIMEOUT_MS:
             print(f"[DEBUG] Ready signal timeout ({POLL_TIMEOUT_MS}ms) — closing splash anyway")
             self._close()
 
     def _close(self):
         self._poll_timer.stop()
+        self._progress_timer.stop()
         self.window.close()
         self.app.quit()
 
@@ -253,6 +266,7 @@ class QuickLauncher:
     def run(self):
         print("[DEBUG] run called")
         self._progress_timer.start()
+        self._poll_timer.start()
         sys.exit(self.app.exec())
 
 

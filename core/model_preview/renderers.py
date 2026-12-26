@@ -198,3 +198,26 @@ def set_active(description: str) -> None:
 
 def get_active() -> str:
     return _active
+
+
+LAST_KEY = "preview_renderer_last"
+
+
+def remember(name: str, problem: str = "") -> None:
+    import time
+    from core import settings as _s
+    found = {"name": name, "setting": get_preference(), "problem": problem[:1000]}
+    last = get_last()
+    if all(last.get(key) == value for key, value in found.items()):
+        return
+    _s.app_settings[LAST_KEY] = {**found, "since": time.strftime("%Y-%m-%d")}
+    try:
+        _s.save_settings()
+    except OSError as e:
+        print(f"[WARNING] renderers: could not save the last renderer: {type(e).__name__}: {e}")
+
+
+def get_last() -> dict:
+    from core import settings as _s
+    last = _s.app_settings.get(LAST_KEY)
+    return last if isinstance(last, dict) else {}

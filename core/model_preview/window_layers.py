@@ -32,7 +32,8 @@ def _target(layer: dict) -> Optional[tuple[str, str]]:
 def _inside_layer(layer: dict) -> dict:
     inside = dict(layer)
     inside.update(dds_path=layer.get("inside_dds_path", ""),
-                  opacity_map_path=layer.get("inside_opacity_map_path", ""))
+                  opacity_map_path=layer.get("inside_opacity_map_path", ""),
+                  glowing=False)
     if layer.get("inside_material_mode") == "independent":
         inside.update(layer.get("inside_factors") or {})
         for outside_key, inside_key in (("roughness_map_path", "inside_roughness_map_path"),
@@ -53,9 +54,9 @@ def artwork_stage(layer: dict) -> Optional[dict]:
         return None
     window_layer = dict(layer)
     window_layer["diffuse_map_use_uv"] = False
-    window_layer["glowing"] = False
     stage = _build_layer_stage(
-        window_layer, path("dds_path"), path("opacity_map_path"), None,
+        window_layer, path("dds_path"), path("opacity_map_path"),
+        path("emissive_dds_path") if layer.get("glowing") else None,
         path("roughness_map_path"), path("metallic_map_path"), path("normal_map_path"),
         path("opacity_detail_map_path"), path("roughness_detail_map_path"),
         path("metallic_detail_map_path"),
@@ -103,38 +104,38 @@ def build_window_materials(model, layers: list, load_image: Callable, cap: int =
     shared = image_cache if image_cache is not None else {}
     used_keys: set = set()
 
-    def shared_key(vpath):
+    def shared_key(vpath, red):
         if os.path.isabs(vpath):
             try:
                 st = os.stat(vpath)
-                return (vpath, cap, st.st_mtime_ns, st.st_size)
+                return (vpath, cap, red, st.st_mtime_ns, st.st_size)
             except OSError:
                 return None
-        return (vpath, cap)
+        return (vpath, cap, red)
 
-    def load(vpath):
-        if vpath in cache:
-            return cache[vpath]
-        key = shared_key(vpath)
+    def load(vpath, red):
+        if (vpath, red) in cache:
+            return cache[vpath, red]
+        key = shared_key(vpath, red)
         if key is not None and key in shared:
             used_keys.add(key)
-            cache[vpath] = shared[key]
-            return cache[vpath]
+            cache[vpath, red] = shared[key]
+            return cache[vpath, red]
         image = None
         try:
             if os.path.isabs(vpath):
-                image = load_image(vpath)
+                image = load_image(vpath, red)
             elif vfs is not None:
                 disk = vfs.extract(vpath)
-                image = load_image(disk) if disk else None
+                image = load_image(disk, red) if disk else None
         except Exception as e:
             print(f"[WARNING] model_preview.window_layers: {vpath}: {type(e).__name__}: {e}")
         if image is not None and image.isNull():
             image = None
-        if image is not None and max(image.width(), image.height()) > cap:
+        if image is not None and max(image.width(), image.height()) > cap and hasattr(image, "scaled"):
             from PySide6.QtCore import Qt
             image = image.scaled(cap, cap, Qt.KeepAspectRatio, Qt.SmoothTransformation)
-        cache[vpath] = image
+        cache[vpath, red] = image
         if key is not None:
             shared[key] = image
             used_keys.add(key)
@@ -145,9 +146,11 @@ def build_window_materials(model, layers: list, load_image: Callable, cap: int =
         if material is None:
             return None
         out = bm.LoadedMaterial(material)
+        colours = {vpath for layer in material.layers for map_type, vpath in layer.maps.items()
+                   if map_type not in bm.VALUE_MAPS or bm.is_srgb_texture(vpath, map_type)}
         for layer in material.layers:
             for map_type, vpath in list(layer.maps.items()):
-                image = load(vpath)
+                image = load(vpath, vpath not in colours)
                 if image is None:
                     del layer.maps[map_type]
                     continue

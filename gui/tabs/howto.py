@@ -1,12 +1,14 @@
 from __future__ import annotations
 import base64
 import html
+import queue
 import re
+import threading
 from pathlib import Path
 from typing import List, Tuple, Optional
 
 from PySide6.QtCore    import Qt, QTimer, QUrl, Signal
-from PySide6.QtGui     import QTextCursor, QPixmap, QPainter
+from PySide6.QtGui     import QImage, QImageReader, QTextCursor, QTextDocument, QPixmap, QPainter
 from PySide6.QtWidgets import (
     QWidget, QFrame, QLabel, QLineEdit, QPushButton,
     QVBoxLayout, QHBoxLayout, QScrollArea, QTextEdit, QApplication,
@@ -32,11 +34,63 @@ _IMG_HREF_SCHEME = "guideimg:"
 
 
 class _GuideTextEdit(QTextEdit):
+
     imageClicked = Signal(str)
+    _copy_made   = Signal(QUrl, QImage)
 
     def __init__(self, parent: Optional[QWidget] = None):
         super().__init__(parent)
         self.setMouseTracking(True)
+        self._widths: dict = {}
+        self._copies: dict = {}
+        self._wanted: "queue.Queue" = queue.Queue()
+        self._maker: Optional[threading.Thread] = None
+        self._copy_made.connect(self._show_copy)
+
+    def expect_picture(self, url: str, width: int) -> None:
+        self._widths[url] = max(width, self._widths.get(url, 0))
+
+    def loadResource(self, kind, name):
+        key = name.toString() if isinstance(name, QUrl) else str(name)
+        width = self._widths.get(key)
+        if width is None:
+            return super().loadResource(kind, name)
+        ratio = self.devicePixelRatioF()
+        copy = self._copies.get(key)
+        if copy is not None and copy.width() >= round(width * ratio) - 1:
+            return copy
+        size = QImageReader(name.toLocalFile()).size()
+        if not size.isValid():
+            return super().loadResource(kind, name)
+        size.scale(round(width * ratio), 1 << 20, Qt.KeepAspectRatio)
+        self._wanted.put((name, size, ratio))
+        if self._maker is None:
+            self._maker = threading.Thread(target=self._make_copies, name="guide-pictures", daemon=True)
+            self._maker.start()
+        place = QImage(size, QImage.Format_ARGB32_Premultiplied)
+        place.fill(Qt.transparent)
+        place.setDevicePixelRatio(ratio)
+        return place
+
+    def _make_copies(self) -> None:
+        while True:
+            url, size, ratio = self._wanted.get()
+            reader = QImageReader(url.toLocalFile())
+            reader.setScaledSize(size)
+            copy = reader.read()
+            if copy.isNull():
+                print(f"[WARNING] guide picture {url.fileName()!r}: {reader.errorString()}")
+                continue
+            copy.setDevicePixelRatio(ratio)
+            try:
+                self._copy_made.emit(url, copy)
+            except RuntimeError:
+                return
+
+    def _show_copy(self, url: QUrl, copy: QImage) -> None:
+        self._copies[url.toString()] = copy
+        self.document().addResource(QTextDocument.ImageResource, url, copy)
+        self.viewport().update()
 
     def mouseMoveEvent(self, event):
         anchor = self.anchorAt(event.pos())
@@ -234,6 +288,21 @@ class HowToTab(QWidget):
                 "title":   t("howto.chapter_skin_creation"),
                 "content": t("howto_content.skin_creation_content"),
             },
+            "skin_maker": {
+                "icon": "🖌️",
+                "title":   t("howto.chapter_skin_maker"),
+                "content": t("howto_content.skin_maker_content"),
+            },
+            "skin_files": {
+                "icon": "🗂️",
+                "title":   t("howto.chapter_skin_files"),
+                "content": t("howto_content.skin_files_content"),
+            },
+            "skin_plugins": {
+                "icon": "🧩",
+                "title":   t("howto.chapter_skin_plugins"),
+                "content": t("howto_content.skin_plugins_content"),
+            },
             "skin_color": {
                 "icon": "🦚",
                 "title":   t("howto.chapter_skin_color"),
@@ -243,6 +312,21 @@ class HowToTab(QWidget):
                 "icon": "🪞",
                 "title":   t("howto.chapter_skin_reflective"),
                 "content": t("howto_content.skin_reflective_content"),
+            },
+            "skin_windows": {
+                "icon": "🪟",
+                "title":   t("howto.chapter_skin_windows"),
+                "content": t("howto_content.skin_windows_content"),
+            },
+            "skin_glow": {
+                "icon": "💡",
+                "title":   t("howto.chapter_skin_glow"),
+                "content": t("howto_content.skin_glow_content"),
+            },
+            "skin_see_through": {
+                "icon": "👻",
+                "title":   t("howto.chapter_skin_see_through"),
+                "content": t("howto_content.skin_see_through_content"),
             },
             "project": {
                 "icon": "⚙️",
@@ -537,6 +621,7 @@ class HowToTab(QWidget):
             str(path).encode("utf-8")
         ).decode("ascii")
         width_px = width or str(_DEFAULT_IMG_WIDTH)
+        self._content.expect_picture(url, int(width_px))
         muted = COLORS.get("text_muted", COLORS["text_secondary"])
         caption_html = (
             f'<br><span style="color:{COLORS["text_secondary"]};font-size:11px;">'
@@ -545,7 +630,7 @@ class HowToTab(QWidget):
         )
         hint_html = (
             f'<br><span style="color:{muted};font-size:10px;">'
-            f'🔍 Click to view full resolution</span>'
+            f'🔍 {html.escape(t("howto.click_to_enlarge", default="Click to enlarge"))}</span>'
         )
         return (
             f'<a href="{href}" style="text-decoration:none;">'
@@ -580,6 +665,7 @@ class HowToTab(QWidget):
     _BULLET_RE   = re.compile(r"^(\s*)[•\-\*–·]\s+(.*)$")
     _NUMBERED_RE = re.compile(r"^(\s*)(\d+[.)])\s+(.*)$")
     _RULE_RE     = re.compile(r"^\s*[═─━—_=\-]{3,}\s*$")
+    _STEP_RE     = re.compile(r"^(?:Step|Paso|Passo|Steg|第)\s*\d+\s*步?\s*[:：]")
 
     def _hl(self, escaped: str) -> str:
         term = self._highlight
@@ -635,7 +721,7 @@ class HowToTab(QWidget):
                 continue
 
             stripped = line.strip()
-            if stripped.endswith(":") and len(stripped) <= 60:
+            if len(stripped) <= 60 and (stripped.endswith(":") or self._STEP_RE.match(stripped)):
                 out.append(
                     f'<p style="margin:10px 0 3px 0;color:{text};font-size:14px;font-weight:bold;">'
                     f'{self._hl(html.escape(stripped))}</p>'

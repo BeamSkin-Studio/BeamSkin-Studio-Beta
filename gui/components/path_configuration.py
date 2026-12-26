@@ -1,46 +1,44 @@
 from __future__ import annotations
-import os, platform
+import os
+import threading
 from typing import Callable, Optional
 
-from PySide6.QtCore import Qt
+from PySide6.QtCore import Qt, QUrl, Signal
+from PySide6.QtGui import QDesktopServices
 from PySide6.QtWidgets import (
     QWidget, QFrame, QLabel, QLineEdit, QVBoxLayout,
     QHBoxLayout, QFileDialog, QPushButton,
 )
 
-from gui.theme   import COLORS, font
-from gui.widgets import AnimButton, HSeparator
-from gui.components.dialog_kit import (
-    section_header, input_qss, outline_qss, lbl_qss, divider,
-)
+from gui.theme   import COLORS
+from gui.widgets import AnimButton
+from gui.components.dialog_kit import input_qss, outline_qss
 
 try:
     from core.localization import t
 except ImportError as _exc:
-    print(f"[DEBUG] _pipe_tmp.py: import failed ({_exc}), using fallback")
+    print(f"[DEBUG] path_configuration: import failed ({_exc}), using fallback")
     def t(key, **kw):
         return key
 
 try:
     from core.settings import (
         set_beamng_paths, get_beamng_install_path,
-        get_mods_folder_path, save_settings,
+        get_mods_folder_path,
     )
 except ImportError as _exc:
-    print(f"[DEBUG] _pipe_tmp.py: import failed ({_exc}), using fallback")
+    print(f"[DEBUG] path_configuration: import failed ({_exc}), using fallback")
     def set_beamng_paths(**kw):
         pass
     def get_beamng_install_path():
         return ''
     def get_mods_folder_path():
         return ''
-    def save_settings():
-        pass
 
 try:
     from core.settings import get_data_dir, set_data_dir
 except ImportError as _exc:
-    print(f"[DEBUG] _pipe_tmp.py: import failed ({_exc}), using fallback")
+    print(f"[DEBUG] path_configuration: import failed ({_exc}), using fallback")
     def get_data_dir():
         return os.path.join(os.path.expanduser('~'), 'BeamSkinStudio')
     def set_data_dir(new_dir, migrate=True):
@@ -49,7 +47,7 @@ except ImportError as _exc:
 try:
     from core.settings import is_legacy_mode, set_legacy_mode
 except ImportError as _exc:
-    print(f"[DEBUG] _pipe_tmp.py: import failed ({_exc}), using fallback")
+    print(f"[DEBUG] path_configuration: import failed ({_exc}), using fallback")
     def is_legacy_mode():
         return False
     def set_legacy_mode(enabled):
@@ -58,33 +56,38 @@ except ImportError as _exc:
 try:
     from core.legacy_migration import find_legacy_data_for_settings, migrate_all_legacy_data
 except ImportError as _exc:
-    print(f"[DEBUG] _pipe_tmp.py: import failed ({_exc}), using fallback")
+    print(f"[DEBUG] path_configuration: import failed ({_exc}), using fallback")
     def find_legacy_data_for_settings():
         return None
     def migrate_all_legacy_data(legacy_data_dir, dest_data_dir):
         return True
 
 try:
-    from utils.file_logger import relocate_log_file
-except ImportError as _exc:
-    print(f"[DEBUG] _pipe_tmp.py: import failed ({_exc}), using fallback")
-    def relocate_log_file():
-        return True
-
-try:
     from utils.config_helper import (
-        get_beamng_default_install_paths,
-        get_beamng_mods_default_paths,
+        beamng_install_example, beamng_install_from, beamng_mods_from, find_beamng_install, find_beamng_mods,
     )
 except ImportError as _exc:
-    print(f"[DEBUG] _pipe_tmp.py: import failed ({_exc}), using fallback")
-    def get_beamng_default_install_paths():
-        return []
-    def get_beamng_mods_default_paths():
-        return []
+    print(f"[WARNING] path_configuration: BeamNG.drive can't be looked for ({_exc})")
+    def beamng_install_example():
+        return os.path.expanduser("~")
+    def beamng_install_from(path):
+        return path if os.path.isdir(os.path.join(path, "content")) else ""
+    def beamng_mods_from(path):
+        return path if os.path.isdir(path) and os.path.basename(path).lower() == "mods" else ""
+    def find_beamng_install():
+        return ""
+    def find_beamng_mods():
+        return ""
+
+
+def _text_qss(color: str, size: int, bold: bool = False) -> str:
+    return (f"color:{COLORS[color]};background:transparent;border:none;"
+            f"font-size:{size}px;font-weight:{'bold' if bold else 'normal'};")
 
 
 class PathConfigurationSection(QFrame):
+    _found = Signal(str, str)
+
     def __init__(
         self,
         parent: Optional[QWidget] = None,
@@ -92,55 +95,16 @@ class PathConfigurationSection(QFrame):
     ):
         super().__init__(parent)
         self.notification_callback = notification_callback
-        self.system = platform.system()
+        self._found.connect(self._on_found)
         self._build()
         self._load_current_paths()
 
     def _build(self):
         self.setObjectName("pathConfigSection")
-        self.setStyleSheet(f"""
-            #pathConfigSection {{
-                background-color: {COLORS['card_bg']};
-                border-radius: 10px;
-                border: 1px solid {COLORS['border']};
-            }}
-        """)
+        self.setStyleSheet("#pathConfigSection { background:transparent; border:none; }")
         root = QVBoxLayout(self)
-        root.setContentsMargins(18, 16, 18, 16)
-        root.setSpacing(12)
-
-        hdr_row = QHBoxLayout()
-        marker = QFrame()
-        marker.setFixedSize(3, 16)
-        marker.setStyleSheet(f"background:{COLORS['accent']};border:none;border-radius:1px;")
-        hdr_row.addWidget(marker)
-        hdr_row.addSpacing(8)
-        self._hdr_lbl = QLabel(t("settings.beamng_paths").upper())
-        self._hdr_lbl.setFont(font(12, "bold"))
-        self._hdr_lbl.setStyleSheet(lbl_qss())
-        hdr_row.addWidget(self._hdr_lbl, 1)
-
-        platform_emoji = {"Windows": "🪟", "Linux": "🐧", "Darwin": "🍎"}.get(
-            self.system, "💻"
-        )
-        plat_lbl = QLabel(f"{platform_emoji} {self.system}")
-        plat_lbl.setFont(font(10))
-        plat_lbl.setStyleSheet(
-            f"color:{COLORS['accent']};"
-            f"background:{COLORS.get('accent_dim', COLORS['frame_bg'])};"
-            "border:none;border-radius:4px;padding:2px 9px;"
-        )
-        hdr_row.addWidget(plat_lbl)
-        root.addLayout(hdr_row)
-
-        self._desc_lbl = QLabel(t("settings.beamng_paths_desc"))
-        self._desc_lbl.setFont(font(12))
-        self._desc_lbl.setWordWrap(True)
-        self._desc_lbl.setStyleSheet(
-            f"color:{COLORS['text_secondary']};background:transparent;border:none;"
-        )
-        root.addWidget(self._desc_lbl)
-        root.addWidget(divider())
+        root.setContentsMargins(0, 0, 0, 0)
+        root.setSpacing(8)
 
         root.addWidget(self._path_row(
             label=t("settings.beamng_install"),
@@ -148,13 +112,14 @@ class PathConfigurationSection(QFrame):
             attr_name="beamng",
             browse_cb=self._browse_beamng,
         ))
-
         root.addWidget(self._path_row(
             label=t("settings.beamng_modpath"),
             desc=t("settings.beamng_modpath_desc"),
             attr_name="mods",
             browse_cb=self._browse_mods,
         ))
+        self._beamng_entry.editingFinished.connect(lambda: self._typed("beamng"))
+        self._mods_entry.editingFinished.connect(lambda: self._typed("mods"))
 
         self._data_section_container = QVBoxLayout()
         self._data_section_container.setSpacing(0)
@@ -188,6 +153,14 @@ class PathConfigurationSection(QFrame):
     def _txt_migrate_button() -> str:
         return t("settings.migrate_data_button", default="Migrate My Data")
 
+    @staticmethod
+    def _txt_open() -> str:
+        return t("settings.open_folder", default="Open")
+
+    @staticmethod
+    def _txt_find() -> str:
+        return t("settings.find_folder", default="Find it")
+
     def _rebuild_data_section(self):
         if self._data_section is not None:
             self._data_section_container.removeWidget(self._data_section)
@@ -196,7 +169,7 @@ class PathConfigurationSection(QFrame):
             self._data_section = None
 
         for stale_attr in (
-            "_data_entry", "_data_browse_btn", "_data_migrate_btn",
+            "_data_entry", "_data_browse_btn", "_data_migrate_btn", "_data_open_btn", "_data_find_btn",
             "_data_status", "_data_row_label", "_data_row_desc",
         ):
             if hasattr(self, stale_attr):
@@ -211,6 +184,7 @@ class PathConfigurationSection(QFrame):
                 attr_name="data",
                 browse_cb=self._browse_data,
             )
+            self._data_entry.setReadOnly(True)
         self._data_section_is_legacy = is_legacy_mode()
         self._data_section_container.addWidget(self._data_section)
 
@@ -236,14 +210,12 @@ class PathConfigurationSection(QFrame):
         inner.setSpacing(8)
 
         lbl = QLabel(label)
-        lbl.setFont(font(13, "bold"))
-        lbl.setStyleSheet(f"color:{COLORS['text']};background:transparent;border:none;")
+        lbl.setStyleSheet(_text_qss("text", 14, True))
         inner.addWidget(lbl)
 
         d_lbl = QLabel(desc)
-        d_lbl.setFont(font(12))
         d_lbl.setWordWrap(True)
-        d_lbl.setStyleSheet(f"color:{COLORS['text_secondary']};background:transparent;border:none;")
+        d_lbl.setStyleSheet(_text_qss("text_secondary", 12))
         inner.addWidget(d_lbl)
 
         entry_row = QHBoxLayout()
@@ -251,26 +223,30 @@ class PathConfigurationSection(QFrame):
 
         entry = QLineEdit()
         entry.setMinimumHeight(34)
-        entry.setFont(font(12))
+        entry.setAccessibleName(label)
         entry.setStyleSheet(input_qss())
         entry_row.addWidget(entry, 1)
 
-        btn = QPushButton(t("common.browse"))
-        btn.setFont(font(12, "bold"))
-        btn.setCursor(Qt.PointingHandCursor)
-        btn.setStyleSheet(outline_qss())
-        btn.setFixedHeight(34)
+        btn, open_btn, find_btn = (QPushButton(text) for text in (t("common.browse"), self._txt_open(), self._txt_find()))
+        open_btn.clicked.connect(lambda: self._open(attr_name))
+        find_btn.clicked.connect(lambda: self._find(attr_name))
+        find_btn.hide()
         btn.clicked.connect(browse_cb)
-        entry_row.addWidget(btn)
+        for one in (find_btn, btn, open_btn):
+            one.setCursor(Qt.PointingHandCursor)
+            one.setStyleSheet(outline_qss() + "QPushButton { font-weight:bold; }")
+            one.setFixedHeight(34)
+            entry_row.addWidget(one)
         inner.addLayout(entry_row)
 
         status = QLabel("")
-        status.setFont(font(11))
         status.setWordWrap(True)
         status.setStyleSheet("background:transparent;border:none;")
         status.hide()
         inner.addWidget(status)
 
+        setattr(self, f"_{attr_name}_open_btn",   open_btn)
+        setattr(self, f"_{attr_name}_find_btn",   find_btn)
         setattr(self, f"_{attr_name}_entry",      entry)
         setattr(self, f"_{attr_name}_status",     status)
         setattr(self, f"_{attr_name}_row_label",  lbl)
@@ -295,14 +271,12 @@ class PathConfigurationSection(QFrame):
         inner.setSpacing(8)
 
         lbl = QLabel(self._txt_data_folder())
-        lbl.setFont(font(13, "bold"))
-        lbl.setStyleSheet(f"color:{COLORS['text']};background:transparent;border:none;")
+        lbl.setStyleSheet(_text_qss("text", 14, True))
         inner.addWidget(lbl)
 
         d_lbl = QLabel(self._txt_legacy_desc())
-        d_lbl.setFont(font(12))
         d_lbl.setWordWrap(True)
-        d_lbl.setStyleSheet(f"color:{COLORS['text_secondary']};background:transparent;border:none;")
+        d_lbl.setStyleSheet(_text_qss("text_secondary", 12))
         inner.addWidget(d_lbl)
 
         btn_row = QHBoxLayout()
@@ -320,7 +294,6 @@ class PathConfigurationSection(QFrame):
         inner.addLayout(btn_row)
 
         status = QLabel("")
-        status.setFont(font(11))
         status.setWordWrap(True)
         status.setStyleSheet("background:transparent;border:none;")
         status.hide()
@@ -359,7 +332,6 @@ class PathConfigurationSection(QFrame):
         ok = migrate_all_legacy_data(info.legacy_dir, path)
         set_legacy_mode(False)
         set_data_dir(path, migrate=False)
-        relocate_log_file()
 
         self._rebuild_data_section()
 
@@ -379,9 +351,6 @@ class PathConfigurationSection(QFrame):
 
 
     def refresh_ui(self):
-        self._hdr_lbl.setText(t("settings.beamng_paths").upper())
-        self._desc_lbl.setText(t("settings.beamng_paths_desc"))
-
         self._beamng_row_label.setText(t("settings.beamng_install"))
         self._beamng_row_desc.setText(t("settings.beamng_uvpath_desc"))
         self._beamng_browse_btn.setText(t("common.browse"))
@@ -389,6 +358,9 @@ class PathConfigurationSection(QFrame):
         self._mods_row_label.setText(t("settings.beamng_modpath"))
         self._mods_row_desc.setText(t("settings.beamng_modpath_desc"))
         self._mods_browse_btn.setText(t("common.browse"))
+        for name in ("beamng", "mods"):
+            getattr(self, f"_{name}_open_btn").setText(self._txt_open())
+            getattr(self, f"_{name}_find_btn").setText(self._txt_find())
 
         if is_legacy_mode() != self._data_section_is_legacy:
             self._rebuild_data_section()
@@ -411,19 +383,17 @@ class PathConfigurationSection(QFrame):
                 self._data_row_desc.setText(self._txt_data_folder_desc())
             if hasattr(self, "_data_browse_btn"):
                 self._data_browse_btn.setText(t("common.browse"))
+                self._data_open_btn.setText(self._txt_open())
 
         self._clear_status("data")
 
 
     def _load_current_paths(self):
-        bp = get_beamng_install_path()
-        mp = get_mods_folder_path()
-        if bp:
-            self._beamng_entry.setText(bp)
-            self._validate_beamng(bp, show_success=False)
-        if mp:
-            self._mods_entry.setText(mp)
-            self._validate_mods(mp, show_success=False)
+        for name, path in (("beamng", get_beamng_install_path()), ("mods", get_mods_folder_path())):
+            entry = getattr(self, f"_{name}_entry")
+            if not entry.hasFocus():
+                entry.setText(path or "")
+                self._check(name, path or "")
 
         if is_legacy_mode() != self._data_section_is_legacy:
             self._rebuild_data_section()
@@ -433,52 +403,82 @@ class PathConfigurationSection(QFrame):
     def reload_paths(self):
         self._load_current_paths()
 
+    _RIGHT = {"beamng": beamng_install_from, "mods": beamng_mods_from}
+
+    def _check(self, name: str, path: str) -> str:
+        right = self._RIGHT[name](path) if path and os.path.isdir(path) else ""
+        if right:
+            self._status(name, t("settings.valid_beamng_install" if name == "beamng" else "settings.valid_mods_folder"), True)
+        elif not path:
+            self._status(name, t("settings.path_not_set", default="✗ Not set yet"), False)
+        elif not os.path.isdir(path):
+            self._status(name, t("settings.path_not_exist"), False)
+        elif name == "beamng":
+            self._status(name, t("settings.invalid_beamng_install"), False)
+        else:
+            self._status(name, t("settings.no_mods_folder_there", default="✗ There’s no mods folder in there"), False)
+        getattr(self, f"_{name}_find_btn").setVisible(not right)
+        getattr(self, f"_{name}_open_btn").setEnabled(bool(right))
+        return right
+
+    def _take(self, name: str, path: str) -> None:
+        right = self._check(name, path)
+        if not right:
+            getattr(self, f"_{name}_entry").setText(path)
+            return
+        getattr(self, f"_{name}_entry").setText(right)
+        before = get_beamng_install_path() if name == "beamng" else get_mods_folder_path()
+        if os.path.normcase(os.path.normpath(right)) == os.path.normcase(os.path.normpath(before or ".")):
+            return
+        set_beamng_paths(**{"beamng_install" if name == "beamng" else "mods_folder": right})
+        if self.notification_callback:
+            self.notification_callback(
+                t("settings.beamng_path_updated" if name == "beamng" else "settings.mods_path_updated"), type="success")
+
+    def _typed(self, name: str) -> None:
+        entry = getattr(self, f"_{name}_entry")
+        path = entry.text().strip().strip('"')
+        self._take(name, path)
+
+    def _find(self, name: str) -> None:
+        button = getattr(self, f"_{name}_find_btn")
+        button.setEnabled(False)
+
+        def look():
+            try:
+                folder = (find_beamng_install if name == "beamng" else find_beamng_mods)()
+            except Exception as e:
+                print(f"[WARNING] path_configuration: looking for {name}: {type(e).__name__}: {e}")
+                folder = ""
+            self._found.emit(name, folder)
+        threading.Thread(target=look, name="find-folder", daemon=True).start()
+
+    def _on_found(self, name: str, folder: str) -> None:
+        getattr(self, f"_{name}_find_btn").setEnabled(True)
+        if folder:
+            self._take(name, folder)
+        else:
+            self._status(name, t("settings.folder_not_found", default="✗ It’s in none of the usual places. Choose the folder with Browse."),
+                         False)
+
+    def _open(self, name: str) -> None:
+        folder = getattr(self, f"_{name}_entry").text()
+        if folder and os.path.isdir(folder):
+            QDesktopServices.openUrl(QUrl.fromLocalFile(folder))
 
     def _browse_beamng(self):
-        init = get_beamng_install_path() or ""
-        if not init or not os.path.exists(init):
-            defaults = get_beamng_default_install_paths()
-            init = defaults[0] if defaults else os.path.expanduser("~")
+        now = get_beamng_install_path() or ""
         path = QFileDialog.getExistingDirectory(
-            self, t("settings.beamng_browse_title"), init
-        )
-        if path and self._validate_beamng(path):
-            self._beamng_entry.setText(path)
-            set_beamng_paths(beamng_install=path)
-            if self.notification_callback:
-                self.notification_callback(
-                    t("settings.beamng_path_updated"), type="success"
-                )
+            self, t("settings.beamng_browse_title"), now if os.path.isdir(now) else beamng_install_example())
+        if path:
+            self._take("beamng", path)
 
     def _browse_mods(self):
-        init = get_mods_folder_path() or ""
-        if not init or not os.path.exists(init):
-            if self.system == "Windows":
-                beamng_current = os.path.join(
-                    os.environ.get("LOCALAPPDATA", os.path.expanduser("~\\AppData\\Local")),
-                    "BeamNG", "BeamNG.drive", "current",
-                )
-                desktop = os.path.join(os.path.expanduser("~"), "Desktop")
-                if os.path.exists(beamng_current):
-                    init = beamng_current
-                elif os.path.exists(desktop):
-                    init = desktop
-                else:
-                    init = os.path.expanduser("~")
-            else:
-                defaults = get_beamng_mods_default_paths()
-                init = defaults[0] if defaults else os.path.expanduser("~")
+        now = get_mods_folder_path() or ""
         path = QFileDialog.getExistingDirectory(
-            self, t("settings.mods_browse_title"), init
-        )
-        if path and self._validate_mods(path):
-            self._mods_entry.setText(path)
-            set_beamng_paths(mods_folder=path)
-            if self.notification_callback:
-                self.notification_callback(
-                    t("settings.mods_path_updated"), type="success"
-                )
-
+            self, t("settings.mods_browse_title"), now if os.path.isdir(now) else (find_beamng_mods() or os.path.expanduser("~")))
+        if path:
+            self._take("mods", path)
 
     def _browse_data(self):
         init = get_data_dir()
@@ -493,7 +493,6 @@ class PathConfigurationSection(QFrame):
             return
 
         moved = set_data_dir(path, migrate=True)
-        relocate_log_file()
         self._data_entry.setText(path)
         if moved:
             self._status("data", t("settings.data_path_updated", default="Data folder updated"), True)
@@ -515,7 +514,7 @@ class PathConfigurationSection(QFrame):
             return
         color = COLORS["success"] if ok else COLORS["error"]
         lbl.setText(text)
-        lbl.setStyleSheet(f"color:{color};background:transparent;border:none;")
+        lbl.setStyleSheet(f"color:{color};background:transparent;border:none;font-size:12px;")
         lbl.show()
 
     def _clear_status(self, attr: str):
@@ -524,48 +523,6 @@ class PathConfigurationSection(QFrame):
             return
         lbl.setText("")
         lbl.hide()
-
-    def _validate_beamng(self, path: str, show_success: bool = True) -> bool:
-        if not os.path.exists(path):
-            self._status("beamng", t("settings.path_not_exist"), False)
-            return False
-        sys = self.system
-        if sys == "Windows":
-            ok = (os.path.exists(os.path.join(path, "Bin64", "BeamNG.drive.x64.exe"))
-                  or os.path.exists(os.path.join(path, "Bin64", "BeamNG.drive.exe")))
-        elif sys == "Linux":
-            ok = any(
-                os.path.exists(os.path.join(path, p))
-                for p in ["BeamNG.drive.x64", "Bin64/BeamNG.drive.x64", "BeamNG"]
-            )
-        elif sys == "Darwin":
-            ok = path.endswith(".app") or os.path.exists(os.path.join(path, "BeamNG.drive"))
-        else:
-            ok = True
-        content_ok = os.path.isdir(os.path.join(path, "content"))
-        if not ok or not content_ok:
-            self._status("beamng", t("settings.invalid_beamng_install"), False)
-            return False
-        if show_success:
-            self._status("beamng", t("settings.valid_beamng_install"), True)
-        else:
-            self._clear_status("beamng")
-        return True
-
-    def _validate_mods(self, path: str, show_success: bool = True) -> bool:
-        if not path or not os.path.exists(path) or not os.path.isdir(path):
-            self._status("mods", t("settings.path_not_exist_or_dir"), False)
-            return False
-        name = os.path.basename(path).lower()
-        if name != "mods":
-            self._status("mods", t("settings.mods_must_end_with_mods"), False)
-            return False
-        if show_success:
-            self._status("mods", t("settings.valid_mods_folder"), True)
-        else:
-            self._clear_status("mods")
-        return True
-
 
     def pack(self, **_):
         self.show()

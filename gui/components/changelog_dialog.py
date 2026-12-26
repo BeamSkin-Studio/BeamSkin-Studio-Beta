@@ -71,7 +71,7 @@ def _load_seen() -> list:
     return []
 
 
-def _mark_seen(version: str):
+def mark_changelog_seen(version: str):
     seen = _load_seen()
     if version not in seen:
         seen.append(version)
@@ -919,7 +919,7 @@ class ChangelogDialog(QDialog):
 
     def _on_close(self):
         if not self._preview_mode:
-            _mark_seen(self._version)
+            mark_changelog_seen(self._version)
         self.accept()
 
     def show(self):
@@ -940,7 +940,7 @@ def show_changelog_if_needed(
         return False
     data = get_changelog_for_version(version)
     if data is None:
-        _mark_seen(version)
+        mark_changelog_seen(version)
         return False
     ChangelogDialog(parent, data).show()
     return True

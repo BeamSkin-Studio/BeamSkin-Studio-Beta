@@ -16,7 +16,7 @@
       },
       {
         "ambientOcclusionMap": "/vehicles/wl40/wl40_body_ao.data.png",
-        "baseColorMap": "/vehicles/wl40/wl40_body_b.color.png",
+        "baseColorMap": "vehicles/wl40/SKINNAME/wl40_skin_SKINNAME.dds",
         "metallicFactor": 1,
         "metallicMap": "/vehicles/wl40/wl40_body_m.data.png",
         "normalMap": "/vehicles/wl40/wl40_body_nm.normal.png",
@@ -52,7 +52,7 @@
       },
       {
         "ambientOcclusionMap": "/vehicles/wl40/wl40_cab_ao.data.png",
-        "baseColorMap": "/vehicles/wl40/wl40_cab_b.color.png",
+        "baseColorMap": "vehicles/wl40/SKINNAME/wl40_skin_SKINNAME.dds",
         "metallicFactor": 1,
         "metallicMap": "/vehicles/wl40/wl40_cab_m.data.png",
         "normalMap": "/vehicles/wl40/wl40_cab_nm.normal.png",

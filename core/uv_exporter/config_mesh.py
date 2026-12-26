@@ -70,33 +70,9 @@ def selection_key(entry) -> str:
 
 
 def template_skin_bases(carid: str, variant: str = "") -> set[str]:
-    import os as _os
-    from core.mod_scanner import _PAINT_SKIN_RE, _paint_skin_entries
-    try:
-        from core.settings import get_bundle_path, get_vehicles_dir
-        roots = [get_vehicles_dir(), _os.path.join(get_bundle_path(), "vehicles")]
-    except Exception as e:
-        print(f"[WARNING] template_skin_bases: {type(e).__name__}: {e}")
-        return set()
-    wanted = {"skinname"} | ({f"skinname{variant.lower()}"} if variant else set())
-    bases: set[str] = set()
-    for root in roots:
-        folder = _os.path.join(root, carid)
-        try:
-            entries = _os.listdir(folder)
-        except OSError:
-            continue
-        for entry in entries:
-            if entry.lower() not in wanted:
-                continue
-            for dirpath, _dirs, files in _os.walk(_os.path.join(folder, entry)):
-                for fn in files:
-                    if fn.lower().endswith("materials.json"):
-                        for name in _paint_skin_entries(_os.path.join(dirpath, fn)):
-                            bases.add(_PAINT_SKIN_RE.match(name).group(1).casefold())
-        if bases:
-            break
-    return bases
+    from core.model_preview.skin_template import _entries, template_dirs
+    return {key for folder in template_dirs(carid, variant)
+            for key, _name, _definition in _entries(folder, quiet=True)}
 
 
 def skin_group_names(model, mesh: UVMesh, bases: set[str]) -> set[str]:

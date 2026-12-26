@@ -274,6 +274,9 @@ class LevelLight:
     inv_falloff: float = 0.0
     name: str = ""
     shadows: bool = False
+    cookie: str = ""
+    mask: int = -1
+    mask_axes: tuple = ((0.0, 0.0, 0.0), (0.0, 0.0, 0.0))
 
 
 @dataclass
@@ -281,6 +284,7 @@ class LevelLights:
     lights: list
     spawn: tuple
     ambient: tuple = (0.0, 0.0, 0.0)
+    masks: list = field(default_factory=list)
 
 
 _LIGHT_DEFAULTS = {"brightness": 1.0, "color": [1, 1, 1, 1], "radius": 5.0, "range": 10.0,
@@ -381,17 +385,57 @@ def parse_level_lights(objs: list[dict]) -> LevelLights:
         if cls == "PointLight":
             lights.append(LevelLight(POINT, position, (0.0, 0.0, -1.0), color, bright,
                                      float(get("radius")), name=str(o.get("name", "")),
-                                     shadows=_truthy(o.get("castShadows", False))))
+                                     shadows=_truthy(o.get("castShadows", False)),
+                                     cookie=str(o.get("cookie") or ""), mask_axes=tuple(map(tuple, _rows(o)[:2]))))
         else:
-            fwd = _rows(o)[1]
+            right, fwd, up = _rows(o)
             outer = math.radians(float(get("outerAngle"))) * 0.5
             inner = math.radians(min(float(get("innerAngle")), float(get("outerAngle")))) * 0.5
             cos_outer, cos_inner = math.cos(outer), math.cos(inner)
             lights.append(LevelLight(SPOT, position, tuple(fwd), color, bright, float(get("range")),
                                      cos_outer, 1.0 / max(cos_inner - cos_outer, 1e-4),
                                      name=str(o.get("name", "")),
-                                     shadows=_truthy(o.get("castShadows", False))))
+                                     shadows=_truthy(o.get("castShadows", False)),
+                                     cookie=str(o.get("cookie") or ""),
+                                     mask_axes=tuple(tuple(v / max(math.tan(outer), 1e-4) for v in axis)
+                                                     for axis in (right, up))))
     return LevelLights(lights=lights, spawn=spawn, ambient=ambient)
+
+
+MASK_SIZE = 512
+MAX_MASKS = 8
+
+
+def _load_masks(rig: LevelLights, level_zip: zipfile.ZipFile, content_dir: str) -> None:
+    places: dict = {}
+    engine = os.path.join(os.path.dirname(content_dir.rstrip("/\\")), "gameengine.zip")
+    for light in rig.lights:
+        if not light.cookie:
+            continue
+        if light.cookie not in places:
+            places[light.cookie] = -1
+            name = light.cookie.replace("\\", "/").lstrip("/")
+            data = None
+            for path in (None, engine):
+                try:
+                    if path is None:
+                        data = _ZipFS(level_zip).read(name)
+                    else:
+                        with zipfile.ZipFile(path) as z:
+                            data = _ZipFS(z).read(name)
+                    break
+                except (KeyError, OSError, zipfile.BadZipFile):
+                    continue
+            picture = _decode_rgba(data, MASK_SIZE) if data else None
+            if picture is None or len(rig.masks) >= MAX_MASKS:
+                print(f"[WARNING] model preview environment: light mask not used: {light.cookie}")
+                continue
+            if picture.shape[:2] != (MASK_SIZE, MASK_SIZE):
+                from PIL import Image
+                picture = np.asarray(Image.fromarray(picture).resize((MASK_SIZE, MASK_SIZE), Image.BILINEAR))
+            places[light.cookie] = len(rig.masks)
+            rig.masks.append(np.ascontiguousarray(picture))
+        light.mask = places[light.cookie]
 
 
 _LIGHT_CACHE: dict = {}
@@ -427,6 +471,8 @@ def load_lights(env_id: str, content_dir: str = "") -> Optional[LevelLights]:
                 if d < light.radius + 6.0:
                     near.append(light)
             result.lights = near
+            with zipfile.ZipFile(path) as z:
+                _load_masks(result, z, content_dir or _content_dir())
             print(f"[DEBUG] model preview environment: {label} lights: "
                   + ", ".join(f"{l.name}({('point', 'spot', 'sun')[l.kind]} {l.brightness:g})" for l in near))
         except Exception as e:
@@ -473,9 +519,9 @@ def _decode_rgba(data: bytes, cap: int = SCENE_TEXTURE_CAP) -> Optional[np.ndarr
         from PIL import Image
         with warnings.catch_warnings():
             warnings.simplefilter("ignore")
-            from core.model_preview.dds_compat import open_image
+            from core.model_preview.dds_compat import decoded, open_image
             with open_image(data) as src:
-                img = src.convert("RGBA")
+                img = decoded(src).convert("RGBA")
                 img.thumbnail((cap, cap))
                 return np.ascontiguousarray(np.asarray(img, dtype=np.uint8))
     except Exception as e:
@@ -520,6 +566,10 @@ def _bake_instance_colour(material, colour: tuple) -> None:
         if layer.flags & bngm.FLAG_INSTANCE_EMISSIVE:
             layer.emissive = tuple(c * k for c, k in zip(layer.emissive, colour[:3]))
             layer.flags &= ~bngm.FLAG_INSTANCE_EMISSIVE
+
+
+def is_whole_level(env_id: str, content_dir: str = "") -> bool:
+    return _full_scenery(env_id, content_dir) is not None
 
 
 def has_baked_cubemap(env_id: str, content_dir: str = "") -> bool:
@@ -681,9 +731,9 @@ def load_scenery(env_id: str, content_dir: str = "") -> list:
                         nrm /= np.maximum(np.linalg.norm(nrm, axis=1, keepdims=True), 1e-12)
                         block[:, 0:3] = p @ to_bng
                         block[:, 3:6] = nrm @ to_bng
-                        key = f"{group.material.casefold()}|{colours[0]}"
+                        material_key = f"{group.material.casefold()}|{colours[0]}"
                         meshes.append(SceneMesh(f"{o.get('name', 'static')}:{group.material}",
-                                                block.astype(np.float32), key, definition,
+                                                block.astype(np.float32), material_key, definition,
                                                 material, images, srgb))
             print(f"[DEBUG] model preview environment: {label} scenery: "
                   + (", ".join(f"{m.name} ({m.vertices.shape[0] // 3} tris)" for m in meshes) or "none (cubemap backdrop)"))

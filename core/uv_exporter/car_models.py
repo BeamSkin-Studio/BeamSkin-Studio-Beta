@@ -83,6 +83,17 @@ def find_car_dae_sources(carid: str) -> list[CarModelSource]:
     return found
 
 
+def _cache_note(path: str, written: bool) -> None:
+    try:
+        from core.model_preview import disk_cache
+        if written:
+            disk_cache.note_written(os.path.getsize(path))
+        else:
+            disk_cache.note_used(path)
+    except Exception:
+        pass
+
+
 def _cache_root() -> str:
     return os.path.join(tempfile.gettempdir(), "BeamSkinStudio", "uv_exporter_cache")
 
@@ -98,18 +109,20 @@ def resolve_path(source: CarModelSource) -> str:
 
 
 def materialize(source: CarModelSource) -> str:
+    from core.model_preview.vehicle_fs import UNPACK_LOCK
+    with UNPACK_LOCK:
+        return _materialize(source)
+
+
+def _materialize(source: CarModelSource) -> str:
     target = resolve_path(source)
     if source.kind == "file":
         return target
     if os.path.isfile(target) and os.path.getsize(target) == source.size:
+        _cache_note(target, written=False)
         return target
     os.makedirs(os.path.dirname(target), exist_ok=True)
-    tmp = target + ".part"
-    with zipfile.ZipFile(source.path, "r") as z, z.open(source.member) as src, open(tmp, "wb") as dst:
-        while True:
-            chunk = src.read(1 << 20)
-            if not chunk:
-                break
-            dst.write(chunk)
-    os.replace(tmp, target)
+    from core.model_preview.vehicle_fs import extract_member
+    extract_member(source.path, source.member, target)
+    _cache_note(target, written=True)
     return target

@@ -73,7 +73,8 @@ def _dir_size_kb(path: str) -> float:
 
 def _count_added_vehicles(legacy_dir: str) -> int:
     print(f"[DEBUG] _count_added_vehicles: scanning {legacy_dir!r}")
-    for rel in ("added_vehicles.json", os.path.join("vehicles", "added_vehicles.json")):
+    for rel in ("added_vehicles.json", os.path.join("vehicles", "added_vehicles.json"),
+                os.path.join(os.pardir, "vehicles", "added_vehicles.json")):
         p = os.path.join(legacy_dir, rel)
         if os.path.isfile(p):
             print(f"[DEBUG] _count_added_vehicles: found {p!r}")
@@ -161,6 +162,19 @@ def find_legacy_data_for_settings() -> LegacyDataInfo:
     return result
 
 
+def _holds_nothing_yet(path: str) -> bool:
+    if not path.lower().endswith(".json"):
+        return False
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            data = json.load(f)
+    except (OSError, ValueError):
+        return False
+    if os.path.basename(path) == "app_settings.json":
+        return isinstance(data, dict) and not data.get("setup_complete")
+    return not data
+
+
 def migrate_legacy_data(legacy_dir: str, dest_dir: str) -> bool:
     print(f"[DEBUG] migrate_legacy_data: legacy_dir={legacy_dir!r} dest_dir={dest_dir!r}")
     ok = True
@@ -183,7 +197,7 @@ def migrate_legacy_data(legacy_dir: str, dest_dir: str) -> bool:
                 shutil.copytree(src, dst, dirs_exist_ok=True)
                 copied += 1
             else:
-                if os.path.exists(dst):
+                if os.path.exists(dst) and not _holds_nothing_yet(dst):
                     print(f"[DEBUG] migrate_legacy_data: {dst!r} already exists, skipping")
                     skipped_existing += 1
                     continue
@@ -196,6 +210,8 @@ def migrate_legacy_data(legacy_dir: str, dest_dir: str) -> bool:
 
     print(f"[DEBUG] migrate_legacy_data: copied={copied} skipped_existing={skipped_existing} ok={ok}")
 
+    if not ok:
+        return False
     try:
         with open(os.path.join(legacy_dir, _MIGRATED_MARKER), "w", encoding="utf-8") as f:
             f.write(dest_dir)
@@ -235,7 +251,7 @@ def _copy_tree_merge(src_dir: str, dst_dir: str) -> bool:
                 shutil.copytree(src, dst, dirs_exist_ok=True)
                 copied += 1
             else:
-                if os.path.exists(dst):
+                if os.path.exists(dst) and not _holds_nothing_yet(dst):
                     print(f"[DEBUG] _copy_tree_merge: {dst!r} already exists, skipping")
                     continue
                 shutil.copy2(src, dst)

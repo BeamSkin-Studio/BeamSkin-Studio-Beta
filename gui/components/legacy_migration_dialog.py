@@ -2,81 +2,48 @@ from __future__ import annotations
 import os
 from typing import Callable, Optional
 
-from PySide6.QtCore    import Qt
-from PySide6.QtWidgets import QHBoxLayout, QLabel, QLineEdit, QFileDialog, QWidget
+from PySide6.QtCore import Qt
+from PySide6.QtWidgets import QApplication, QFileDialog, QHBoxLayout, QLineEdit, QWidget
 
-from gui.theme import COLORS, font
-from gui.components.dialog_kit import (
-    DialogShell, make_panel, section_header, body_label, primary_button,
-    outline_button, input_qss, lbl_qss, icon_badge,
-)
-
-try:
-    from core.localization import t
-except ImportError as _exc:
-    print(f"[DEBUG] legacy_migration_dialog.py: import failed ({_exc}), using fallback")
-    def t(key, **kw):
-        return kw.get('default', key)
-
-from core.settings import get_data_dir, mark_setup_complete, set_legacy_mode
 from core.legacy_migration import (
-    LegacyDataInfo, migrate_all_legacy_data, skip_legacy_data,
+    LegacyDataInfo, detect_legacy_data, migrate_all_legacy_data, skip_legacy_data,
 )
+from core.localization import t
+from core.settings import (
+    data_dir_from, get_beamng_install_path, get_data_dir, get_mods_folder_path, mark_setup_complete,
+    set_data_dir, set_legacy_mode,
+)
+from gui.components.dialog_kit import (
+    DialogShell, StatusLabel, accent_button, body_label, input_qss, lbl_qss, make_panel, outline_button,
+    section_header,
+)
+from gui.theme import font
+
+
+def _size_text(kilobytes: float) -> str:
+    return f"{kilobytes / 1024:.1f} MB" if kilobytes >= 1024 else f"{max(1, round(kilobytes))} KB"
 
 
 class LegacyMigrationDialog(DialogShell):
-    def __init__(
-        self,
-        parent: Optional[QWidget],
-        info: LegacyDataInfo,
-        on_done: Callable[[], None],
-    ):
-        super().__init__(
-            parent,
-            t("legacy_migration.title", default="Data From an Older Version Found"),
-            580, icon="📦",
-            escape_closes=False,
-        )
-        self._info       = info
-        self._on_done    = on_done
+    def __init__(self, parent: Optional[QWidget], info: LegacyDataInfo, on_done: Callable[[], None]):
+        super().__init__(parent, t("legacy_migration.title"), 580, escape_closes=False)
+        self._info = info
+        self._on_done = on_done
         self._chosen_dir = get_data_dir()
-        self._build()
 
-    def _build(self):
-        self.body.addWidget(body_label(t(
-            "legacy_migration.desc",
-            default="BeamSkin Studio now stores your data in a dedicated folder instead "
-                    "of next to the app. We found projects and vehicles from a previous "
-                    "install — choose where to keep them and we'll copy everything over. "
-                    "Your old files are left untouched.",
-        ), size=12))
+        self.body.addWidget(body_label(t("legacy_migration.desc"), size=12))
 
-        found, f_lay = make_panel("foundPanel")
-        f_lay.addWidget(section_header(t("legacy_migration.found_header", default="Found")))
-
-        path_lbl = QLabel(self._info.legacy_dir)
-        path_lbl.setFont(font(11))
-        path_lbl.setWordWrap(True)
-        path_lbl.setTextInteractionFlags(Qt.TextSelectableByMouse)
-        path_lbl.setStyleSheet(lbl_qss("text_secondary"))
-        f_lay.addWidget(path_lbl)
-
-        stats = QLabel(t(
-            "legacy_migration.stats",
-            default="{vehicles} added vehicle(s) · {projects} saved project(s) · ~{size} KB",
-            vehicles=self._info.vehicle_count,
-            projects=self._info.project_count,
-            size=self._info.approx_size_kb,
-        ))
-        stats.setFont(font(12, "bold"))
-        stats.setStyleSheet(lbl_qss("accent"))
-        f_lay.addWidget(stats)
+        found, col = make_panel("foundPanel")
+        col.addWidget(section_header(t("legacy_migration.found")))
+        path = body_label(info.legacy_dir, size=11, secondary=False)
+        path.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        col.addWidget(path)
+        col.addWidget(body_label(t("legacy_migration.stats", vehicles=info.vehicle_count,
+                                   projects=info.project_count, size=_size_text(info.approx_size_kb)), size=11))
         self.body.addWidget(found)
 
-        dest, d_lay = make_panel("destPanel")
-        d_lay.addWidget(section_header(
-            t("legacy_migration.dest_label", default="Copy data to")))
-
+        dest, col = make_panel("destPanel")
+        col.addWidget(section_header(t("legacy_migration.dest_label")))
         row = QHBoxLayout()
         row.setSpacing(8)
         self._dest_entry = QLineEdit(self._chosen_dir)
@@ -85,75 +52,71 @@ class LegacyMigrationDialog(DialogShell):
         self._dest_entry.setFont(font(12))
         self._dest_entry.setStyleSheet(input_qss())
         row.addWidget(self._dest_entry, 1)
-
-        browse = outline_button(t("common.browse", default="Browse"), height=36, font_size=12)
+        browse = outline_button(t("setup_wizard.change"), height=36, font_size=11)
+        browse.setAutoDefault(False)
         browse.clicked.connect(self._browse_dest)
         row.addWidget(browse)
-        d_lay.addLayout(row)
+        col.addLayout(row)
+        self._status = StatusLabel()
+        self._status.setStyleSheet(lbl_qss("error"))
+        col.addWidget(self._status)
         self.body.addWidget(dest)
 
-        skip_btn = outline_button(t("legacy_migration.skip", default="Don't Migrate"), height=42)
-        skip_btn.clicked.connect(self._on_skip)
-        self.footer.addWidget(skip_btn, 1)
-
-        migrate_btn = primary_button(
-            t("legacy_migration.migrate", default="Migrate My Data"), height=42, font_size=14)
-        migrate_btn.clicked.connect(self._on_migrate)
-        self.footer.addWidget(migrate_btn, 2)
+        skip = outline_button(t("legacy_migration.skip"), height=42)
+        skip.setAutoDefault(False)
+        skip.clicked.connect(self._on_skip)
+        self.footer.addWidget(skip, 1)
+        copy = accent_button(t("legacy_migration.migrate"), height=42)
+        copy.setDefault(True)
+        copy.clicked.connect(self._on_migrate)
+        self.footer.addWidget(copy, 1)
         self.add_footer()
-        migrate_btn.setFocus()
+        copy.setFocus()
 
     def _browse_dest(self):
-        path = QFileDialog.getExistingDirectory(
-            self,
-            t("legacy_migration.browse_title", default="Choose Data Folder"),
-            self._chosen_dir,
-        )
-        if not path or not os.access(path, os.W_OK):
+        chosen = QFileDialog.getExistingDirectory(self, t("legacy_migration.browse_title"), self._chosen_dir)
+        if not chosen:
             return
-        self._chosen_dir = path
-        self._dest_entry.setText(path)
+        chosen = os.path.normpath(chosen)
+        fitting = data_dir_from(chosen)
+        self._status.setText("" if fitting else t("setup_wizard.data_wrong", folder=chosen))
+        if fitting:
+            self._chosen_dir = fitting
+            self._dest_entry.setText(fitting)
 
     def _on_migrate(self):
-        print(f"[DEBUG] LegacyMigrationDialog._on_migrate: "
-              f"{self._info.legacy_dir!r} -> {self._chosen_dir!r}")
+        print(f"[DEBUG] LegacyMigrationDialog: {self._info.legacy_dir!r} -> {self._chosen_dir!r}")
+        QApplication.setOverrideCursor(Qt.WaitCursor)
         try:
-            from core.settings import set_data_dir
-            migrate_all_legacy_data(self._info.legacy_dir, self._chosen_dir)
-            set_data_dir(self._chosen_dir, migrate=False)
+            copied = migrate_all_legacy_data(self._info.legacy_dir, self._chosen_dir)
+            if copied:
+                set_data_dir(self._chosen_dir, migrate=False)
         except Exception as e:
-            print(f"[WARNING] LegacyMigrationDialog: migration failed: {e}")
-        self._mark_setup_complete_for_upgrader()
-        self._finish()
+            print(f"[WARNING] LegacyMigrationDialog: migration failed: {type(e).__name__}: {e}")
+            copied = False
+        finally:
+            QApplication.restoreOverrideCursor()
+        if copied:
+            self._finish()
+        else:
+            self._status.setText(t("legacy_migration.failed", folder=self._chosen_dir))
 
     def _on_skip(self):
         skip_legacy_data(self._info.legacy_dir)
         set_legacy_mode(True)
-        self._mark_setup_complete_for_upgrader()
         self._finish()
 
-    def _mark_setup_complete_for_upgrader(self):
-        try:
-            mark_setup_complete()
-        except Exception as e:
-            print(f"[WARNING] LegacyMigrationDialog: could not mark setup complete: {e}")
-
     def _finish(self):
+        if get_beamng_install_path() and get_mods_folder_path():
+            mark_setup_complete()
         self.accept()
-        if self._on_done:
-            self._on_done()
+        self._on_done()
 
 
-def show_legacy_migration_dialog_if_needed(
-    parent: Optional[QWidget],
-    on_done: Callable[[], None],
-) -> bool:
-    from core.legacy_migration import detect_legacy_data
-
+def show_legacy_migration_dialog_if_needed(parent: Optional[QWidget], on_done: Callable[[], None]) -> bool:
     info = detect_legacy_data()
     if not info.has_meaningful_data:
         return False
-
     dialog = LegacyMigrationDialog(parent, info, on_done)
     if parent is not None:
         parent._legacy_migration_dialog = dialog

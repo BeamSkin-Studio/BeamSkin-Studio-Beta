@@ -3,7 +3,7 @@ import re
 from typing import Optional
 
 from PySide6.QtCore import Qt, QTimer, QPropertyAnimation, QEasingCurve, QRect, QEvent, Signal, Property, QPoint, QObject
-from PySide6.QtGui import QColor, QPainter, QBrush, QFont, QEnterEvent, QFontMetrics
+from PySide6.QtGui import QColor, QPainter, QBrush, QEnterEvent, QFontMetrics
 from PySide6.QtWidgets import QWidget, QFrame, QLabel, QPushButton, QLineEdit, QVBoxLayout, QHBoxLayout, QGraphicsOpacityEffect, QStackedWidget, QSizePolicy
 
 from gui.theme import COLORS, font, drop_shadow, fade_in
@@ -77,8 +77,9 @@ class ToggleSwitch(QWidget):
         thumb_color = QColor("white")
         if not self.isEnabled():
             gray = (track.red() + track.green() + track.blue()) // 3
-            track = QColor(gray, gray, gray).lighter(115)
-            thumb_color = QColor(210, 210, 210)
+            light = QColor(COLORS.get("frame_bg", "#000000")).lightness() > 127
+            track = QColor(gray, gray, gray).darker(108) if light else QColor(gray, gray, gray).lighter(115)
+            thumb_color = QColor(240, 240, 240) if light else QColor(210, 210, 210)
 
         p.setPen(Qt.NoPen)
         p.setBrush(QBrush(track))
@@ -148,10 +149,7 @@ class AnimButton(QPushButton):
         self._padding  = padding
         self._hovered  = False
 
-        f = QFont("Segoe UI", font_size)
-        if bold:
-            f.setBold(True)
-        self.setFont(f)
+        self.setFont(font(font_size, "bold" if bold else "normal"))
 
         if icon_text:
             self.setText(f"{icon_text}  {text}")
@@ -204,10 +202,7 @@ class GhostButton(QPushButton):
         self._fs     = font_size
         self._radius = radius
         self._bold   = bold
-        f = QFont("Segoe UI", font_size)
-        if bold:
-            f.setBold(True)
-        self.setFont(f)
+        self.setFont(font(font_size, "bold" if bold else "normal"))
         self.setCursor(Qt.PointingHandCursor)
         self._apply_normal()
 
@@ -368,7 +363,7 @@ class _ToastStack(QObject):
             self.reflow(animate=True)
 
     def reflow(self, animate: bool = True, only=None):
-        area = self.host.rect()
+        area = getattr(self.host, "toast_area", self.host.rect)()
         y = area.bottom() - Toast._MARGIN
         for toast in reversed(self.toasts):
             if toast.closing and toast is not only:
@@ -398,6 +393,7 @@ class Toast(QFrame):
         message: str,
         kind: str = "info",
         duration: int = 3000,
+        report: bool = False,
     ):
         super().__init__(parent)
         self.kind = _kind(kind)
@@ -429,6 +425,10 @@ class Toast(QFrame):
             QPushButton#toastClose {{
                 color: {COLORS.get('text_secondary', '#999999')}; background: transparent;
                 border: none; border-radius: 6px; padding: 0px;
+            }}
+            QPushButton#toastReport {{
+                color: {COLORS['accent']}; background: transparent; border: none; padding: 0px;
+                font-size: 12px; text-align: left; text-decoration: underline;
             }}
             QPushButton#toastClose:hover {{
                 color: {COLORS['text']}; background: {COLORS.get('border', '#2a2a2a')};
@@ -500,9 +500,23 @@ class Toast(QFrame):
                 "QScrollArea > QWidget > QWidget{background:transparent;}"
             )
             body = scroll
-        row.addWidget(body, 1, Qt.AlignLeft | Qt.AlignTop)
+        link_h = 0
+        if report:
+            link_h = 28
+            link = QPushButton(_report_text())
+            link.setObjectName("toastReport")
+            link.setFixedHeight(22)
+            link.setCursor(Qt.PointingHandCursor)
+            link.clicked.connect(self._report)
+            words = QVBoxLayout()
+            words.setSpacing(link_h - 22)
+            words.addWidget(body, 0, Qt.AlignLeft | Qt.AlignTop)
+            words.addWidget(link, 0, Qt.AlignLeft)
+            row.addLayout(words, 1)
+        else:
+            row.addWidget(body, 1, Qt.AlignLeft | Qt.AlignTop)
         row.addLayout(side)
-        self.setFixedHeight(min(self._MAX_HEIGHT, text_h + m.top() + m.bottom()))
+        self.setFixedHeight(min(self._MAX_HEIGHT, text_h + m.top() + m.bottom()) + link_h)
 
         self._timer = QTimer(self)
         self._timer.setSingleShot(True)
@@ -512,6 +526,13 @@ class Toast(QFrame):
         self.raise_()
         fade_in(self, 200)
         self._timer.start(self._duration)
+
+    def _report(self):
+        from gui.components.report_dialog import open_report
+        window = self.window()
+        self.hide()
+        self.dismiss(force=True)
+        open_report(window)
 
     def _duration_for(self, requested: int) -> int:
         return int(min(_MAX_MS, max(_MIN_MS[self.kind], int(requested or 0), _reading_ms(self.text))))
@@ -591,18 +612,27 @@ class Toast(QFrame):
         anim.start(QPropertyAnimation.DeleteWhenStopped)
 
 
-def notify(parent: QWidget, message: str, kind: str = "info", duration: int = 0) -> "Toast":
+def _report_text() -> str:
+    from core.localization import t
+    return t("problem_report.title", default="Report a problem")
+
+
+def notify(parent: QWidget, message: str, kind: str = "info", duration: int = 0, report: bool = False) -> "Toast":
     host = parent
     central = getattr(parent, "centralWidget", None)
     if callable(central):
         host = central() or parent
     stack = _ToastStack.of(host)
     k, text = _kind(kind), _clean_message(message)
+    print(f"[NOTICE] {k}: {text}")
+    if k == "error" and not report:
+        from core.user_errors import is_unexplained
+        report = is_unexplained(text)
     existing = stack.find(k, text)
     if existing is not None:
         existing.bump(duration)
         return existing
-    return Toast(host, text, kind=k, duration=duration)
+    return Toast(host, text, kind=k, duration=duration, report=report)
 
 
 class SectionHeader(QWidget):

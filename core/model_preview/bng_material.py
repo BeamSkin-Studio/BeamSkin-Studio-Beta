@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import posixpath
+import re
 from dataclasses import dataclass, field
 from typing import Callable, Optional
 
@@ -33,6 +34,9 @@ _MAP_KEYS = {
 _UV_ALIASES = {"diffuseMapUseUV": ("baseColorMapUseUV", "colorMapUseUV")}
 
 COLOR_MAPS = frozenset({BASECOLOR, EMISSIVE, BASECOLOR_DETAIL, PALETTE})
+
+VALUE_MAPS = frozenset({OPACITY, METALLIC, ROUGHNESS, AO, CLEARCOAT, CLEARCOAT_ROUGHNESS, METALLIC_DETAIL,
+                        ROUGHNESS_DETAIL, AO_DETAIL, OPACITY_DETAIL})
 
 NITS_TO_SCENE = 3.14159265 / 5000.0
 
@@ -91,6 +95,7 @@ class Layer:
     normal_strength: float = 1.0
     normal_detail_strength: float = 1.0
     emissive: tuple = (0.0, 0.0, 0.0)
+    emissive_steady: bool = False
     detail_scale: tuple = (1.0, 1.0)
     base_detail_factor: float = 1.0
     metallic_detail_factor: float = 1.0
@@ -187,9 +192,10 @@ def _layer_from_v15(stage: dict, resolve: Callable[[str], Optional[str]]) -> Lay
         if emissive == (0.0, 0.0, 0.0) and (_flag(stage, "emissive", False) or _flag(stage, "glow", False)):
             emissive = (1.0, 1.0, 1.0)
     nits = stage.get("emissiveIntensityNits")
-    if isinstance(nits, (int, float)) and not isinstance(nits, bool) and nits > 0 \
-            and not _flag(stage, "emissiveIgnoreExposure", False):
-        emissive = tuple(c * float(nits) * NITS_TO_SCENE for c in emissive)
+    layer.emissive_steady = _flag(stage, "emissiveIgnoreExposure", False)
+    if isinstance(nits, (int, float)) and not isinstance(nits, bool) and nits > 0:
+        emissive = tuple(c * float(nits) * (1.0 if layer.emissive_steady else NITS_TO_SCENE)
+                         for c in emissive)
     layer.emissive = emissive
     flags = 0
     if _flag(stage, "instanceDiffuse", False):
@@ -510,36 +516,24 @@ def load_materials(defs: dict, vfs, load: Callable, cancelled: Callable[[], bool
     return out
 
 
+_TO_BRACE = re.compile(
+    r'[^{}"/]*+(?:(?:"[^"\\]*+(?:\\.[^"\\]*+)*+"|//[^\n]*+|/\*.*?\*/|/(?![/*]))[^{}"/]*+)*+', re.S)
+
+
 def _balanced(text: str, start: int) -> str:
-    depth = 0
-    i = start
-    in_str = False
-    while i < len(text):
-        ch = text[i]
-        if in_str:
-            if ch == "\\":
-                i += 2
-                continue
-            if ch == '"':
-                in_str = False
-        elif ch == '"':
-            in_str = True
-        elif ch == "/" and text.startswith("//", i):
-            nl = text.find("\n", i)
-            i = len(text) if nl < 0 else nl
-            continue
-        elif ch == "/" and text.startswith("/*", i):
-            end = text.find("*/", i + 2)
-            i = len(text) if end < 0 else end + 2
-            continue
-        elif ch == "{":
+    depth, at = 0, start
+    while True:
+        at = _TO_BRACE.match(text, at).end()
+        brace = text[at:at + 1]
+        if brace == "{":
             depth += 1
-        elif ch == "}":
+        elif brace == "}":
             depth -= 1
             if depth == 0:
-                return text[start:i + 1]
-        i += 1
-    return ""
+                return text[start:at + 1]
+        else:
+            return ""
+        at += 1
 
 
 _GLOW_CACHE: dict = {}
@@ -556,11 +550,15 @@ def glow_off_materials(vfs, carid: str) -> dict[str, str]:
             paths.extend(vfs.files(prefix, ".jbeam"))
         except Exception:
             continue
-    for vpath in paths:
-        try:
-            text = decode_bytes(vfs.read(vpath))
-        except Exception:
+    for vpath, raw in zip(paths, vfs.read_many(paths)):
+        if raw is None or b'"glowMap"' not in raw:
             continue
+        if not vfs.intact(vpath, raw):
+            try:
+                raw = vfs.read(vpath)
+            except Exception:
+                continue
+        text = decode_bytes(raw)
         pos = 0
         while True:
             pos = text.find('"glowMap"', pos)

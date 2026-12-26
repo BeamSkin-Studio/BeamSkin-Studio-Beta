@@ -1,10 +1,11 @@
 from __future__ import annotations
 
-from PySide6.QtCore import QSize, Qt
-from PySide6.QtGui import QFontMetrics, QImage, QPainter, QPainterPath, QPixmap
-from PySide6.QtWidgets import QButtonGroup, QFrame, QHBoxLayout, QLabel, QPushButton, QSizePolicy, QVBoxLayout
+from PySide6.QtCore import QPointF, QRectF, QSize, Qt, QTimer, QVariantAnimation
+from PySide6.QtGui import QColor, QFontMetrics, QImage, QPainter, QPainterPath, QPen, QPixmap
+from PySide6.QtWidgets import (QButtonGroup, QFrame, QHBoxLayout, QLabel, QPushButton, QSizePolicy, QVBoxLayout,
+                               QWidget)
 
-from gui.theme import font
+from gui.theme import COLORS, font
 
 
 class WrapLabel(QLabel):
@@ -59,6 +60,129 @@ class StatusLabel(QLabel):
 
     def minimumSizeHint(self):
         return QSize(0, super().minimumSizeHint().height())
+
+
+class ViewNote(QWidget):
+    WAIT, HOLD, FADE = 300, 1000, 200
+    MARGIN, HEIGHT, RING = 12, 26, 11
+
+    def __init__(self, parent: QWidget, cover: QWidget):
+        super().__init__(parent)
+        self.setAttribute(Qt.WA_TransparentForMouseEvents, True)
+        self.setFont(font(10))
+        self._cover = cover
+        self.loading = False
+        self._busy_text = ""
+        self._text, self._ring = "", False
+        self._angle, self._strength = 0, 0.0
+        self._wait, self._hold, self._spin = QTimer(self), QTimer(self), QTimer(self)
+        self._wait.setSingleShot(True)
+        self._wait.timeout.connect(self._appear)
+        self._hold.setSingleShot(True)
+        self._hold.timeout.connect(lambda: self._fade_to(0.0))
+        self._spin.setInterval(33)
+        self._spin.timeout.connect(self._turn)
+        self._fade = QVariantAnimation(self)
+        self._fade.valueChanged.connect(self._set_strength)
+        self._fade.finished.connect(self._faded)
+        self.hide()
+
+    def busy(self, text: str):
+        self.loading, self._busy_text = True, text
+        self._hold.stop()
+        if self._ring and not self.isHidden():
+            self._draw(text, True)
+        elif not self._wait.isActive():
+            self._wait.start(self.WAIT)
+
+    def done(self, text: str, always: bool = False):
+        seen = self._ring and not self.isHidden()
+        self._stop()
+        if (seen or always) and self.parentWidget().isVisible() and self._cover.isHidden():
+            self._draw(text, False)
+            self._hold.start(self.HOLD)
+        else:
+            self._fade_to(0.0)
+
+    def clear(self):
+        self._stop()
+        self._fade_to(0.0)
+
+    def place(self):
+        self.move(self.MARGIN, max(0, self.parentWidget().height() - self.HEIGHT - self.MARGIN))
+
+    def _stop(self):
+        self.loading = False
+        for timer in (self._wait, self._hold, self._spin):
+            timer.stop()
+
+    def _appear(self):
+        if not self.loading:
+            return
+        if self._cover.isHidden() and self.parentWidget().isVisible():
+            self._draw(self._busy_text, True)
+        else:
+            self._wait.start(self.WAIT)
+
+    def _draw(self, text: str, ring: bool):
+        self._text, self._ring = text, ring
+        if ring:
+            self._spin.start()
+        self.resize(QFontMetrics(self.font()).horizontalAdvance(text) + self.RING + 32, self.HEIGHT)
+        self.place()
+        self.show()
+        self.raise_()
+        self._cover.raise_()
+        self._fade_to(1.0)
+        self.update()
+
+    def _fade_to(self, strength: float):
+        self._fade.stop()
+        if not self.isVisible():
+            self._set_strength(strength)
+            self._faded()
+            return
+        self._fade.setStartValue(self._strength)
+        self._fade.setEndValue(strength)
+        self._fade.setDuration(self.FADE)
+        self._fade.start()
+
+    def _set_strength(self, value):
+        self._strength = float(value)
+        self.update()
+
+    def _faded(self):
+        if self._strength <= 0.0:
+            self._ring = False
+            self._spin.stop()
+            self.hide()
+
+    def _turn(self):
+        self._angle = (self._angle + 12) % 360
+        self.update()
+
+    def paintEvent(self, _event):
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.Antialiasing)
+        painter.setOpacity(self._strength)
+        back = QColor(COLORS["card_bg"])
+        back.setAlpha(225)
+        painter.setPen(QPen(QColor(COLORS["border"]), 1))
+        painter.setBrush(back)
+        painter.drawRoundedRect(QRectF(self.rect()).adjusted(0.5, 0.5, -0.5, -0.5), self.HEIGHT / 2, self.HEIGHT / 2)
+        painter.setBrush(Qt.NoBrush)
+        ring = QRectF(10, (self.HEIGHT - self.RING) / 2, self.RING, self.RING)
+        if self._ring:
+            painter.setPen(QPen(QColor(COLORS["text_muted"]), 2))
+            painter.drawEllipse(ring)
+            painter.setPen(QPen(QColor(COLORS["accent"]), 2, Qt.SolidLine, Qt.RoundCap))
+            painter.drawArc(ring, -self._angle * 16, 100 * 16)
+        else:
+            painter.setPen(QPen(QColor(COLORS["success"]), 2, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
+            painter.drawPolyline([ring.topLeft() + QPointF(x, y) * self.RING / 12
+                                  for x, y in ((1.5, 6.5), (4.7, 9.7), (10.5, 2.8))])
+        painter.setPen(QColor(COLORS["text"]))
+        painter.drawText(self.rect().adjusted(self.RING + 18, 0, 0, 0), Qt.AlignLeft | Qt.AlignVCenter, self._text)
 
 
 def car_display_name(carid: str) -> str:
@@ -165,11 +289,8 @@ class ConfigRow(QFrame):
         self.thumb.setObjectName("mpv_thumb")
         self.thumb.setFixedSize(self.THUMB)
         self.thumb.setAlignment(Qt.AlignCenter)
-        if image is not None and not image.isNull():
-            ratio = self.devicePixelRatioF() or 1.0
-            self.thumb.setPixmap(rounded(image, self.THUMB, 5, ratio))
-        else:
-            self.thumb.setText("🚗")
+        self.thumb.setText("🚗")
+        self.set_image(image)
         lay.addWidget(self.thumb)
         text = QVBoxLayout()
         text.setSpacing(2)
@@ -203,6 +324,11 @@ class ConfigRow(QFrame):
             tip.append(translate(description))
         self.setToolTip("\n".join(tip))
 
+    def set_image(self, image: QImage | None):
+        if image is not None and not image.isNull():
+            ratio = self.devicePixelRatioF() or 1.0
+            self.thumb.setPixmap(rounded(image, self.THUMB, 5, ratio))
+
     @staticmethod
     def _pill(text: str, kind: str) -> QLabel:
         pill = QLabel(text)
@@ -212,7 +338,10 @@ class ConfigRow(QFrame):
         return pill
 
     def set_active(self, active: bool):
-        self.setProperty("active", "true" if active else "false")
+        value = "true" if active else "false"
+        if (self.property("active") or "false") == value:
+            return
+        self.setProperty("active", value)
         self.style().unpolish(self)
         self.style().polish(self)
 

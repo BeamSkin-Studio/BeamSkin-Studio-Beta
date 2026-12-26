@@ -34,6 +34,8 @@ def platform_supports_transparency() -> bool:
         name = app.platformName().lower() if app else ""
         if app and "wayland" in name:
             return True
+        if _os.environ.get("WAYLAND_DISPLAY"):
+            return True
         import subprocess
         display = _os.environ.get("DISPLAY", ":0")
         screen_num = display.split(".")[-1] if "." in display else "0"

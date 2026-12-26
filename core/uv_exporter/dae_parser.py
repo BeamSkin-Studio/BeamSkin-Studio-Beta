@@ -1,4 +1,6 @@
 
+from __future__ import annotations
+
 import xml.etree.ElementTree as ET
 
 from core.uv_exporter.mesh_data import MeshParseError, UVGroup, UVMesh

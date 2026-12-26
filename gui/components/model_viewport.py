@@ -290,6 +290,12 @@ class ModelViewport(QOpenGLWidget):
         self._ranges = []
         self.update()
 
+    def refresh_model(self, bounds: list):
+        self._model_dirty = True
+        self._group_bounds = bounds
+        self._rebuild_ranges()
+        self.update()
+
     def set_unskinned_groups(self, names: set[str]):
         self._unskinned = set(names)
         self._rebuild_ranges()
@@ -314,6 +320,8 @@ class ModelViewport(QOpenGLWidget):
         self.update()
 
     def set_texture_image(self, image: QImage | None, full_res: bool = False):
+        if hasattr(image, "picture"):
+            image = image.picture()
         if image is not None and not image.isNull():
             cap = _TEX_CAP_FULL if full_res else _TEX_CAP_NORMAL
             w, h = fit_texture_size(image.width(), image.height(), cap)
@@ -396,6 +404,8 @@ class ModelViewport(QOpenGLWidget):
                 ("under", material.under, cap),
                 ("mask", getattr(material, "mask", None), cap),
             ):
+                if hasattr(image, "picture"):
+                    image = image.picture()
                 if image is None or image.isNull():
                     continue
                 width, height = fit_texture_size(image.width(), image.height(), image_cap)

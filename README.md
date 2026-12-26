@@ -23,6 +23,7 @@
 ## Features
 - Automatic update checking (checks GitHub for new versions on startup)
 - Current version is pulled from `version.txt`
+- The Skin Maker, a built-in image editor with a live 3D view and workspaces like Photoshop, GIMP and Paint.NET. It opens and saves .psd, .psb, .xcf and .pdn files, and takes brushes, patterns, gradients, swatches and layer styles made for these programs. The How to Use tab explains it
 - Custom skin layers can target vehicle windows; use a DDS matching the vehicle's glass UVs and an opacity map. The generated window material is tied to the paint skin, so selecting that skin applies both.
 
 To add window artwork, open the **WINDOWS** tab in the Generator's custom layers section, add a layer, and provide a glass-UV DDS texture plus an opacity map. **BODY** and **WINDOWS** layers are saved with and applied alongside the same paint skin, but each uses its own material-stage limit. Window UV layouts vary by vehicle. BeamSkin Studio resolves materials and glass meshes from the vehicle's DAE bindings and searches the game install, the mod location registered for that vehicle, and matching ZIP or unpacked mods in BeamNG's mods folder. Mods need to keep BeamNG's standard `vehicles/<vehicle-id>/...` layout. Game and mod source files are read-only.
@@ -40,4 +41,9 @@ Vehicles without a compatible glass material/DAE binding, or whose source materi
 
 If you get a `ModuleNotFoundError`, make sure everything was installed correctly,
 
-if u get errors, please submit what error u are getting on github > issues and telll me how I can replicate it
+if u get errors, go to Settings > Report a problem, press Create report and send the file on Discord or github > issues, and tell me how I can replicate it
+
+
+## Credits
+
+Photoshop, GIMP and Paint.NET are trademarks of their owners. BeamSkin Studio is not affiliated with them, and none of their files are included.

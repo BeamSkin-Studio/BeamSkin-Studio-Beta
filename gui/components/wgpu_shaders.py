@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 NO_SLOT = 0xFF
+TOP_DOWN = 0x100
 
 MODE_FLAT = 0
 MODE_LAYERED = 1
@@ -24,26 +25,28 @@ struct Frame {
     view_proj: mat4x4<f32>,
     inv_view_proj: mat4x4<f32>,
     cam: vec4<f32>,          // xyz camera position, w = mip count of the game's full cubemap chain - 1
-    env: vec4<f32>,          // x intensity, y top mips not uploaded, z background mip, w uploaded mips - 1
+    env: vec4<f32>,          // x intensity (< 0: that of room_light), y top mips not uploaded, z background mip, w uploaded mips - 1
     paint: array<vec4<f32>, 3>,        // linear paint colours (instanceColors)
     paint_data: array<vec4<f32>, 3>,   // roughness, metallic, clear coat, clear coat roughness
     amb: vec4<f32>,          // rgb the level's flat ambient colour (Sun.ambient), w its weight against the SH
-    world: vec4<f32>,        // x cos, y sin of the vehicle's heading in the level (cubemap lookups turn with it)
+    world: vec4<f32>,        // x cos, y sin of the vehicle's heading in the level (cubemap lookups turn with it),
+                             // z the exposure of the frame before (0: not known yet), w see room_light
 };
 @group(0) @binding(0) var<uniform> fr: Frame;
 @group(0) @binding(1) var env_tex: texture_cube<f32>;
 @group(0) @binding(2) var env_samp: sampler;
 @group(0) @binding(3) var<storage, read> sh: array<vec4<f32>, 9>;
 // the level's lights. Header: [0] = (count, sky shadow layer or -1, 1 / shadow map size, -),
-// [1..4] = sky shadow matrix columns. Then 8 vec4 per light:
+// [1..4] = sky shadow matrix columns. Then 10 vec4 per light:
 // (pos.xyz, 1/radius), (travel dir.xyz, kind 0 point / 1 spot / 2 sun), (rgb, brightness),
-// (cosOuter, invFalloff, shadow layer or -1, -), shadow matrix columns
+// (cosOuter, invFalloff, shadow layer or -1, mask or -1), shadow matrix columns, the two axes of the mask
 @group(0) @binding(4) var<storage, read> lights: array<vec4<f32>>;
 @group(0) @binding(5) var shadow_tex: texture_depth_2d_array;
 @group(0) @binding(6) var shadow_samp: sampler_comparison;
+@group(0) @binding(7) var light_masks: texture_2d_array<f32>;
 
 const LIGHT_HEAD: u32 = 5u;
-const LIGHT_STRIDE: u32 = 8u;
+const LIGHT_STRIDE: u32 = 10u;
 
 fn shadow_coord(m: mat4x4<f32>, p: vec3<f32>) -> vec3<f32> {
     let c = m * vec4<f32>(p, 1.0);
@@ -64,6 +67,14 @@ fn light_shadow(layer: i32, m: mat4x4<f32>, p: vec3<f32>) -> f32 {
         vis += textureSampleCompareLevel(shadow_tex, shadow_samp, sc.xy + o, layer, sc.z);
     }
     return vis / 12.0;
+}
+
+// cluster_shade.cs.hlsl evalCookie: the picture a light shines through. ``d`` = from the light to the
+// point; the axes of a spot light are scaled so that the picture fills its cone
+fn light_mask(mask: i32, across: vec3<f32>, along: vec3<f32>, d: vec3<f32>, ahead: f32, spot: bool) -> vec3<f32> {
+    var uv = vec2<f32>(dot(d, across), dot(d, along));
+    if (spot) { uv = vec2<f32>(0.5, -0.5) * uv / max(ahead, 1e-5) + 0.5; }
+    return textureSampleLevel(light_masks, env_samp, clamp(uv, vec2<f32>(0.0), vec2<f32>(1.0)), mask, 0.0).rgb;
 }
 
 // how open a point is to the sky above it: a wide, soft lookup in the top-down shadow layer.
@@ -88,7 +99,23 @@ fn sky_visibility(p: vec3<f32>, n: vec3<f32>) -> f32 {
 // calcDiffuseAmbient(ambientSH9, ambient.rgb, normal, ambient.a): the cubemap's SH blended with the
 // level's flat up / down ambient colour (half as bright facing down)
 fn diffuse_ambient(n: vec3<f32>) -> vec3<f32> {
-    let sh_part = sh_irradiance(cube_dir(n)) * fr.env.x;
+    return flat_or_sh(n) * room_light();
+}
+
+// The light of a level's surroundings gets brighter with the exposure, on top of what the exposure does
+// to the whole picture: the game (0.41) multiplies it by the exposure of the frame before once more
+fn room_light() -> f32 {
+    if (fr.world.w <= 0.0) { return 1.0; }
+    return fr.world.w * select(1.5, fr.world.z, fr.world.z > 0.0);      // (1.5: a usual exposure)
+}
+
+// what the picture of the surroundings is multiplied with
+fn mirror_light() -> f32 {
+    return select(fr.env.x, room_light(), fr.env.x < 0.0);
+}
+
+fn flat_or_sh(n: vec3<f32>) -> vec3<f32> {
+    let sh_part = sh_irradiance(cube_dir(n));
     if (fr.amb.w <= 1e-3) { return sh_part; }
     let up = fr.amb.rgb;
     let flat_part = mix(up * 0.5, up, clamp(n.y, -1.0, 1.0) * 0.5 + 0.5);
@@ -132,7 +159,7 @@ struct LayerU {
     base: vec4<f32>,     // base colour factor (linear), opacity factor
     f0: vec4<f32>,       // roughness, metallic, ao, clear coat
     f1: vec4<f32>,       // clear coat roughness, normal strength, normal detail strength, retro
-    emis: vec4<f32>,     // emissive
+    emis: vec4<f32>,     // emissive, 1 = steady: the same on the screen whatever the exposure
     det: vec4<f32>,      // detail scale xy, base colour detail factor, metallic detail factor
     det2: vec4<f32>,     // roughness detail factor, ao detail factor, opacity detail factor, -
     t0: vec4<u32>,       // slots: opacity, normal, base colour, metallic
@@ -147,7 +174,7 @@ struct MatU {
     flat_col: vec4<f32>, // flat mode: linear colour, roughness
     layers: array<LayerU, 4>,
     s_params: vec4<f32>, // skin: has texture, has detail, has surface maps, has palette
-    s_under: vec4<f32>,  // skin: has layers below, has mask, uv flags (see vs), -
+    s_under: vec4<f32>,  // skin: has layers below, has mask, uv flags (see vs), colour starts with its top row
     s_mat: vec4<f32>,    // skin: roughness, metallic, clear coat, retroreflectivity
     s_det: vec4<f32>,    // skin: detail scale xy, clear coat roughness, uses uv set 0 for colour
     s_p1: vec4<f32>,     // colorable skin paints (linear)
@@ -156,13 +183,19 @@ struct MatU {
 };
 @group(1) @binding(0) var<uniform> m: MatU;
 @group(1) @binding(1) var ms: sampler;
+// the same record: with the layers read from here Direct3D's compiler is done a sixth sooner
+@group(1) @binding(2) var<storage, read> stored: MatU;
 __TEXTURE_DECLS__
 
-fn tex(slot: u32, uv: vec2<f32>, gx: vec2<f32>, gy: vec2<f32>) -> vec4<f32> {
-    switch slot {
-__TEXTURE_CASES__
-        default: { return vec4<f32>(1.0); }
-    }
+fn tex(slot_: u32, uv_: vec2<f32>, gx_: vec2<f32>, gy_: vec2<f32>) -> vec4<f32> {
+    // the game's own textures start with their top row, all others with the bottom one (v = 0)
+    let turned = (slot_ & __TOP_DOWN__) != 0u;
+    let slot = slot_ & 255u;
+    let turn = vec2<f32>(1.0, select(1.0, -1.0, turned));
+    let uv = uv_ * turn + vec2<f32>(0.0, select(0.0, 1.0, turned));
+    let gx = gx_ * turn;
+    let gy = gy_ * turn;
+__TEXTURE_READ__
 }
 
 struct VIn {
@@ -238,6 +271,11 @@ fn decode_normal(s: vec4<f32>) -> vec3<f32> {
     return normalize(vec3<f32>(xy, z));
 }
 
+// what emissiveIgnoreExposure multiplies a glow with
+fn steady() -> f32 {
+    return select(0.0, 1.0 / max(fr.world.z, 1e-6), fr.world.z > 0.0);
+}
+
 fn eval_layers(u: UvSet) -> Surf {
     var o: Surf;
     o.base = vec3<f32>(0.0);
@@ -252,7 +290,7 @@ fn eval_layers(u: UvSet) -> Surf {
     o.retro = 0.0;
     let one = vec2<f32>(1.0);
     for (var i = 0u; i < m.head.x; i = i + 1u) {
-        let L = m.layers[i];
+        let L = stored.layers[i];
         let bits = L.fl.x;
         let flags = L.fl.y;
         let ds = L.det.xy;
@@ -263,7 +301,7 @@ fn eval_layers(u: UvSet) -> Surf {
         var iao = L.f0.z;
         var icc = L.f0.w;
         var iccr = L.f1.x;
-        var iem = L.emis.rgb;
+        var iem = L.emis.rgb * select(1.0, steady(), L.emis.w > 0.5);
 
         // colour palette / instance colour (getColorPalette)
         if (L.t2.y != __NO__) {
@@ -382,7 +420,9 @@ fn eval_skin(v: VOut, u: UvSet) -> Surf {
     let uv_surf = select(uvc, u.uv0, (fl & 4u) != 0u);
     let uv_under = select(uvc, u.uv0, (fl & 8u) != 0u);
     let uv_det = select(uvc, u.uv0, (fl & 16u) != 0u) * m.s_det.xy;
-    let t = tex(0u, uvc, gcx, gcy);
+    let top = m.s_under.w;                              // (see tex, which is quicker with a fixed slot)
+    let turn = vec2<f32>(1.0, 1.0 - 2.0 * top);
+    let t = tex(0u, uvc * turn + vec2<f32>(0.0, top), gcx * turn, gcy * turn);
     let pm = tex(2u, uvc, gcx, gcy);
     let dt = tex(1u, uv_det, gcx * m.s_det.xy, gcy * m.s_det.xy).rgb;
     let sf = tex(3u, uv_surf, gcx, gcy);
@@ -513,6 +553,15 @@ fn level_lights(p: vec3<f32>, n: vec3<f32>, ng: vec3<f32>, vdir: vec3<f32>, spec
         }
         let ndl = dot(n, ldir);
         if (ndl <= 0.0 || atten <= 0.0) { continue; }
+        var colour = l2.rgb;
+        if (l3.w >= 0.0) {
+            // (the game takes the mask twice: in the strength and in the colour)
+            let tint = light_mask(i32(l3.w), lights[b + 8u].xyz, lights[b + 9u].xyz, -ldir,
+                                  dot(-ldir, l1.xyz), kind == 1u);
+            atten = atten * max(tint.r, max(tint.g, tint.b));
+            colour = colour * tint;
+            if (atten <= 0.0) { continue; }
+        }
         if (shadows && l3.z >= 0.0) {
             let m = mat4x4<f32>(lights[b + 4u], lights[b + 5u], lights[b + 6u], lights[b + 7u]);
             let bias = ng * (0.01 + 0.03 * (1.0 - clamp(dot(ng, ldir), 0.0, 1.0)));
@@ -535,14 +584,14 @@ fn level_lights(p: vec3<f32>, n: vec3<f32>, ng: vec3<f32>, vdir: vec3<f32>, spec
         if (retro > 0.0 && kind != 2u) {
             retro_mul = 1.0 + retro * 30.0 * pow(clamp(dot(ldir, vdir), 0.0, 1.0), 16.0);
         }
-        out.d += l2.rgb * irr * retro_mul;
-        out.s += dd * g * f * irr * l2.rgb;
+        out.d += colour * irr * retro_mul;
+        out.s += dd * g * f * irr * colour;
     }
     return out;
 }
 
 fn sky_colour(dir: vec3<f32>) -> vec3<f32> {
-    return textureSampleLevel(env_tex, env_samp, cube_dir(dir), fr.env.z).rgb * fr.env.x;
+    return textureSampleLevel(env_tex, env_samp, cube_dir(dir), fr.env.z).rgb * mirror_light();
 }
 
 // ground under a vehicle in a level drawn only as a cubemap: the backdrop's own colour,
@@ -560,8 +609,7 @@ fn shadow_catcher(p: vec3<f32>) -> vec4<f32> {
     return vec4<f32>(sky_colour(-vdir) * ratio, 1.0);
 }
 
-@fragment
-fn fs_main(v: VOut, @builtin(front_facing) front: bool) -> @location(0) vec4<f32> {
+fn uv_set(v: VOut) -> UvSet {
     var u: UvSet;
     u.uv0 = v.uv0;
     u.uv1 = v.uv1;
@@ -572,38 +620,21 @@ fn fs_main(v: VOut, @builtin(front_facing) front: bool) -> @location(0) vec4<f32
     u.d0y = dpdy(v.uv0);
     u.d1x = dpdx(v.uv1);
     u.d1y = dpdy(v.uv1);
-    let dp1 = dpdx(v.pos);
-    let dp2 = dpdy(v.pos);
+    return u;
+}
 
-    let mode = m.head.y;
-    if (mode == 4u) { return shadow_catcher(v.pos); }
-    var s: Surf;
-    if (mode == 1u) {
-        s = eval_layers(u);
-    } else if (mode == 2u) {
-        s = eval_skin(v, u);
-    } else if (mode == 3u) {
-        s = eval_legacy(u);
-    } else {
-        s.base = m.flat_col.rgb;
-        s.opacity = 1.0;
-        s.n = vec3<f32>(0.0, 0.0, 1.0);
-        s.metallic = 0.0;
-        s.roughness = m.flat_col.w;
-        s.ao = 1.0;
-        s.emissive = vec3<f32>(0.0);
-        s.cc = m.s_mat.z;
-        s.ccr = m.s_det.z;
-        s.retro = 0.0;
-    }
+fn is_left_out(opacity: f32, front: bool) -> bool {
+    let flags = m.head.z;
+    let alpha = opacity * m.headf.y;
+    // translucent: nothing is drawn where the opacity is 0 (permutations.h.hlsl), even with PreMulAlpha
+    return ((flags & 1u) != 0u && alpha < m.headf.x) || ((flags & 2u) != 0u && alpha <= 0.0)
+        || ((flags & 16u) != 0u && !front) || ((flags & 128u) != 0u && front);
+}
+
+// dp1, dp2: how the position changes from this pixel to the next (dpdx, dpdy)
+fn shade(v: VOut, front: bool, u: UvSet, dp1: vec3<f32>, dp2: vec3<f32>, s: Surf) -> vec4<f32> {
     let flags = m.head.z;
     let alpha = s.opacity * m.headf.y;
-    if ((flags & 1u) != 0u && alpha < m.headf.x) { discard; }
-    // translucent: nothing is drawn where the opacity is 0 (permutations.h.hlsl), even with PreMulAlpha
-    if ((flags & 2u) != 0u && alpha <= 0.0) { discard; }
-    if ((flags & 16u) != 0u && !front) { discard; }
-    if ((flags & 128u) != 0u && front) { discard; }
-
     var ng = normalize(v.n);
     if (!front) { ng = -ng; }
     // tangent frame from UV set 0, like the vertex tangents the game builds
@@ -636,11 +667,11 @@ fn fs_main(v: VOut, @builtin(front_facing) front: bool) -> @location(0) vec4<f32
     if ((flags & 8u) != 0u) {
         rf = clamp(s.cc, 0.0, 1.0) * env_brdf(vec3<f32>(0.04), clamp(s.ccr, 0.0, 1.0), dnv) * hv;
         let coat = textureSampleLevel(env_tex, env_samp, cube_dir(r), env_lod(clamp(s.ccr, 0.0, 1.0))).rgb;
-        col += coat * rf * vis * fr.env.x * ibl;
+        col += coat * rf * vis * mirror_light() * ibl;
         rf = vec3<f32>(1.0) - rf;
     }
     let resp = rf * env_brdf(spec, rough, dnv) * vis * hv;
-    col += textureSampleLevel(env_tex, env_samp, cube_dir(r), env_lod(rough)).rgb * resp * fr.env.x * ibl;
+    col += textureSampleLevel(env_tex, env_samp, cube_dir(r), env_lod(rough)).rgb * resp * mirror_light() * ibl;
     // translucent materials carry coverage in that gbuffer alpha instead, so no retro
     let retro = select(clamp(s.retro, 0.0, 1.0), 0.0, (flags & 2u) != 0u);
     let lit = level_lights(v.pos, n, ng, vdir, spec, rough, true, retro);
@@ -648,7 +679,52 @@ fn fs_main(v: VOut, @builtin(front_facing) front: bool) -> @location(0) vec4<f32
     col += s.emissive;
 
     let out_alpha = select(1.0, clamp(alpha, 0.0, 1.0), (flags & 2u) != 0u);
-    return vec4<f32>(max(col, vec3<f32>(0.0)), out_alpha);
+    // (the target holds no more than 65504)
+    return vec4<f32>(clamp(col, vec3<f32>(0.0), vec3<f32>(60000.0)), out_alpha);
+}
+
+// The game's materials (MODE_LAYERED) and all the others have a shader of their own: Direct3D's
+// compiler works on both at once, and the first picture mostly needs only the first one.
+@fragment
+fn fs_layers(v: VOut, @builtin(front_facing) front: bool) -> @location(0) vec4<f32> {
+    let u = uv_set(v);
+    let dp1 = dpdx(v.pos);
+    let dp2 = dpdy(v.pos);
+    let s = eval_layers(u);
+    if (is_left_out(s.opacity, front)) { discard; }
+    return shade(v, front, u, dp1, dp2, s);
+}
+
+@fragment
+fn fs_plain(v: VOut, @builtin(front_facing) front: bool) -> @location(0) vec4<f32> {
+    let u = uv_set(v);
+    let dp1 = dpdx(v.pos);
+    let dp2 = dpdy(v.pos);
+    let mode = m.head.y;
+    var s: Surf;
+    if (mode == 2u) {
+        s = eval_skin(v, u);
+    } else if (mode == 3u) {
+        s = eval_legacy(u);
+    } else {
+        s.base = m.flat_col.rgb;
+        s.opacity = 1.0;
+        s.n = vec3<f32>(0.0, 0.0, 1.0);
+        s.metallic = 0.0;
+        s.roughness = m.flat_col.w;
+        s.ao = 1.0;
+        s.emissive = vec3<f32>(0.0);
+        s.cc = m.s_mat.z;
+        s.ccr = m.s_det.z;
+        s.retro = 0.0;
+    }
+    if (is_left_out(s.opacity, front)) { discard; }
+    return shade(v, front, u, dp1, dp2, s);
+}
+
+@fragment
+fn fs_catcher(v: VOut) -> @location(0) vec4<f32> {
+    return shadow_catcher(v.pos);
 }
 """
 
@@ -835,23 +911,34 @@ fn cs_sh(@builtin(local_invocation_index) li: u32) {
 }
 """
 
+
 EXPOSURE_WGSL = """
 @group(0) @binding(0) var hdr: texture_2d<f32>;
 @group(0) @binding(1) var<storage, read_write> ex: array<f32, 4>;
 @group(0) @binding(2) var<uniform> ep: array<vec4<f32>, 3>;
-// ep[0] = target luminance, exposure scale (2^EV), low percentile, high percentile
-// ep[1] = image width, height, min exposure, max exposure
-// ep[2].x = 1 for manual exposure: the metered exposure in ex[2] is kept (locked) and only
-//           scaled by 2^EV; 0 = auto exposure, ex[2] follows the meter every frame
 
-const BINS: u32 = 64u;
-const LOG_MIN: f32 = -14.0;
-const LOG_RANGE: f32 = 22.0;
-var<workgroup> bins: array<atomic<u32>, 64>;
+const BINS: u32 = 128u;
+const LOG_MIN: f32 = -20.0;
+const LOG_RANGE: f32 = 40.0;
+const LOW: f32 = 0.30;               // the darkest and the brightest part of the picture do not count
+const HIGH: f32 = 0.90;
+const NITS: f32 = 10.636;            // log2 of the game's light units in one of the preview's
+const DARK: vec2<f32> = vec2<f32>(-14.0, -4.0);      // log2 light in the game's units: black counts less
+const TOP: f32 = 0.97;               // the brightest part may reach TOP_LIGHT, then exposure closes down
+const TOP_LIGHT: f32 = 2.0;
+const TOP_STRENGTH: f32 = 0.75;
+const TOP_MAX_EV: f32 = 2.0;
+const WEIGHT_UNIT: f32 = 64.0;       // whole numbers for the shared sums
+const LOG_UNIT: f32 = 64.0;
+var<workgroup> weights: array<atomic<u32>, 128>;
+var<workgroup> sums: array<atomic<i32>, 128>;
 
 @compute @workgroup_size(256)
 fn cs_exposure(@builtin(local_invocation_index) li: u32) {
-    if (li < BINS) { atomicStore(&bins[li], 0u); }
+    if (li < BINS) {                                     // not every driver starts with zeros
+        atomicStore(&weights[li], 0u);
+        atomicStore(&sums[li], 0);
+    }
     workgroupBarrier();
     let w = u32(ep[1].x);
     let h = u32(ep[1].y);
@@ -859,42 +946,302 @@ fn cs_exposure(@builtin(local_invocation_index) li: u32) {
         let gx = k % 128u;
         let gy = k / 128u;
         let px = vec2<i32>(i32((gx * 2u + 1u) * w / 256u), i32((gy * 2u + 1u) * h / 256u));
-        let c = textureLoad(hdr, px, 0).rgb;
-        let lum = dot(c, vec3<f32>(0.2126, 0.7152, 0.0722));
-        let l = log2(max(lum, 1e-7));
-        let b = u32(clamp((l - LOG_MIN) / LOG_RANGE * f32(BINS), 0.0, f32(BINS - 1u)));
-        atomicAdd(&bins[b], 1u);
+        let c = max(textureLoad(hdr, px, 0).rgb, vec3<f32>(0.0));
+        let lum = min(dot(c, vec3<f32>(0.2126, 0.7152, 0.0722)), 65504.0);
+        if (!(lum > 0.0)) { continue; }                  // pure black says nothing about the light
+        let l = clamp(log2(lum), LOG_MIN, 16.0);
+        let d = vec2<f32>(f32(gx) + 0.5, f32(gy) + 0.5) / 128.0 - 0.5;
+        let weight = round(exp(-dot(d, d) * (0.5 / 0.09)) * WEIGHT_UNIT);     // the middle counts most
+        let b = min(u32((l - LOG_MIN) / LOG_RANGE * f32(BINS)), BINS - 1u);
+        atomicAdd(&weights[b], u32(weight));
+        atomicAdd(&sums[b], i32(round(l * weight * LOG_UNIT)));
     }
     workgroupBarrier();
-    if (li == 0u) {
-        let total = 16384.0;
-        let low = ep[0].z * total;
-        let high = ep[0].w * total;
+    if (li != 0u) { return; }
+
+    var n: array<f32, 128>;
+    var mean: array<f32, 128>;
+    var dark: array<f32, 128>;
+    var total = 0.0;
+    var lit = 0.0;
+    for (var b = 0u; b < BINS; b = b + 1u) {
+        n[b] = f32(atomicLoad(&weights[b]));
+        mean[b] = f32(atomicLoad(&sums[b])) / max(n[b] * LOG_UNIT, 1.0);
+        dark[b] = smoothstep(DARK.x, DARK.y, mean[b] + NITS);
+        total = total + n[b];
+        lit = lit + n[b] * dark[b];
+    }
+    if (total > 0.0 && (ep[2].x < 0.5 || ex[2] <= 0.0)) {
+        let filtered = smoothstep(0.0, 0.01, lit / total);
+        total = 0.0;
+        for (var b = 0u; b < BINS; b = b + 1u) {
+            n[b] = n[b] * mix(1.0, dark[b], filtered);
+            total = total + n[b];
+        }
         var prefix = 0.0;
         var sum_log = 0.0;
         var weight = 0.0;
+        var top = -1e30;
         for (var b = 0u; b < BINS; b = b + 1u) {
-            let n = f32(atomicLoad(&bins[b]));
-            let next = prefix + n;
-            let keep = max(0.0, min(next, high) - max(prefix, low));
-            let center = LOG_MIN + (f32(b) + 0.5) / f32(BINS) * LOG_RANGE;
-            sum_log = sum_log + center * keep;
+            let next = prefix + n[b];
+            let keep = max(0.0, min(next, HIGH * total) - max(prefix, LOW * total));
+            sum_log = sum_log + mean[b] * keep;
             weight = weight + keep;
+            if (top < -1e29 && n[b] > 0.0 && next >= TOP * total) { top = mean[b]; }
             prefix = next;
         }
-        var avg = 0.0;
-        if (weight > 0.0) { avg = sum_log / weight; }
-        if (ep[2].x < 0.5 || ex[2] <= 0.0) { ex[2] = ep[0].x / exp2(avg); }
-        let exposure = clamp(ex[2] * ep[0].y, ep[1].z, ep[1].w);
-        ex[0] = exposure;
-        ex[1] = avg;
+        if (weight > 0.0) {
+            let avg = sum_log / weight;
+            var protect = 0.0;
+            if (top > -1e29) {
+                protect = min(TOP_STRENGTH * max(log2(ep[0].x) + top - avg - log2(TOP_LIGHT), 0.0), TOP_MAX_EV);
+            }
+            ex[1] = avg + protect;
+            ex[2] = ep[0].x / exp2(avg + protect);
+        }
     }
+    if (ex[2] <= 0.0) { ex[2] = 1.0; }                   // nothing but black so far
+    ex[0] = clamp(ex[2] * ep[0].y, ep[1].z, ep[1].w);
+}
+"""
+
+_LOCAL_WGSL = """
+const BINS: u32 = 32u;
+const TILE: u32 = 64u;
+const LOG_MIN: f32 = -20.0;
+const LOG_RANGE: f32 = 36.0;
+const LUMA: vec3<f32> = vec3<f32>(0.2126, 0.7152, 0.0722);
+
+fn quarter() -> vec2<u32> { return max(vec2<u32>(ep[1].xy) / 4u, vec2<u32>(1u)); }
+fn tiles() -> vec2<u32> { return (quarter() + TILE - 1u) / TILE; }
+fn bin_of(l: f32) -> f32 { return clamp((l - LOG_MIN) / LOG_RANGE, 0.0, 1.0) * f32(BINS - 1u); }
+"""
+
+LOCAL_WGSL = """
+@group(0) @binding(0) var hdr: texture_2d<f32>;
+@group(0) @binding(1) var<storage, read> ex: array<f32, 4>;
+@group(0) @binding(2) var<uniform> ep: array<vec4<f32>, 3>;
+@group(0) @binding(3) var<storage, read_write> sharp: array<f32>;
+@group(0) @binding(4) var<storage, read_write> soft: array<f32>;       // its second half: blurred sideways
+@group(0) @binding(5) var<storage, read_write> grid: array<vec2<f32>>;
+""" + _LOCAL_WGSL + """
+@compute @workgroup_size(8, 8)
+fn cs_light(@builtin(global_invocation_id) id: vec3<u32>) {
+    let q = quarter();
+    if (any(id.xy >= q)) { return; }
+    let size = vec2<u32>(ep[1].xy);
+    let scale = vec2<f32>(size) / vec2<f32>(q);
+    let lo = vec2<f32>(id.xy) * scale;
+    let hi = min(vec2<f32>(id.xy + 1u) * scale, vec2<f32>(size));
+    let first = vec2<u32>(floor(lo));
+    let end = min(vec2<u32>(ceil(hi)), size);
+    var sum = 0.0;
+    var weight = 0.0;
+    for (var y = first.y; y < end.y; y = y + 1u) {
+        let wy = max(0.0, min(f32(y + 1u), hi.y) - max(f32(y), lo.y));
+        for (var x = first.x; x < end.x; x = x + 1u) {
+            let k = wy * max(0.0, min(f32(x + 1u), hi.x) - max(f32(x), lo.x));
+            sum = sum + dot(textureLoad(hdr, vec2<i32>(i32(x), i32(y)), 0).rgb, LUMA) * k;
+            weight = weight + k;
+        }
+    }
+    sharp[id.y * q.x + id.x] = log2(clamp(sum / max(weight, 1e-6) * ex[0], 1e-6, 65504.0));
+}
+
+const BLUR: array<f32, 5> = array<f32, 5>(0.2270270270, 0.1945945946, 0.1216216216, 0.0540540541, 0.0162162162);
+
+@compute @workgroup_size(8, 8)
+fn cs_blur_x(@builtin(global_invocation_id) id: vec3<u32>) {
+    let q = quarter();
+    if (any(id.xy >= q)) { return; }
+    let row = id.y * q.x;
+    var sum = sharp[row + id.x] * BLUR[0];
+    for (var i = 1u; i < 5u; i = i + 1u) {
+        sum = sum + (sharp[row + id.x - min(i, id.x)] + sharp[row + min(id.x + i, q.x - 1u)]) * BLUR[i];
+    }
+    soft[q.x * q.y + row + id.x] = sum;
+}
+
+@compute @workgroup_size(8, 8)
+fn cs_blur_y(@builtin(global_invocation_id) id: vec3<u32>) {
+    let q = quarter();
+    if (any(id.xy >= q)) { return; }
+    let at = q.x * q.y + id.x;
+    var sum = soft[at + id.y * q.x] * BLUR[0];
+    for (var i = 1u; i < 5u; i = i + 1u) {
+        sum = sum + (soft[at + (id.y - min(i, id.y)) * q.x] + soft[at + min(id.y + i, q.y - 1u) * q.x]) * BLUR[i];
+    }
+    soft[id.y * q.x + id.x] = sum;
+}
+
+var<workgroup> weights: array<atomic<u32>, 32>;
+var<workgroup> sums: array<atomic<i32>, 32>;
+
+@compute @workgroup_size(8, 8)
+fn cs_grid(@builtin(workgroup_id) tile: vec3<u32>, @builtin(local_invocation_id) id: vec3<u32>,
+           @builtin(local_invocation_index) li: u32) {
+    if (li < BINS) {
+        atomicStore(&weights[li], 0u);
+        atomicStore(&sums[li], 0);
+    }
+    workgroupBarrier();
+    let q = quarter();
+    let first = tile.xy * TILE;
+    for (var k = 0u; k < 64u; k = k + 1u) {              // 8 x 8 of the tile's points for each
+        let p = first + id.xy * 8u + vec2<u32>(k % 8u, k / 8u);
+        if (any(p >= q)) { continue; }
+        let l = sharp[p.y * q.x + p.x];
+        let f = bin_of(l);
+        let b = u32(floor(f));
+        let upper = round(fract(f) * 4096.0);            // whole numbers for the shared sums
+        let lower = 4096.0 - upper;
+        atomicAdd(&weights[b], u32(lower));
+        atomicAdd(&sums[b], i32(round(l * lower * 4.0)));
+        if (upper > 0.0) {
+            atomicAdd(&weights[min(b + 1u, BINS - 1u)], u32(upper));
+            atomicAdd(&sums[min(b + 1u, BINS - 1u)], i32(round(l * upper * 4.0)));
+        }
+    }
+    workgroupBarrier();
+    if (li < BINS) {
+        let extent = vec2<f32>(min(q - first, vec2<u32>(TILE)));
+        let share = 1.0 / (4096.0 * extent.x * extent.y);
+        grid[(tile.y * tiles().x + tile.x) * BINS + li] =
+            vec2<f32>(f32(atomicLoad(&sums[li])) * share * 0.25, f32(atomicLoad(&weights[li])) * share);
+    }
+}
+"""
+
+_LOCAL_GAIN_WGSL = _LOCAL_WGSL + """
+const STEP: f32 = 0.9;               // middle grey, where nothing changes, is 1.0
+const SOFT: f32 = 0.6;
+
+fn soft_at(p: vec2<i32>, q: vec2<i32>) -> f32 {
+    let c = clamp(p, vec2<i32>(0), q - 1);
+    return soft[c.y * q.x + c.x];
+}
+
+fn grid_at(p: vec2<i32>, n: vec2<i32>, f: f32) -> vec2<f32> {
+    let c = clamp(p, vec2<i32>(0), n - 1);
+    let at = u32(c.y * n.x + c.x) * BINS;
+    let b = u32(floor(f));
+    return mix(grid[at + b], grid[at + min(b + 1u, BINS - 1u)], fract(f));
+}
+
+fn local_gain(c: vec3<f32>, uv: vec2<f32>) -> f32 {
+    let q = vec2<i32>(quarter());
+    let n = vec2<i32>(tiles());
+    let at = uv * vec2<f32>(q);
+    let p = at - 0.5;
+    let i = vec2<i32>(floor(p));
+    let t = fract(p);
+    let blurred = mix(mix(soft_at(i, q), soft_at(i + vec2<i32>(1, 0), q), t.x),
+                      mix(soft_at(i + vec2<i32>(0, 1), q), soft_at(i + vec2<i32>(1, 1), q), t.x), t.y);
+    let f = bin_of(log2(clamp(dot(max(c, vec3<f32>(0.0)), LUMA), 1e-6, 65504.0)));
+    let gp = at / f32(TILE) - 0.5;
+    let gi = vec2<i32>(floor(gp));
+    let gt = fract(gp);
+    let s = mix(mix(grid_at(gi, n, f), grid_at(gi + vec2<i32>(1, 0), n, f), gt.x),
+                mix(grid_at(gi + vec2<i32>(0, 1), n, f), grid_at(gi + vec2<i32>(1, 1), n, f), gt.x), gt.y);
+    let near = select(s.x / max(s.y, 1e-6), blurred, s.y < 1e-6);
+    return exp2((STEP - 1.0) * mix(near, blurred, SOFT));
+}
+"""
+
+_BLOOM_STORE_WGSL = """
+fn stored(c: vec3<f32>) -> vec4<f32> {
+    return vec4<f32>(bitcast<vec3<f32>>(bitcast<vec3<u32>>(max(c, vec3<f32>(0.0)))
+                                        & vec3<u32>(0xFFFE0000u, 0xFFFE0000u, 0xFFFC0000u)), 1.0);
+}
+"""
+
+BLOOM_FIRST_WGSL = """
+@group(0) @binding(0) var hdr: texture_2d<f32>;
+@group(0) @binding(1) var<storage, read> ex: array<f32, 4>;
+@group(0) @binding(2) var<uniform> ep: array<vec4<f32>, 3>;
+@group(0) @binding(3) var smooth_sampler: sampler;
+@group(0) @binding(4) var<storage, read> soft: array<f32>;
+@group(0) @binding(5) var<storage, read> grid: array<vec2<f32>>;
+@group(0) @binding(6) var made: texture_storage_2d<rgba16float, write>;
+""" + _LOCAL_GAIN_WGSL + _BLOOM_STORE_WGSL + """
+const THRESHOLD: f32 = 8.0;
+const KNEE: f32 = 0.1;
+
+@compute @workgroup_size(8, 8)
+fn cs_first(@builtin(global_invocation_id) id: vec3<u32>) {
+    let half_size = textureDimensions(made);
+    if (any(id.xy >= half_size)) { return; }
+    let size = ep[1].xy;
+    let inside = size / vec2<f32>(textureDimensions(hdr));
+    let uv = (vec2<f32>(id.xy) + 0.5) / vec2<f32>(half_size);
+    var sum = vec3<f32>(0.0);
+    var weight = 0.0;
+    for (var k = 0u; k < 4u; k = k + 1u) {
+        let step = vec2<f32>(f32(k % 2u), f32(k / 2u)) * 2.0 - 1.0;
+        let at = clamp(uv + step / size, 0.5 / size, 1.0 - 0.5 / size);
+        var c = clamp(textureSampleLevel(hdr, smooth_sampler, at * inside, 0.0).rgb * ex[0],
+                      vec3<f32>(0.0), vec3<f32>(65504.0));
+        c = c * local_gain(c, at);
+        let k1 = 1.0 / (1.0 + dot(c, LUMA));             // one glaring pixel does not flicker
+        sum = sum + c * k1;
+        weight = weight + k1;
+    }
+    let c = min(sum / weight, vec3<f32>(50.0));
+    let bright = max(c.r, max(c.g, c.b));
+    let r = clamp(bright - (THRESHOLD - KNEE), 0.0, 2.0 * KNEE);
+    let over = max(0.25 / KNEE * r * r, bright - THRESHOLD) / max(bright, 0.001);
+    textureStore(made, vec2<i32>(id.xy), stored(c * over));
+}
+"""
+
+BLOOM_WGSL = """
+@group(0) @binding(0) var source: texture_2d<f32>;       // one level larger (down) or smaller (up)
+@group(0) @binding(1) var same: texture_2d<f32>;         // up: this level on the way down
+@group(0) @binding(2) var smooth_sampler: sampler;
+@group(0) @binding(3) var made: texture_storage_2d<rgba16float, write>;
+""" + _BLOOM_STORE_WGSL + """
+const SPREAD: f32 = 0.7;
+
+fn tap(uv: vec2<f32>, texel: vec2<f32>, x: f32, y: f32) -> vec3<f32> {
+    return textureSampleLevel(source, smooth_sampler, uv + vec2<f32>(x, y) * texel, 0.0).rgb;
+}
+
+@compute @workgroup_size(8, 8)
+fn cs_down(@builtin(global_invocation_id) id: vec3<u32>) {
+    let size = textureDimensions(made);
+    if (any(id.xy >= size)) { return; }
+    let uv = (vec2<f32>(id.xy) + 0.5) / vec2<f32>(size);
+    let t = 1.0 / vec2<f32>(textureDimensions(source));
+    let inner = tap(uv, t, -0.5, -0.5) + tap(uv, t, 0.5, -0.5) + tap(uv, t, -0.5, 0.5) + tap(uv, t, 0.5, 0.5);
+    let corners = tap(uv, t, -1.0, -1.0) + tap(uv, t, 1.0, -1.0) + tap(uv, t, -1.0, 1.0) + tap(uv, t, 1.0, 1.0);
+    let sides = tap(uv, t, 0.0, -1.0) + tap(uv, t, -1.0, 0.0) + tap(uv, t, 1.0, 0.0) + tap(uv, t, 0.0, 1.0);
+    let c = inner * 0.125 + corners * 0.03125 + sides * 0.0625 + tap(uv, t, 0.0, 0.0) * 0.125;
+    textureStore(made, vec2<i32>(id.xy), stored(c));
+}
+
+@compute @workgroup_size(8, 8)
+fn cs_up(@builtin(global_invocation_id) id: vec3<u32>) {
+    let size = textureDimensions(made);
+    if (any(id.xy >= size)) { return; }
+    let uv = (vec2<f32>(id.xy) + 0.5) / vec2<f32>(size);
+    let t = 1.0 / vec2<f32>(textureDimensions(source));
+    let corners = tap(uv, t, -1.0, -1.0) + tap(uv, t, 1.0, -1.0) + tap(uv, t, -1.0, 1.0) + tap(uv, t, 1.0, 1.0);
+    let sides = tap(uv, t, 0.0, -1.0) + tap(uv, t, -1.0, 0.0) + tap(uv, t, 1.0, 0.0) + tap(uv, t, 0.0, 1.0);
+    let c = (corners + sides * 2.0 + tap(uv, t, 0.0, 0.0) * 4.0) / 16.0;
+    textureStore(made, vec2<i32>(id.xy), stored(textureLoad(same, vec2<i32>(id.xy), 0).rgb + c * SPREAD));
 }
 """
 
 TONEMAP_WGSL = """
 @group(0) @binding(0) var hdr: texture_2d<f32>;
 @group(0) @binding(1) var<storage, read> ex: array<f32, 4>;
+@group(0) @binding(2) var<uniform> ep: array<vec4<f32>, 3>;
+@group(0) @binding(3) var halo: texture_2d<f32>;
+@group(0) @binding(4) var smooth_sampler: sampler;
+@group(0) @binding(5) var<storage, read> soft: array<f32>;
+@group(0) @binding(6) var<storage, read> grid: array<vec2<f32>>;
+""" + _LOCAL_GAIN_WGSL + """
+const HALO: f32 = 0.7;
 
 struct TOut {
     @builtin(position) clip: vec4<f32>,
@@ -987,18 +1334,424 @@ fn to_srgb(c: vec3<f32>) -> vec3<f32> {
 
 @fragment
 fn fs_tonemap(v: TOut) -> @location(0) vec4<f32> {
-    let c = textureLoad(hdr, vec2<i32>(v.clip.xy), 0).rgb * ex[0];
+    // shaders/common/postFx/hdr/combinePass (main_coconut)
+    let uv = v.clip.xy / ep[1].xy;
+    var c = textureLoad(hdr, vec2<i32>(v.clip.xy), 0).rgb * ex[0];
+    c = c * local_gain(c, uv) + textureSampleLevel(halo, smooth_sampler, uv, 0.0).rgb * HALO;
     return vec4<f32>(to_srgb(clamp(gt7_tonemap(c), vec3<f32>(0.0), vec3<f32>(1.0))), 1.0);
 }
 """
 
 
-def mesh_wgsl(slots: int) -> str:
-    decls = "\n".join(
-        f"@group(1) @binding({2 + i}) var t{i}: texture_2d<f32>;" for i in range(slots))
-    cases = "\n".join(
-        f"        case {i}u: {{ return textureSampleGrad(t{i}, ms, uv, gx, gy); }}" for i in range(slots))
+MIPS_WGSL = """
+struct Step {                    // a level and the one it is made from, in words of the buffer
+    src: u32, src_pitch: u32, src_w: u32, src_h: u32,
+    dst: u32, dst_pitch: u32, dst_w: u32, dst_h: u32,
+    large: u32,                // 1: the source has 2^20 pixels or more
+};
+@group(0) @binding(0) var<storage, read_write> texels: array<u32>;
+@group(0) @binding(1) var<storage, read> straight: array<u32>;
+@group(0) @binding(2) var<uniform> level: Step;
+
+// the bottom row comes first in the preview's textures
+@compute @workgroup_size(64)
+fn cs_flip(@builtin(global_invocation_id) at: vec3<u32>) {
+    if (at.x >= level.src_w || at.y >= level.src_h / 2u) { return; }
+    let a = at.y * level.src_pitch + at.x;
+    let b = (level.src_h - 1u - at.y) * level.src_pitch + at.x;
+    let kept = texels[a];
+    texels[a] = texels[b];
+    texels[b] = kept;
+}
+
+fn bytes(p: u32) -> vec4<u32> {
+    return vec4<u32>(p & 255u, (p >> 8u) & 255u, (p >> 16u) & 255u, p >> 24u);
+}
+fn word(c: vec4<u32>) -> u32 {
+    return c.r | (c.g << 8u) | (c.b << 16u) | (c.a << 24u);
+}
+fn premultiplied(p: u32) -> vec4<u32> {
+    let c = bytes(p);
+    // the same as (t + (t >> 8) + 128) >> 8 for t = colour * alpha, which AMD's Vulkan driver
+    // compiles to twice the result
+    return vec4<u32>((c.rgb * (c.a * 257u) + 32768u) >> vec3<u32>(16u), c.a);
+}
+fn looked_up(a: u32, v: u32) -> u32 {        // the value v of a pixel with the alpha a, not premultiplied
+    let i = a * 256u + v;
+    return (straight[i >> 2u] >> ((i & 3u) * 8u)) & 255u;
+}
+// Qt's scaling of a large picture: the mean of four premultiplied pixels, rounded down
+fn large_level(at: vec2<u32>) -> u32 {
+    let i = level.src + at.y * 2u * level.src_pitch + at.x * 2u;
+    let j = i + level.src_pitch;
+    let m = (premultiplied(texels[i]) + premultiplied(texels[i + 1u])
+             + premultiplied(texels[j]) + premultiplied(texels[j + 1u])) >> vec4<u32>(2u);
+    return word(vec4<u32>(looked_up(m.a, m.r), looked_up(m.a, m.g), looked_up(m.a, m.b), m.a));
+}
+// ... and of any smaller one: 16 bits a channel, blended down and then across. Its weights are
+// 0x8001 and 0x7fff, and four pixels in a row are only premultiplied if one of them is not opaque.
+fn four_opaque(row: u32, x: u32) -> bool {
+    let first = row + (x & ~3u);
+    var all_bits = texels[first];
+    for (var i = 1u; i < min(4u, level.src_w); i++) { all_bits &= texels[first + i]; }
+    return (all_bits >> 24u) == 255u;
+}
+fn wide(p: u32, opaque: bool) -> vec4<u32> {
+    let c = bytes(p) * 257u;
+    if (opaque) { return c; }
+    let t = (c.rgb * c.a) >> vec3<u32>(16u);
+    return vec4<u32>(t + (t >> vec3<u32>(15u)), c.a);
+}
+fn between(a: vec4<u32>, b: vec4<u32>) -> vec4<u32> {
+    return ((a * 0x8001u) >> vec4<u32>(16u)) + ((b * 0x7fffu) >> vec4<u32>(16u));
+}
+fn small_level(at: vec2<u32>) -> u32 {
+    let x0 = min(at.x * 2u, level.src_w - 1u);
+    let x1 = min(at.x * 2u + 1u, level.src_w - 1u);
+    let r0 = level.src + min(at.y * 2u, level.src_h - 1u) * level.src_pitch;
+    let r1 = level.src + min(at.y * 2u + 1u, level.src_h - 1u) * level.src_pitch;
+    let o0 = four_opaque(r0, x0);
+    let o1 = four_opaque(r1, x0);
+    let v = between(between(wide(texels[r0 + x0], o0), wide(texels[r1 + x0], o1)),
+                    between(wide(texels[r0 + x1], o0), wide(texels[r1 + x1], o1)));
+    if (v.a == 0u) { return 0u; }
+    let whole = v.rgb * 510u + v.a;
+    let q = whole / (2u * v.a);
+    // a tie goes to the even number
+    let tie = vec3<u32>(whole == q * (2u * v.a)) & q & vec3<u32>(1u);
+    let half = v.a + 128u;
+    return word(vec4<u32>(min(q - tie, vec3<u32>(255u)), (half - (half >> 8u)) >> 8u));
+}
+@compute @workgroup_size(8, 8)
+fn cs_half(@builtin(global_invocation_id) at: vec3<u32>) {
+    if (at.x >= level.dst_w || at.y >= level.dst_h) { return; }
+    var p: u32;
+    if (level.large != 0u) { p = large_level(at.xy); } else { p = small_level(at.xy); }
+    texels[level.dst + at.y * level.dst_pitch + at.x] = p;
+}
+"""
+
+
+def _between(a: int, b: int) -> int:
+    return (a * 0x8001 >> 16) + (b * 0x7fff >> 16)
+
+
+VALUES_WGSL = """
+struct Step {                    // a level and the one it is made from, in words of the buffer
+    src: u32, src_pitch: u32, src_w: u32, src_h: u32,
+    dst: u32, dst_pitch: u32, dst_w: u32, dst_h: u32,
+    large: u32,                // 1: the source has 2^20 pixels or more
+};
+@group(0) @binding(0) var<storage, read_write> words: array<u32>;
+@group(0) @binding(2) var<uniform> level: Step;
+@group(1) @binding(0) var whole: texture_2d<f32>;
+
+const OPAQUE = __OPAQUE__u;      // what small_level (above) has as the alpha of an opaque picture
+
+fn between(a: vec4<u32>, b: vec4<u32>) -> vec4<u32> {
+    return ((a * 0x8001u) >> vec4<u32>(16u)) + ((b * 0x7fffu) >> vec4<u32>(16u));
+}
+// Four texels, each made of a left and a right one of the row ``a`` and of ``b``, the one above it
+// (which is the first one in MIPS_WGSL, where the picture is upside down)
+fn mean(a_left: vec4<u32>, a_right: vec4<u32>, b_left: vec4<u32>, b_right: vec4<u32>) -> u32 {
+    var c = (a_left + a_right + b_left + b_right) >> vec4<u32>(2u);
+    if (level.large == 0u) {
+        let v = between(between(a_left * 257u, b_left * 257u), between(a_right * 257u, b_right * 257u));
+        let wide = v * 510u + OPAQUE;
+        let q = wide / (2u * OPAQUE);
+        c = min(q - (vec4<u32>(wide == q * (2u * OPAQUE)) & q & vec4<u32>(1u)), vec4<u32>(255u));
+    }
+    return c.x | (c.y << 8u) | (c.z << 16u) | (c.w << 24u);
+}
+// (the lower row, the upper row, the column on the left, on the right) for the word ``at``
+fn from_where(at: vec2<u32>) -> vec4<u32> {
+    let last = vec2<u32>(level.src_w, level.src_h) - 1u;
+    return vec4<u32>(min(at.y * 2u + 1u, last.y), min(at.y * 2u, last.y), at.x * 8u,
+                     select(at.x * 8u + 1u, 0u, last.x == 0u));
+}
+fn put(at: vec2<u32>, four: u32) { words[level.dst + at.y * level.dst_pitch + at.x] = four; }
+
+// the texels x, x + 2, x + 4 and x + 6 of a row
+fn opened(x: u32, y: u32) -> vec4<u32> {
+    let at = min(vec4<u32>(x, x + 2u, x + 4u, x + 6u), vec4<u32>(level.src_w - 1u));
+    let c = vec4<f32>(textureLoad(whole, vec2<u32>(at.x, y), 0).r, textureLoad(whole, vec2<u32>(at.y, y), 0).r,
+                      textureLoad(whole, vec2<u32>(at.z, y), 0).r, textureLoad(whole, vec2<u32>(at.w, y), 0).r);
+    return vec4<u32>(c * 255.0 + 0.5);
+}
+fn kept(x: u32, y: u32) -> vec4<u32> {
+    let i = level.src + y * level.src_pitch + (x >> 2u);
+    let a = words[i] >> ((x & 3u) * 8u);
+    let b = words[i + 1u] >> ((x & 3u) * 8u);
+    return vec4<u32>(a, a >> 16u, b, b >> 16u) & vec4<u32>(255u);
+}
+@compute @workgroup_size(8, 8)
+fn cs_first(@builtin(global_invocation_id) at: vec3<u32>) {
+    if (at.x * 4u >= level.dst_w || at.y >= level.dst_h) { return; }
+    let w = from_where(at.xy);
+    put(at.xy, mean(opened(w.z, w.x), opened(w.w, w.x), opened(w.z, w.y), opened(w.w, w.y)));
+}
+@compute @workgroup_size(8, 8)
+fn cs_next(@builtin(global_invocation_id) at: vec3<u32>) {
+    if (at.x * 4u >= level.dst_w || at.y >= level.dst_h) { return; }
+    let w = from_where(at.xy);
+    put(at.xy, mean(kept(w.z, w.x), kept(w.w, w.x), kept(w.z, w.y), kept(w.w, w.y)));
+}
+""".replace("__OPAQUE__", str(_between(*[_between(65535, 65535)] * 2)))
+
+
+_BLOCKS = """
+struct Picture {
+    src: u32, src_pitch: u32, src_w: u32, src_h: u32,
+    dst: u32, dst_pitch: u32, dst_w: u32, dst_h: u32,
+    grey: u32,                 // 1: the file has one channel
+};
+@group(0) @binding(0) var<storage, read_write> texels: array<u32>;
+@group(0) @binding(2) var<uniform> level: Picture;
+@group(1) @binding(0) var blocks: texture_2d<f32>;
+@group(1) @binding(1) var<uniform> weights: array<vec4<i32>, __WEIGHTS__>;
+
+fn bytes(p: u32) -> vec4<u32> {
+    return vec4<u32>(p & 255u, (p >> 8u) & 255u, (p >> 16u) & 255u, p >> 24u);
+}
+fn word(c: vec4<u32>) -> u32 {
+    return c.r | (c.g << 8u) | (c.b << 16u) | (c.a << 24u);
+}
+fn opened(at: vec2<u32>) -> vec4<u32> {
+    let c = vec4<u32>(textureLoad(blocks, at, 0) * 255.0 + 0.5);
+    if (level.grey != 0u) { return vec4<u32>(c.rrr, 255u); }
+    return c;
+}
+// the bottom row comes first in the preview's textures
+fn put(at: vec2<u32>, c: vec4<u32>) {
+    texels[level.dst + (level.dst_h - 1u - at.y) * level.dst_pitch + at.x] = word(c);
+}
+@compute @workgroup_size(8, 8)
+fn cs_open(@builtin(global_invocation_id) at: vec3<u32>) {
+    if (at.x < level.dst_w && at.y < level.dst_h) { put(at.xy, opened(at.xy)); }
+}
+
+const FACTOR = __FACTOR__u;                 // the file is so many times larger
+const TAPS = 6u * FACTOR;                   // texels of a row (or column) that make one,
+const LEAD = 5u * FACTOR / 2u;              // the first of them so far before it
+const LINES = 13u * FACTOR;                 // rows that 8 rows of the result are made of
+var<workgroup> across: array<u32, 8u * LINES>;
+
+fn weight(line: u32, i: u32) -> i32 {
+    let k = line * TAPS + i;
+    return weights[k >> 2u][k & 3u];
+}
+fn line_of(at: u32, count: u32) -> u32 {    // the weights of a texel: near the edges it has its own
+    if (at < 3u) { return at; }
+    if (at + 3u >= count) { return at + 7u - count; }
+    return 3u;
+}
+fn texel(x: u32, y: u32) -> vec4<i32> {
+__TEXEL__
+}
+fn rounded(sum: vec4<i32>) -> vec4<u32> {
+    return vec4<u32>(clamp(sum >> vec4<u32>(22u), vec4<i32>(0), vec4<i32>(255)));
+}
+@compute @workgroup_size(8, 26)
+fn cs_shrink(@builtin(workgroup_id) tile: vec3<u32>, @builtin(local_invocation_id) me: vec3<u32>) {
+    let size = vec2<u32>(level.dst_w, level.dst_h);
+    let last = vec2<i32>(size * FACTOR) - 1;
+    let first = tile.xy * 8u;
+    let x = first.x + me.x;
+    let column = line_of(x, size.x);
+    for (var part = 0u; part < LINES / 26u; part++) {
+        let row = part * 26u + me.y;
+        let y = u32(clamp(i32(first.y * FACTOR + row) - i32(LEAD), 0, last.y));
+        var sum = vec4<i32>(1 << 21u);
+        for (var i = 0u; i < TAPS; i++) {
+            sum += texel(u32(clamp(i32(x * FACTOR + i) - i32(LEAD), 0, last.x)), y) * weight(column, i);
+        }
+        across[row * 8u + me.x] = word(rounded(sum));
+    }
+    workgroupBarrier();
+    let y = first.y + me.y;
+    if (me.y >= 8u || x >= size.x || y >= size.y) { return; }
+    let line = line_of(y, size.y);
+    var sum = vec4<i32>(1 << 21u);
+    for (var i = 0u; i < TAPS; i++) {
+        sum += vec4<i32>(bytes(across[(me.y * FACTOR + i) * 8u + me.x])) * weight(line, i);
+    }
+    var c = rounded(sum);
+    if (c.a != 0u && c.a != 255u) { c = vec4<u32>(min(c.rgb * 255u / c.a, vec3<u32>(255u)), c.a); }
+    put(vec2<u32>(x, y), c);
+}
+"""
+
+
+def blocks_wgsl(factor: int, halve: bool, weights: int) -> str:
+    if halve:
+        texel = ("    let a = vec2<u32>(x, y) * 2u;\n"
+                 "    return vec4<i32>((opened(a) + opened(a + vec2<u32>(1u, 0u)) + opened(a + vec2<u32>(0u, 1u))\n"
+                 "                      + opened(a + vec2<u32>(1u, 1u)) + 2u) >> vec4<u32>(2u));")
+    else:
+        texel = ("    let c = opened(vec2<u32>(x, y));\n"
+                 "    return vec4<i32>(vec4<u32>((c.rgb * (c.a * 257u) + 32896u) >> vec3<u32>(16u), c.a));")
+    return (_BLOCKS.replace("__FACTOR__", str(factor)).replace("__WEIGHTS__", str(weights))
+            .replace("__TEXEL__", texel))
+
+
+_NUMBERS = """
+@group(0) @binding(0) var<storage, read_write> words: array<u32>;
+const BLOCKS = __BLOCKS__u;             // the most a text can have
+const COUNTS = BLOCKS * 64u;            // numbers in each block, later: in those before it in its row
+const ROWS = COUNTS + BLOCKS;           // the same for each row of 256 blocks
+const FOUND = ROWS + BLOCKS / 256u;     // all numbers of the text (two words), then the numbers
+
+const MINUS = 1u << 26u;                // what stands above a number's 53 bits and 5 for its decimals
+const OTHER = 1u << 27u;                // not a plain number: the first word says where it begins
+const MARK = 1u << 28u;                 // a ~, which goes before every list
+
+fn blocks() -> u32 { return words[0] & 0xffffffu; }
+
+// 0x80 for each of the four characters in word i that is not blank
+fn solid(i: u32) -> u32 {
+    if (i == 0u) { return 0u; }
+    let w = words[i];
+    return (((w & 0x7f7f7f7fu) + 0x5f5f5f5fu) | w) & 0x80808080u;
+}
+fn before(block: u32) -> u32 {
+    if (block == 0u) { return 0u; }
+    return solid(block * 64u - 1u);
+}
+fn first_ones(now: u32, last: u32) -> u32 { return now & ~((now << 8u) | (last >> 24u)); }
+
+@compute @workgroup_size(64)
+fn cs_count(@builtin(global_invocation_id) id: vec3<u32>) {
+    if (id.x >= blocks()) { return; }
+    var last = before(id.x);
+    var n = 0u;
+    for (var i = id.x * 64u; i < id.x * 64u + 64u; i++) {
+        let now = solid(i);
+        n += countOneBits(first_ones(now, last));
+        last = now;
+    }
+    words[COUNTS + id.x] = n;
+}
+@compute @workgroup_size(1)
+fn cs_row(@builtin(global_invocation_id) id: vec3<u32>) {
+    var sum = 0u;
+    for (var i = id.x * 256u; i < min(id.x * 256u + 256u, blocks()); i++) {
+        let n = words[COUNTS + i];
+        words[COUNTS + i] = sum;
+        sum += n;
+    }
+    words[ROWS + id.x] = sum;
+}
+@compute @workgroup_size(1)
+fn cs_all() {
+    var sum = 0u;
+    for (var i = 0u; i < (blocks() + 255u) / 256u; i++) {
+        let n = words[ROWS + i];
+        words[ROWS + i] = sum;
+        sum += n;
+    }
+    words[FOUND] = sum;
+    words[FOUND + 1u] = 0u;
+}
+
+fn character(p: u32) -> u32 { return (words[p >> 2u] >> ((p & 3u) * 8u)) & 255u; }
+
+fn read_number(start: u32, to: u32) {
+    var p = start;
+    var c = character(p);
+    if (c == 126u) {
+        words[to] = 0u;
+        words[to + 1u] = MARK;
+        return;
+    }
+    var above = 0u;
+    if (c == 45u) {
+        above = MINUS;
+        p += 1u;
+        c = character(p);
+    }
+    var low = 0u;                       // the digits as one number of 64 bits
+    var high = 0u;
+    var digits = 0u;                    // without zeros in front
+    var decimals = 0u;
+    var any_digit = false;
+    var point = false;
+    while (p < start + 64u) {
+        let digit = c - 48u;
+        if (digit <= 9u) {
+            let a = (low & 0xffffu) * 10u + digit;
+            let b = (low >> 16u) * 10u + (a >> 16u);
+            low = (a & 0xffffu) | (b << 16u);
+            high = high * 10u + (b >> 16u);
+            any_digit = true;
+            if ((low | high) != 0u) { digits += 1u; }
+            if (point) { decimals += 1u; }
+        } else if (c == 46u && !point) {
+            point = true;
+        } else {
+            break;
+        }
+        p += 1u;
+        c = character(p);
+    }
+    if (c == 101u && any_digit && character(p + 1u) == 45u && character(p + 2u) - 48u <= 9u) {
+        var shift = character(p + 2u) - 48u;            // e-5, e-05: so many decimals more
+        p += 3u;
+        c = character(p);
+        if (c - 48u <= 9u) {
+            shift = shift * 10u + c - 48u;
+            c = character(p + 1u);
+        }
+        decimals += shift;
+        point = true;
+    }
+    if (c > 32u || !any_digit || digits > 18u || high >= (1u << 21u) || decimals > 22u
+            || (point && (words[0] >> 31u) != 0u)) {
+        words[to] = start;
+        words[to + 1u] = OTHER;
+        return;
+    }
+    words[to] = low;
+    words[to + 1u] = high | (decimals << 21u) | above;
+}
+@compute @workgroup_size(64)
+fn cs_read(@builtin(global_invocation_id) id: vec3<u32>) {
+    if (id.x >= blocks()) { return; }
+    var last = before(id.x);
+    var to = FOUND + 2u + 2u * (words[ROWS + (id.x >> 8u)] + words[COUNTS + id.x]);
+    for (var i = id.x * 64u; i < id.x * 64u + 64u; i++) {
+        let now = solid(i);
+        var left = first_ones(now, last);
+        last = now;
+        while (left != 0u) {
+            read_number(i * 4u + (countTrailingZeros(left) >> 3u), to);
+            to += 2u;
+            left &= left - 1u;
+        }
+    }
+}
+"""
+
+
+def numbers_wgsl(blocks: int) -> str:
+    return _NUMBERS.replace("__BLOCKS__", str(blocks))
+
+
+FIRST_MAP = 3
+
+
+def mesh_wgsl(slots: int, array: bool = False) -> str:
+    if array:
+        decls = f"@group(2) @binding(0) var maps: binding_array<texture_2d<f32>, {slots}>;"
+        read = "    return textureSampleGrad(maps[slot], ms, uv, gx, gy);"
+    else:
+        decls = "\n".join(
+            f"@group(1) @binding({FIRST_MAP + i}) var t{i}: texture_2d<f32>;" for i in range(slots))
+        read = "\n".join(
+            ["    switch slot {"]
+            + [f"        case {i}u: {{ return textureSampleGrad(t{i}, ms, uv, gx, gy); }}" for i in range(slots)]
+            + ["        default: { return vec4<f32>(1.0); }", "    }"])
     body = (_MESH.replace("__TEXTURE_DECLS__", decls)
-            .replace("__TEXTURE_CASES__", cases)
+            .replace("__TEXTURE_READ__", read)
+            .replace("__TOP_DOWN__", f"{TOP_DOWN}u")
             .replace("__NO__", f"{NO_SLOT}u"))
     return _COMMON + body + _SKY

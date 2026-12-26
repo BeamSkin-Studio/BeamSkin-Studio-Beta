@@ -202,6 +202,17 @@ def probe(carid: str, path: str) -> list[ModDaeSource]:
     return _sorted(carid, _scan_location(carid, path))
 
 
+def _cache_note(path: str, written: bool) -> None:
+    try:
+        from core.model_preview import disk_cache
+        if written:
+            disk_cache.note_written(os.path.getsize(path))
+        else:
+            disk_cache.note_used(path)
+    except Exception:
+        pass
+
+
 def _cache_path(src: ModDaeSource) -> str:
     if src.member is None:
         return src.mod_path
@@ -214,20 +225,24 @@ def _cache_path(src: ModDaeSource) -> str:
 
 
 def materialize(src: ModDaeSource) -> str:
+    from core.model_preview.vehicle_fs import UNPACK_LOCK
+    with UNPACK_LOCK:
+        return _materialize(src)
+
+
+def _materialize(src: ModDaeSource) -> str:
     dest = _cache_path(src)
     if src.member is None:
         if not os.path.isfile(dest):
             raise ValueError(f"Model file no longer exists: {dest}")
         return dest
     if os.path.isfile(dest) and os.path.getsize(dest) == src.size:
+        _cache_note(dest, written=False)
         return dest
     if not os.path.isfile(src.mod_path):
         raise ValueError(f"Mod archive no longer exists: {src.mod_path}")
     os.makedirs(os.path.dirname(dest), exist_ok=True)
-    with zipfile.ZipFile(src.mod_path) as z, z.open(src.member) as fin, open(dest, "wb") as fout:
-        while True:
-            chunk = fin.read(1 << 20)
-            if not chunk:
-                break
-            fout.write(chunk)
+    from core.model_preview.vehicle_fs import extract_member
+    extract_member(src.mod_path, src.member, dest)
+    _cache_note(dest, written=True)
     return dest

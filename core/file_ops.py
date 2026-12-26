@@ -1,15 +1,21 @@
 
+from __future__ import annotations
+
 import os
 import shutil
+import sys
 import tempfile
 import zipfile
 import getpass
 import re
 import json
 import copy
-import xml.etree.ElementTree as ET
 from typing import Optional
 
+from core.color_dds import copy_texture
+from core.config import is_variant_material, material_match_prefix
+from core.settings import skin_template_dir
+from core.skin_stages import skin_stage_index, uses_second_uv
 from core.colorable_ops import (
     generate_colorable_skin,
     generate_colorable_skin_variant,
@@ -17,28 +23,6 @@ from core.colorable_ops import (
     sanitize_folder_name,
     _apply_skin_reference_regexes,
 )
-
-try:
-    from core.config import is_variant_material, material_match_prefix
-except ImportError as _exc:
-    print(f"[WARNING] config helpers unavailable ({_exc}), using fallback")
-    def is_variant_material(base_carid, variant_suffix, mat_key):
-        return bool(variant_suffix) and mat_key.lower().startswith(
-            f"{variant_suffix.strip().lower()}.skin.")
-    def material_match_prefix(template_name):
-        return (template_name.split(".skin.")[0] + ".skin."
-                if ".skin." in template_name else f"{template_name}.skin.")
-
-_core_is_variant_material = is_variant_material
-
-
-def is_variant_material(base_carid, variant_suffix, mat_key):
-    if _core_is_variant_material(base_carid, variant_suffix, mat_key):
-        return True
-    if not variant_suffix:
-        return False
-    return bool(re.search(rf'\.skin_{re.escape(variant_suffix.strip())}', mat_key, re.IGNORECASE))
-
 
 try:
     from core.settings import get_vehicles_dir
@@ -49,12 +33,12 @@ except ImportError as _exc:
 
 
 _copied_file_cache: dict[str, dict[str, str]] = {}
-_window_material_cache: dict[tuple, dict[str, dict]] = {}
+_window_material_cache: dict[tuple, tuple[dict, dict]] = {}
 _window_material_file_cache: dict[tuple, Optional[dict]] = {}
 
 
-def _copy_dedup(src: str, dest_folder: str, dest_filename: str) -> str:
-    src_key = os.path.normcase(os.path.abspath(src))
+def _copy_dedup(src: str, dest_folder: str, dest_filename: str, color: bool = False) -> str:
+    src_key = os.path.normcase(os.path.abspath(src)), color or dest_filename.endswith(".color.png")
     folder_cache = _copied_file_cache.setdefault(dest_folder, {})
 
     existing_fn = folder_cache.get(src_key)
@@ -65,7 +49,7 @@ def _copy_dedup(src: str, dest_folder: str, dest_filename: str) -> str:
                   f"{existing_fn} (skipped duplicate copy as {dest_filename})")
             return existing_fn
 
-    shutil.copy2(src, os.path.join(dest_folder, dest_filename))
+    copy_texture(src, os.path.join(dest_folder, dest_filename), color)
     folder_cache[src_key] = dest_filename
     return dest_filename
 
@@ -93,6 +77,12 @@ def get_beamng_mods_path():
     except ImportError as _exc:
         print(f"[WARNING] get_beamng_mods_path: {type(_exc).__name__}: {_exc}")
 
+    if sys.platform != "win32":
+        from utils.config_helper import get_beamng_mods_path as system_default
+        default = system_default()
+        print(f"[DEBUG] Using default mods path: {default}")
+        return default
+
     username = getpass.getuser()
     default  = os.path.join(
         "C:\\Users", username, "AppData", "Local",
@@ -117,7 +107,7 @@ def _get_vehicle_roots() -> list:
 def _find_normal_template(base_carid: str) -> str:
     print(f"[DEBUG] _find_normal_template: base_carid={base_carid!r}")
     for root in _get_vehicle_roots():
-        candidate = os.path.join(root, base_carid, "SKINNAME")
+        candidate = skin_template_dir(base_carid, vehicles_dir=root)
         if os.path.isdir(candidate):
             print(f"[DEBUG] _find_normal_template: found {candidate!r}")
             return candidate
@@ -375,13 +365,14 @@ def update_info_json_fields(json_path, config_type, config_name, extra_fields=No
         return False
 
 
-def _generated_skin_part(skin_folder):
+def _generated_skin_parts(skin_folder):
+    parts = {}
     try:
         from core.window_parts import parse_sjson
     except ImportError:
-        return None
+        return parts
     if not os.path.isdir(skin_folder):
-        return None
+        return parts
     for name in sorted(os.listdir(skin_folder)):
         if not name.lower().endswith(".jbeam"):
             continue
@@ -389,40 +380,42 @@ def _generated_skin_part(skin_folder):
             with open(os.path.join(skin_folder, name), "r", encoding="utf-8", errors="replace") as f:
                 data = parse_sjson(f.read())
         except Exception as e:
-            print(f"[DEBUG] _generated_skin_part: {name!r}: {e}")
+            print(f"[DEBUG] _generated_skin_parts: {name!r}: {e}")
             continue
         for part_name, part in (data.items() if isinstance(data, dict) else ()):
-            if (isinstance(part, dict) and (part.get("globalSkin") or part.get("skinName"))
-                    and isinstance(part.get("slotType"), str)):
-                return part_name, part["slotType"]
-    return None
+            if isinstance(part, dict) and (part.get("globalSkin") or part.get("skinName")):
+                slot = part.get("slotType")
+                if isinstance(slot, list) or part.get("skinType") == "paint_design":
+                    slot = "paint_design"
+                if isinstance(slot, str):
+                    parts.setdefault(slot, part_name)
+    return parts
 
 
 def _fix_pc_paint_design(pc_path, base_carid, skin_name, skin_folder=""):
-    expected = f"{base_carid}_skin_{skin_name}"
-    slot = "paint_design"
-    found = _generated_skin_part(skin_folder) if skin_folder else None
-    if found:
-        expected, slot = found
+    parts = (_generated_skin_parts(skin_folder) if skin_folder else {}) or {
+        "paint_design": f"{base_carid}_skin_{skin_name}"}
     try:
         with open(pc_path, "r", encoding="utf-8") as f:
-            content = f.read()
+            content = before = f.read()
 
-        pattern = r'("' + re.escape(slot) + r'"\s*:\s*")[^"]*(")'
-        match = re.search(pattern, content)
-        if not match:
-            print(f"[WARNING]   '{slot}' key not found in {os.path.basename(pc_path)}")
-            return
+        for slot, expected in parts.items():
+            pattern = r'("' + re.escape(slot) + r'"\s*:\s*")[^"]*(")'
+            if re.search(pattern, content):
+                content = re.sub(pattern, rf'\g<1>{expected}\g<2>', content)
+                print(f"[DEBUG]   {slot}: {expected!r}")
+                continue
+            start = re.search(r'"parts"\s*:\s*\{', content) or re.search(r'\{', content)
+            if not start:
+                print(f"[WARNING]   no parts in {os.path.basename(pc_path)}, the skin is not selected")
+                return
+            comma = "" if re.match(r"\s*\}", content[start.end():]) else ","
+            content = f'{content[:start.end()]}\n    "{slot}": "{expected}"{comma}{content[start.end():]}'
+            print(f"[DEBUG]   added {slot}: {expected!r}")
 
-        current = content[match.end(1):match.start(2)]
-        if current == expected:
-            print(f"[DEBUG]   ✓ paint_design already correct: {expected}")
-            return
-
-        content = re.sub(pattern, rf'\g<1>{expected}\g<2>', content)
-        with open(pc_path, "w", encoding="utf-8") as f:
-            f.write(content)
-        print(f"[DEBUG]   ✓ Fixed paint_design: {current!r} -> {expected!r}")
+        if content != before:
+            with open(pc_path, "w", encoding="utf-8") as f:
+                f.write(content)
     except Exception as e:
         print(f"[ERROR] _fix_pc_paint_design: {e}")
 
@@ -453,15 +446,16 @@ def process_skin_config_data(skin_data, base_carid, skin_name, temp_mod_root, te
     try:
         vehicle_root = os.path.join(temp_mod_root, "vehicles", base_carid)
         os.makedirs(vehicle_root, exist_ok=True)
+        file_name = skin_name.replace("/", "_")
 
         if pc_path:
-            dest_pc_path = os.path.join(vehicle_root, f"{skin_name}.pc")
+            dest_pc_path = os.path.join(vehicle_root, f"{file_name}.pc")
             shutil.copy2(pc_path, dest_pc_path)
             print("[DEBUG]   ✓ Copied .pc")
             _fix_pc_paint_design(dest_pc_path, base_carid, skin_name,
                                  skin_folder=os.path.join(vehicle_root, skin_name))
         if jpg_path:
-            shutil.copy2(jpg_path, os.path.join(vehicle_root, f"{skin_name}.jpg"))
+            shutil.copy2(jpg_path, os.path.join(vehicle_root, f"{file_name}.jpg"))
             print("[DEBUG]   ✓ Copied .jpg")
 
         vehicle_template_root = os.path.dirname(template_path)
@@ -471,8 +465,8 @@ def process_skin_config_data(skin_data, base_carid, skin_name, temp_mod_root, te
             if os.path.exists(p):
                 source_info = p; break
         if not source_info:
-            for fn in os.listdir(vehicle_template_root):
-                if fn.startswith("info") and fn.endswith(".json"):
+            for fn in sorted(os.listdir(vehicle_template_root), key=str.lower):
+                if fn.lower().startswith("info") and fn.lower().endswith(".json"):
                     source_info = os.path.join(vehicle_template_root, fn); break
 
         print(f"[DEBUG] process_skin_config_data: vehicle_template_root={vehicle_template_root!r} "
@@ -482,7 +476,7 @@ def process_skin_config_data(skin_data, base_carid, skin_name, temp_mod_root, te
             print(f"[ERROR] No info.json template in {vehicle_template_root}")
             return False
 
-        dest_info = os.path.join(vehicle_root, f"info_{skin_name}.json")
+        dest_info = os.path.join(vehicle_root, f"info_{file_name}.json")
         shutil.copy2(source_info, dest_info)
         update_info_json_fields(dest_info, config_type, config_name, cd.get("info_data"))
         print("[DEBUG] ===== Config data complete =====")
@@ -495,9 +489,10 @@ def process_skin_config_data(skin_data, base_carid, skin_name, temp_mod_root, te
         return False
 
 
-def stage0_is_vehicle_surface(stages) -> bool:
+def stage0_is_vehicle_surface(stages, skin_folder: str = "") -> bool:
     return (isinstance(stages, list) and len(stages) >= 2 and isinstance(stages[1], dict)
-            and isinstance(stages[1].get("opacityMap"), str) and bool(stages[1]["opacityMap"].strip()))
+            and isinstance(stages[1].get("opacityMap"), str) and bool(stages[1]["opacityMap"].strip())
+            and skin_stage_index(stages, skin_folder) != 0)
 
 
 def process_material_properties(skin_data, base_carid, skin_id, dest_skin_folder):
@@ -552,7 +547,8 @@ def process_material_properties(skin_data, base_carid, skin_id, dest_skin_folder
                         continue
                     if idx >= len(mat_data[actual]["Stages"]):
                         continue
-                    if idx == 0 and stage0_is_vehicle_surface(mat_data[actual]["Stages"]):
+                    if idx == 0 and stage0_is_vehicle_surface(
+                            mat_data[actual]["Stages"], os.path.basename(dest_skin_folder)):
                         if props:
                             print(f"[DEBUG]   {actual}.Stages[0]: vehicle surface kept, "
                                   f"ignored saved {sorted(props)}")
@@ -649,24 +645,18 @@ def process_json_files(folder_path, vehicle_id, skin_folder_name, dds_filename, 
             print(f"[DEBUG] process_json_files: processing {file_path!r}")
             try:
                 with open(file_path, "r", encoding="utf-8") as f:
-                    data = json.load(f)
+                    data = json.loads(re.sub(r",(\s*[}\]])", r"\1", f.read()))
 
                 for mat_key, mat_data in data.items():
                     if not isinstance(mat_data, dict):
                         continue
                     stages = mat_data.get("Stages", [])
-                    if len(stages) > 1 and isinstance(stages[1], dict):
-                        stage2 = stages[1]
-                        if "baseColorMap" in stage2:
-                            old = stage2["baseColorMap"]
-                            if "SKINNAME" in old.upper():
-                                new = re.sub(r'/SKINNAME/', f"/{skin_folder_name}/", old, flags=re.IGNORECASE)
-                                new = re.sub(r'_skin_SKINNAME(\.\w+)', f"_skin_{dds_identifier}\\1", new, flags=re.IGNORECASE)
-                                new = re.sub(r'(?<![a-zA-Z0-9])carid', vehicle_id, new, flags=re.IGNORECASE)
-                            else:
-                                new = f"vehicles/{vehicle_id}/{skin_folder_name}/{dds_filename}"
-                            stage2["baseColorMap"] = new
-                            print(f"[DEBUG] Stage 2 baseColorMap [{mat_key}]: {old} → {new}")
+                    index = skin_stage_index(stages)
+                    if index < len(stages) and "baseColorMap" in stages[index]:
+                        old = stages[index]["baseColorMap"]
+                        new = f"vehicles/{vehicle_id}/{skin_folder_name}/{dds_filename}"
+                        stages[index]["baseColorMap"] = new
+                        print(f"[DEBUG] Stage {index} baseColorMap [{mat_key}]: {old} → {new}")
 
                 content = json.dumps(data, indent=2)
             except json.JSONDecodeError as e:
@@ -698,11 +688,10 @@ def process_json_files_variant_dds(
     car_folder   = car_skin_folder_name or skin_folder_name
     car_dds_path = f"vehicles/{vehicle_id}/{car_folder}/{car_dds_filename}"
     var_dds_path = f"vehicles/{vehicle_id}/{skin_folder_name}/{var_dds_filename}"
-    var_prefix   = f"{variant_suffix}.skin."
 
     print(f"[DEBUG] process_json_files_variant_dds: folder_path={folder_path!r} "
           f"vehicle_id={vehicle_id!r} skin_folder_name={skin_folder_name!r} "
-          f"car_dds_path={car_dds_path!r} var_dds_path={var_dds_path!r} var_prefix={var_prefix!r}")
+          f"car_dds_path={car_dds_path!r} var_dds_path={var_dds_path!r}")
 
     for root_dir, _, files in os.walk(folder_path):
         for file in files:
@@ -785,8 +774,8 @@ def _generate_variant_dds_skin(
     car_fn = f"{base_carid}_skin_{dds_identifier}.dds"
     var_fn = f"{variant_suffix}_skin_{dds_identifier}.dds"
 
-    car_fn = _copy_dedup(dds_path_1, dest_skin_folder, car_fn)
-    var_fn = _copy_dedup(dds_path_2, dest_skin_folder, var_fn)
+    car_fn = _copy_dedup(dds_path_1, dest_skin_folder, car_fn, color=True)
+    var_fn = _copy_dedup(dds_path_2, dest_skin_folder, var_fn, color=True)
     print(f"[DEBUG] Copied car-body DDS  : {car_fn}")
     print(f"[DEBUG] Copied variant-body DDS: {var_fn}")
 
@@ -819,6 +808,8 @@ _CUSTOM_LAYER_KEY_ORDER = [
     "roughnessFactor",
     "roughnessMapUseUV",
     "emissiveFactor",
+    "emissiveIntensityNits",
+    "emissiveIgnoreExposure",
     "emissiveMapUseUV",
     "instanceDiffuse",
     "instanceEmissive",
@@ -840,9 +831,8 @@ def _existing_stage_count(mat_data: dict) -> int:
     count = 0
     for mat_val in mat_data.values():
         if isinstance(mat_val, dict):
-            stages = mat_val.get("Stages", [])
-            if isinstance(stages, list):
-                count = max(count, len(stages))
+            if isinstance(mat_val.get("Stages", []), list):
+                count = max(count, _active_stage_count(mat_val))
     print(f"[DEBUG] _existing_stage_count: -> {count}")
     return count
 
@@ -877,7 +867,9 @@ def get_max_window_custom_layers(
     base_carid: str,
     material_name: Optional[str] = None,
 ) -> int:
-    materials = _load_window_materials(base_carid)
+    materials, others = _load_glass_materials(base_carid)
+    if material_name:
+        materials = {**others, **materials}
     if not materials:
         return 0
 
@@ -943,7 +935,7 @@ def _copy_layer_textures(layer: dict, layer_idx: int, base_carid: str,
             print(f"[WARNING] custom layer {layer_idx}: missing base texture")
             return None, None, is_colorable
         dds_fn = f"{prefix}.dds"
-        dds_fn = _copy_dedup(dds_src, dest_skin_folder, dds_fn)
+        dds_fn = _copy_dedup(dds_src, dest_skin_folder, dds_fn, color=True)
         ref_body = _dest_ref(dds_fn)
         print(f"[DEBUG] _copy_layer_textures: dds ref_body={ref_body}")
 
@@ -952,7 +944,7 @@ def _copy_layer_textures(layer: dict, layer_idx: int, base_carid: str,
             dds_src_2 = layer.get("dds_path_2", "")
             if dds_src_2:
                 dds_fn_2 = f"{prefix}_{variant_suffix}.dds"
-                dds_fn_2 = _copy_dedup(dds_src_2, dest_skin_folder, dds_fn_2)
+                dds_fn_2 = _copy_dedup(dds_src_2, dest_skin_folder, dds_fn_2, color=True)
                 ref_variant = _dest_ref(dds_fn_2)
                 print(f"[DEBUG] _copy_layer_textures: dds ref_variant={ref_variant}")
         return ref_body, ref_variant, is_colorable
@@ -1075,8 +1067,8 @@ def _copy_layer_emissive(layer: dict, layer_idx: int, base_carid: str,
         print("[DEBUG] _copy_layer_emissive: no emissive_dds_path, returning (None, None)")
         return None, None
 
-    em_fn = f"{prefix}_emissive.dds"
-    em_fn = _copy_dedup(em_src, dest_skin_folder, em_fn)
+    em_fn = _glow_file_name(f"{prefix}_emissive", em_src)
+    em_fn = _copy_dedup(em_src, dest_skin_folder, em_fn, color=True)
     ref_body = _dest_ref(em_fn)
     print(f"[DEBUG] _copy_layer_emissive: ref_body={ref_body}")
 
@@ -1084,8 +1076,8 @@ def _copy_layer_emissive(layer: dict, layer_idx: int, base_carid: str,
     if variant_suffix:
         em_src_2 = layer.get("emissive_dds_path_2", "")
         if em_src_2:
-            em_fn_2 = f"{prefix}_{variant_suffix}_emissive.dds"
-            em_fn_2 = _copy_dedup(em_src_2, dest_skin_folder, em_fn_2)
+            em_fn_2 = _glow_file_name(f"{prefix}_{variant_suffix}_emissive", em_src_2)
+            em_fn_2 = _copy_dedup(em_src_2, dest_skin_folder, em_fn_2, color=True)
             ref_variant = _dest_ref(em_fn_2)
             print(f"[DEBUG] _copy_layer_emissive: ref_variant={ref_variant}")
     return ref_body, ref_variant
@@ -1212,122 +1204,6 @@ def _installed_vehicle_mod_roots(mods_folder: str, base_carid: str) -> list[str]
     return roots
 
 
-def _dae_material_bindings(vfs, vpath: str) -> dict[str, set[str]]:
-    try:
-        root = ET.fromstring(vfs.read(vpath))
-    except (OSError, KeyError, ET.ParseError) as exc:
-        print(f"[WARNING] _load_window_materials: could not read DAE {vpath!r}: {exc}")
-        return {}
-
-    def tag_name(element) -> str:
-        return element.tag.rsplit("}", 1)[-1].casefold()
-
-    materials: dict[str, str] = {}
-    library_nodes: dict[str, object] = {}
-    for element in root.iter():
-        kind = tag_name(element)
-        if kind == "material":
-            material_id = element.get("id")
-            material_name = element.get("name") or material_id
-            if material_id and material_name:
-                materials[material_id] = material_name
-        elif kind == "node" and element.get("id"):
-            library_nodes[element.get("id")] = element
-
-    bindings: dict[str, set[str]] = {}
-
-    def visit(node, parents: tuple[str, ...], visited: frozenset[str], depth: int) -> None:
-        if depth > 64:
-            return
-        node_name = node.get("name") or node.get("id") or ""
-        names = parents + ((node_name,) if node_name else ())
-        for child in node:
-            kind = tag_name(child)
-            if kind == "instance_geometry":
-                for element in child.iter():
-                    if tag_name(element) != "instance_material":
-                        continue
-                    target = (element.get("target") or "").lstrip("#")
-                    material_name = materials.get(target, target)
-                    if material_name:
-                        bindings.setdefault(material_name.casefold(), set()).update(names)
-            elif kind == "node":
-                visit(child, names, visited, depth + 1)
-            elif kind == "instance_node":
-                target = (child.get("url") or "").lstrip("#")
-                if target and target not in visited and target in library_nodes:
-                    visit(
-                        library_nodes[target], names, visited | {target}, depth + 1
-                    )
-
-    for element in root.iter():
-        if tag_name(element) == "visual_scene":
-            for child in element:
-                if tag_name(child) == "node":
-                    visit(child, (), frozenset(), 0)
-
-    return bindings
-
-
-def _has_window_signal(text: str) -> bool:
-    spaced = re.sub(r"([a-z0-9])([A-Z])", r"\1 \2", text)
-    lowered = spaced.casefold()
-    return bool(
-        re.search(r"(?<![a-z0-9])(?:glass|window|windows)(?![a-z0-9])", lowered)
-        or "windshield" in lowered
-        or "windscreen" in lowered
-    )
-
-
-def _is_window_material(
-    material_name: str, definition: dict, mesh_names=()
-) -> bool:
-    if not isinstance(definition.get("Stages"), list) or not definition["Stages"]:
-        return False
-
-    name = material_name.casefold()
-    tags = " ".join(
-        str(definition.get(key, ""))
-        for key in ("materialTag0", "materialTag1")
-    ).casefold()
-    raw_mesh_names = [str(mesh_name) for mesh_name in mesh_names]
-    has_material_signal = _has_window_signal(" ".join((material_name, tags)))
-    window_mesh_names = [
-        mesh_name.casefold()
-        for mesh_name in raw_mesh_names
-        if _has_window_signal(mesh_name)
-    ]
-    if not has_material_signal and not window_mesh_names:
-        return False
-
-    excluded_tokens = (
-        ".skin", "damage", "dmg", "interior", "_int", "headlight",
-        "taillight", "lightglass", "lights_glass", "highbeam", "lowbeam", "foglight",
-        "mirror", "signal", "turn", "marker", "invisible", "crack",
-        "beacon", "gps", "_on", "on_intense", "sealedbeam", "halogen",
-        "lightpod", "off_road_lights", "offroad_lights",
-    )
-    text_to_check = " ".join((name, tags))
-    if any(token in text_to_check for token in excluded_tokens):
-        return False
-    if not has_material_signal and all(
-        any(token in mesh_name for token in excluded_tokens)
-        for mesh_name in window_mesh_names
-    ):
-        return False
-
-    if not has_material_signal:
-        transparent = bool(definition.get("translucent"))
-        transparent = transparent or any(
-            isinstance(stage, dict)
-            and any(key in stage for key in ("opacityMap", "opacityFactor"))
-            for stage in definition["Stages"]
-        )
-        if not transparent:
-            return False
-    return True
-
-
 def _create_vehicle_vfs(base_carid: str):
     from core.model_preview.variants import added_mod_roots, default_roots
     from core.model_preview.vehicle_fs import VehicleFS
@@ -1360,43 +1236,62 @@ def _create_vehicle_vfs(base_carid: str):
     return VehicleFS(roots)
 
 
+def _read_material_file(raw: bytes) -> Optional[dict]:
+    text = raw.decode("utf-8-sig", errors="replace")
+    try:
+        data = json.loads(re.sub(r",(\s*[}\]])", r"\1", text))
+    except ValueError:
+        from core.model_preview.jbeam_reader import parse_loose_json
+        data = parse_loose_json(text)
+    return data if isinstance(data, dict) else None
+
+
 def _load_window_materials(base_carid: str) -> dict[str, dict]:
+    return _load_glass_materials(base_carid)[0]
+
+
+def _load_glass_materials(base_carid: str) -> tuple[dict[str, dict], dict[str, dict]]:
+    from core.window_targets import (
+        _names_window, breaking_window_materials, is_translucent, is_window_material,
+        shape_meshes, vehicle_shapes,
+    )
+
     try:
         vfs = _create_vehicle_vfs(base_carid)
     except (ImportError, OSError, ValueError) as exc:
         print(f"[WARNING] _load_window_materials: vehicle sources unavailable: {exc}")
-        return {}
+        return {}, {}
     try:
-        dae_paths = []
-        for prefix in (
-            f"vehicles/{base_carid}/",
-            f"vehicles/common/{base_carid}/",
-        ):
-            dae_paths.extend(vfs.files(prefix, ".dae"))
-        dae_paths = list(dict.fromkeys(dae_paths))
-        material_paths = vfs.files("vehicles/", ".materials.json")
+        dae_paths = vehicle_shapes(vfs, base_carid)
+        jbeam_paths = vfs.files(f"vehicles/{base_carid}/", ".jbeam")
+        material_paths = [
+            path for path in vfs.files("vehicles/", "materials.json")
+            if path.casefold().endswith(("/materials.json", ".materials.json"))
+        ]
         cache_key = (
             base_carid.casefold(),
             tuple(
                 os.path.normcase(os.path.abspath(root))
                 for root in vfs.roots
             ),
-            tuple(
-                (path.casefold(), vfs.stamp(path))
-                for path in dae_paths + material_paths
-            ),
+            tuple(vfs.stamps(dae_paths + material_paths + jbeam_paths)),
         )
         if cache_key in _window_material_cache:
             return _window_material_cache[cache_key]
 
-        candidates: dict[str, set[str]] = {}
+        candidates: dict[str, set[tuple]] = {}
         parsed_daes = 0
         for vpath in dae_paths:
-            bindings = _dae_material_bindings(vfs, vpath)
-            if bindings:
-                parsed_daes += 1
-                for name, mesh_names in bindings.items():
-                    candidates.setdefault(name, set()).update(mesh_names)
+            meshes = shape_meshes(vfs, vpath)
+            parsed_daes += bool(meshes)
+            for mesh in meshes:
+                candidates.setdefault(mesh["material"].casefold(), set()).add(
+                    (mesh["node_name"], mesh["parents"])
+                )
+        breaking = breaking_window_materials(
+            (vfs.read(path).decode("utf-8-sig", errors="replace") for path in jbeam_paths),
+            base_carid,
+        )
 
         roots_by_priority = {
             os.path.normcase(os.path.abspath(root)): index
@@ -1423,6 +1318,7 @@ def _load_window_materials(base_carid: str) -> dict[str, dict]:
             return root_rank, scope_rank, low
 
         definitions: dict[str, dict] = {}
+        others: dict[str, dict] = {}
         source_priority: dict[str, tuple[int, int, str]] = {}
         fallback_to_scoped_names = not dae_paths or parsed_daes == 0
         for vpath in sorted(material_paths, key=material_file_priority):
@@ -1436,18 +1332,13 @@ def _load_window_materials(base_carid: str) -> dict[str, dict]:
                 data = _window_material_file_cache[file_cache_key]
             else:
                 try:
-                    raw = vfs.read(vpath)
-                    data = json.loads(re.sub(
-                        rb",(\s*[}\]])", rb"\1", raw
-                    ).decode("utf-8-sig", errors="replace"))
-                except (OSError, KeyError, ValueError, json.JSONDecodeError) as exc:
+                    data = _read_material_file(vfs.read(vpath))
+                except (OSError, KeyError, ValueError, IndexError, TypeError) as exc:
                     print(f"[WARNING] _load_window_materials: could not read {vpath!r}: {exc}")
                     data = None
                 if len(_window_material_file_cache) >= 512:
                     _window_material_file_cache.clear()
-                _window_material_file_cache[file_cache_key] = (
-                    data if isinstance(data, dict) else None
-                )
+                _window_material_file_cache[file_cache_key] = data
             if not isinstance(data, dict):
                 continue
             priority = material_file_priority(vpath)
@@ -1469,20 +1360,20 @@ def _load_window_materials(base_carid: str) -> dict[str, dict]:
                         for alias in aliases
                     )
                 }
-                mesh_names = {
-                    hint for candidate in matched_names
-                    for hint in candidates[candidate]
-                }
-                window_match = bool(matched_names) and any(
-                    _is_window_material(alias, definition, mesh_names)
+                if matched_names:
+                    meshes = set().union(*(candidates[name] for name in matched_names))
+                elif fallback_to_scoped_names and in_fallback_scope:
+                    meshes = set()
+                else:
+                    continue
+                window_match = any(
+                    is_window_material(alias, definition, meshes, base_carid, alias in breaking)
                     for alias in aliases
                 )
-                if not matched_names and fallback_to_scoped_names and in_fallback_scope:
-                    window_match = any(
-                        _is_window_material(alias, definition)
-                        for alias in aliases
-                    )
-                if not window_match:
+                if not window_match and not (
+                    isinstance(definition.get("Stages"), list) and definition["Stages"]
+                    and (is_translucent(definition) or any(map(_names_window, aliases)))
+                ):
                     continue
 
                 source_name = definition.get("mapTo") or definition.get("name") or key
@@ -1490,22 +1381,32 @@ def _load_window_materials(base_carid: str) -> dict[str, dict]:
                     continue
                 source_key = source_name.casefold()
                 if priority >= source_priority.get(source_key, (-1, -1, "")):
-                    definitions[source_name] = definition
+                    definitions.pop(source_name, None)
+                    others.pop(source_name, None)
+                    (definitions if window_match else others)[source_name] = definition
                     source_priority[source_key] = priority
 
         if len(_window_material_cache) >= 32:
             _window_material_cache.clear()
-        _window_material_cache[cache_key] = definitions
+        _window_material_cache[cache_key] = definitions, others
     finally:
         vfs.close()
 
     print(f"[DEBUG] _load_window_materials: found {len(definitions)} window material(s) for {base_carid!r}")
-    return definitions
+    return definitions, others
+
+
+def _skin_material_ending(mat_data: dict) -> str:
+    for key in mat_data:
+        match = re.fullmatch(r".+\.(skin\w*)\.[^.]+", key)
+        if match:
+            return match.group(1)
+    return "skin"
 
 
 def _window_skin_material(source_name: str, source_definition: dict,
-                          skin_id: str) -> tuple[str, dict]:
-    material_name = f"{source_name}.skin.{skin_id}"
+                          skin_id: str, ending: str = "skin") -> tuple[str, dict]:
+    material_name = f"{source_name}.{ending}.{skin_id}"
     definition = copy.deepcopy(source_definition)
     definition["name"] = material_name
     definition["mapTo"] = material_name
@@ -1599,13 +1500,7 @@ def _build_layer_stage(layer: dict, base_color_ref, opacity_ref, emissive_ref,
         stage["detailScale"] = scale
 
     if layer.get("glowing") and emissive_ref:
-        stage["emissiveMap"]      = emissive_ref
-        stage["emissiveMapUseUV"] = 1
-        stage["emissiveFactor"]   = layer.get(
-            "emissive_factor", [10.000001, 10.000001, 10.000001]
-        )
-        stage["instanceDiffuse"]  = True
-        stage["instanceEmissive"] = True
+        stage.update(glow_stage_fields(layer, emissive_ref, use_secondary_uv))
 
     ordered = {k: stage[k] for k in _CUSTOM_LAYER_KEY_ORDER if k in stage}
     ordered.update({k: v for k, v in stage.items() if k not in ordered})
@@ -1613,25 +1508,15 @@ def _build_layer_stage(layer: dict, base_color_ref, opacity_ref, emissive_ref,
     return ordered
 
 
-def _skin_uv_set(stages) -> int | None:
-    if not isinstance(stages, list) or len(stages) < 2 or not isinstance(stages[1], dict):
-        return None
-    for key in ("diffuseMapUseUV", "baseColorMapUseUV"):
-        try:
-            if int(stages[1].get(key) or 0) == 1:
-                return 1
-        except (TypeError, ValueError):
-            continue
-    return None
+def _skin_uv_set(stage) -> int | None:
+    return 1 if uses_second_uv(stage) else None
 
 
-def _skin_paint_mask(stages) -> dict | None:
-    if not isinstance(stages, list) or len(stages) < 2 or not isinstance(stages[1], dict):
-        return None
-    mask = stages[1].get("opacityMap")
+def _skin_paint_mask(stage) -> dict | None:
+    mask = stage.get("opacityMap") if isinstance(stage, dict) else None
     if not isinstance(mask, str) or not mask.strip():
         return None
-    return {"map": mask, "use_uv": stages[1].get("opacityMapUseUV")}
+    return {"map": mask, "use_uv": stage.get("opacityMapUseUV")}
 
 
 def _mask_layer_to_paint(stage: dict, paint_mask: dict | None, mat_key: str, idx: int) -> None:
@@ -1663,6 +1548,8 @@ def _inject_custom_layers(
     window_target_materials=None,
     window_material_overrides=None,
     window_inside_materials=None,
+    skin_id="",
+    all_window_materials=None,
 ):
     layers = skin_data.get("custom_layers") or []
     if not layers:
@@ -1679,6 +1566,7 @@ def _inject_custom_layers(
                 opacity_map_path=original.get("inside_opacity_map_path", ""),
                 glass_inside_mode="inside",
                 _glass_inside=True,
+                glowing=False,
             )
             for stale in ("dds_path_2", "opacity_map_path_2"):
                 inside_layer.pop(stale, None)
@@ -1694,9 +1582,8 @@ def _inject_custom_layers(
                     inside_layer.pop(stale, None)
             layers.append(inside_layer)
 
-    skin_id = sanitize_skin_id(skin_data.get("name", ""))
+    skin_id = skin_id or sanitize_skin_id(skin_data.get("name", ""))
     is_variant = bool(variant_suffix)
-    var_prefix = f"{variant_suffix}.skin."
     window_layer_indexes = [
         idx for idx, layer in enumerate(layers)
         if layer.get("apply_to_glass")
@@ -1843,11 +1730,13 @@ def _inject_custom_layers(
             body_key = "variant" if use_variant else "body"
             label     = "variant body" if use_variant else "body"
 
-            room = max(0, MAX_TOTAL_LAYERS - len(stages))
             body_layer_indexes = [
                 idx for idx, layer in enumerate(layers)
                 if not layer.get("apply_to_glass")
             ]
+            if body_layer_indexes:
+                del stages[max(1, _active_stage_count(mat_val)):]
+            room = max(0, MAX_TOTAL_LAYERS - len(stages))
             layers_to_apply = body_layer_indexes[:room]
             if room < len(body_layer_indexes):
                 print(f"[WARNING] _inject_custom_layers: '{mat_key}' only has room for "
@@ -1855,7 +1744,10 @@ def _inject_custom_layers(
                       f"{len(body_layer_indexes) - room} body layer(s) skipped")
 
             material_modified = False
-            paint_mask = _skin_paint_mask(stages)
+            skin_index = skin_stage_index(stages, skin_folder)
+            skin_stage = stages[skin_index]
+            paint_mask = _skin_paint_mask(skin_stage)
+            place = 1 if skin_index == 0 else len(stages)
             for idx in layers_to_apply:
                 layer = layers[idx]
                 refs = per_layer_refs[idx] if idx < len(per_layer_refs) else None
@@ -1869,13 +1761,14 @@ def _inject_custom_layers(
                                             opacity_detail_ref, roughness_detail_ref,
                                             metallic_detail_ref,
                                             detail_scale_key="detail_scale_2" if use_variant else "detail_scale",
-                                            skin_uv_set=_skin_uv_set(stages))
+                                            skin_uv_set=_skin_uv_set(skin_stage))
                 _mask_layer_to_paint(stage, paint_mask, mat_key, idx)
-                stages.append(stage)
+                stages.insert(place, stage)
+                place += 1
                 modified = True
                 material_modified = True
                 print(f"[DEBUG]   ✓ custom layer {idx} ({label}) appended to "
-                      f"'{mat_key}' Stage[{len(stages)-1}]")
+                      f"'{mat_key}' Stage[{place - 1}]")
 
             if material_modified:
                 mat_val["Stages"]       = stages
@@ -1883,6 +1776,7 @@ def _inject_custom_layers(
 
         if window_layer_indexes and not window_materials_added:
             inside_names = set(window_inside_materials.values())
+            ending = _skin_material_ending(mat_data)
 
             def _uses_material(layer, source_name):
                 key = layer.get("glass_target")
@@ -1890,6 +1784,8 @@ def _inject_custom_layers(
                     return window_inside_materials.get(key) == source_name
                 if source_name in inside_names:
                     return False
+                if not key and all_window_materials:
+                    return source_name in all_window_materials
                 return not key or window_target_materials.get(key) == source_name
 
             for source_name, source_definition in window_materials.items():
@@ -1899,11 +1795,11 @@ def _inject_custom_layers(
                 ]
                 if not material_layer_indexes:
                     continue
-                material_name = f"{source_name}.skin.{skin_id}"
+                material_name = f"{source_name}.{ending}.{skin_id}"
                 material = mat_data.get(material_name)
                 if not isinstance(material, dict):
                     material_name, material = _window_skin_material(
-                        source_name, source_definition, skin_id
+                        source_name, source_definition, skin_id, ending
                     )
                 stages = material.get("Stages")
                 if not isinstance(stages, list) or not stages:
@@ -1927,16 +1823,14 @@ def _inject_custom_layers(
                             f"Window material '{material_name}' has no free paint stage "
                             f"(limit {MAX_TOTAL_LAYERS})."
                         )
-                    ref_group = "variant" if is_variant else "body"
                     (base_ref, opacity_ref, emissive_ref, roughness_ref, metallic_ref, normal_ref,
-                     opacity_detail_ref, roughness_detail_ref, metallic_detail_ref) = refs[ref_group]
+                     opacity_detail_ref, roughness_detail_ref, metallic_detail_ref) = refs["body"]
                     window_layer = dict(layers[idx])
                     window_layer["diffuse_map_use_uv"] = False
                     stage = _build_layer_stage(
                         window_layer, base_ref, opacity_ref, emissive_ref,
                         roughness_ref, metallic_ref, normal_ref,
                         opacity_detail_ref, roughness_detail_ref, metallic_detail_ref,
-                        detail_scale_key="detail_scale_2" if is_variant else "detail_scale",
                     )
                     stage = {key: value for key, value in stage.items()
                              if not key.endswith("UseUV")}
@@ -1984,47 +1878,64 @@ def _inject_custom_layers(
     return True
 
 
-_GLOW_KEYS = {
-    "emissiveFactor",
-    "emissiveMap",
-    "emissiveMapUseUV",
-    "instanceDiffuse",
-    "instanceEmissive",
-    "metallicFactor",
-    "metallicMapUseUV",
-    "roughnessMapUseUV",
-}
+_GLOW_KEYS = ("emissive", "emissiveFactor", "emissiveMap", "emissiveMapUseUV", "emissiveIntensityNits",
+              "emissiveIgnoreExposure", "instanceEmissive")
+
+DEFAULT_GLOW_STRENGTH = 10
+GLOW_NITS_PER_STRENGTH = 1000
+GLOW_FILE_TYPES = (".dds", ".png")
 
 
-def apply_emissive_glow(skin_data, base_carid, skin_folder, dest_skin_folder):
-    emissive_src = skin_data.get("emissive_dds_path", "")
-    print(f"[DEBUG] apply_emissive_glow: base_carid={base_carid!r} skin_folder={skin_folder!r} "
-          f"emissive_src={emissive_src!r}")
-    if not emissive_src:
-        print("[DEBUG] apply_emissive_glow: no emissive_dds_path, skipping")
-        return True
-    if not os.path.exists(emissive_src):
-        print(f"[WARNING] apply_emissive_glow: source not found: {emissive_src}")
-        return False
-
-    emissive_filename = _copy_dedup(
-        emissive_src, dest_skin_folder, os.path.basename(emissive_src)
-    )
-    print(f"[DEBUG] Copied emissive DDS: {emissive_src} → "
-          f"{os.path.join(dest_skin_folder, emissive_filename)}")
-
-    emissive_ref = f"vehicles/{base_carid}/{skin_folder}/{emissive_filename}"
-
-    glow_block = {
-        "emissiveFactor":    [10.000001, 10.000001, 10.000001],
-        "emissiveMap":       emissive_ref,
-        "emissiveMapUseUV":  1,
-        "instanceDiffuse":   True,
-        "instanceEmissive":  True,
-        "metallicFactor":    1,
-        "metallicMapUseUV":  1,
-        "roughnessMapUseUV": 1,
+def glow_stage_fields(settings: dict, emissive_ref, use_second_uv: bool) -> dict:
+    try:
+        strength = max(0.0, float(settings.get("glow_strength", DEFAULT_GLOW_STRENGTH)))
+    except (TypeError, ValueError):
+        strength = float(DEFAULT_GLOW_STRENGTH)
+    steady = bool(settings.get("glow_steady", True))
+    fields = {
+        "emissiveFactor":        [1, 1, 1],
+        "emissiveIntensityNits": _norm_factor(strength if steady else strength * GLOW_NITS_PER_STRENGTH),
+        "emissiveMap":           emissive_ref,
     }
+    if steady:
+        fields["emissiveIgnoreExposure"] = True
+    if use_second_uv:
+        fields["emissiveMapUseUV"] = 1
+    if settings.get("glow_paint_color", True):
+        fields["instanceEmissive"] = True
+    return fields
+
+
+def _glow_file_name(stem: str, source: str) -> str:
+    return stem + (".color.png" if source.lower().endswith(".png") else ".dds")
+
+
+def make_see_through(material: dict) -> None:
+    material["translucent"]        = True
+    material["translucentBlendOp"] = "AddAlpha"
+    material["doubleSided"]        = True
+
+
+def apply_emissive_glow(skin_data, base_carid, skin_folder, dest_skin_folder, variant_suffix="",
+                        skin_id="", second_body=False):
+    skin_id = skin_id or sanitize_skin_id(skin_data.get("name", ""))
+    refs = {}
+    for name, key, stem in (("body", "emissive_dds_path", f"{base_carid}_skin_{skin_id}_glow"),
+                            ("variant", "emissive_dds_path_2", f"{base_carid}_skin_{skin_id}_glow_2")):
+        source = skin_data.get(key) or ""
+        if not source or (name == "variant" and not second_body):
+            continue
+        if not os.path.exists(source):
+            print(f"[WARNING] apply_emissive_glow: source not found: {source}")
+            return False
+        file_name = _copy_dedup(source, dest_skin_folder, _glow_file_name(stem, source), color=True)
+        refs[name] = f"vehicles/{base_carid}/{skin_folder}/{file_name}"
+    see_through = bool(skin_data.get("glow_see_through"))
+    print(f"[DEBUG] apply_emissive_glow: base_carid={base_carid!r} skin_folder={skin_folder!r} "
+          f"refs={refs} see_through={see_through}")
+    if not refs:
+        print("[DEBUG] apply_emissive_glow: no emissive map, skipping")
+        return True
 
     mat_files = []
     for root, _, files in os.walk(dest_skin_folder):
@@ -2055,22 +1966,21 @@ def apply_emissive_glow(skin_data, base_carid, skin_folder, dest_skin_folder):
             if not isinstance(mat_val, dict):
                 continue
             stages = mat_val.get("Stages", [])
-            if len(stages) < 2 or not isinstance(stages[1], dict):
+            index = skin_stage_index(stages, skin_folder)
+            if index >= len(stages) or not isinstance(stages[index], dict):
                 continue
 
-            stage1 = stages[1]
-
-            removed = [k for k in _GLOW_KEYS if k in stage1]
-            for k in removed:
-                del stage1[k]
-            if removed:
-                print(f"[DEBUG]   Removed existing glow keys from '{mat_key}' "
-                      f"Stage[1]: {removed}")
-
-            stage1.update(glow_block)
-            modified = True
-            print(f"[DEBUG]   ✓ Emissive glow applied to '{mat_key}' Stage[1] "
-                  f"→ {emissive_ref}")
+            stage = stages[index]
+            own_body = second_body and is_variant_material(base_carid, variant_suffix, mat_key)
+            ref = refs.get("variant" if own_body else "body")
+            if ref:
+                for key in _GLOW_KEYS:
+                    stage.pop(key, None)
+                stage.update(glow_stage_fields(skin_data, ref, uses_second_uv(stage)))
+            if see_through:
+                make_see_through(mat_val)
+            modified = modified or bool(ref) or see_through
+            print(f"[DEBUG]   ✓ '{mat_key}' Stage[{index}] glow → {ref}")
 
         if modified:
             with open(mat_file, "w", encoding="utf-8") as fh:
@@ -2083,8 +1993,7 @@ def apply_emissive_glow(skin_data, base_carid, skin_folder, dest_skin_folder):
               f"unmodified: {', '.join(failed_files)}")
         return False
 
-    print(f"[DEBUG] apply_emissive_glow: complete, patched {len(mat_files) - len(failed_files)} "
-          f"materials.json file(s)")
+    print(f"[DEBUG] apply_emissive_glow: complete, patched {len(mat_files)} materials.json file(s)")
     return True
 
 
@@ -2113,7 +2022,7 @@ def generate_mod(
         if progress_callback: progress_callback(0.2)
 
         dds_filename   = os.path.basename(dds_path)
-        shutil.copy(dds_path, os.path.join(dest, dds_filename))
+        copy_texture(dds_path, os.path.join(dest, dds_filename), True)
         dds_identifier = os.path.splitext(dds_filename)[0].split("_")[-1]
         print(f"[DEBUG] generate_mod: dds_filename={dds_filename!r} dds_identifier={dds_identifier!r}")
         if progress_callback: progress_callback(0.4)
@@ -2187,6 +2096,7 @@ def generate_multi_skin_mod(project_data, output_path=None, progress_callback=No
     try:
         processed_skins = 0
         window_keys_by_carid: dict[str, set[str]] = {}
+        all_windows_carids: set[str] = set()
         inside_keys_by_carid: dict[str, set[str]] = {}
         for car_instance_id, car_info in cars.items():
             base_carid = car_info.get("base_carid", car_instance_id)
@@ -2205,6 +2115,8 @@ def generate_multi_skin_mod(project_data, output_path=None, progress_callback=No
                                 "color (DDS) and opacity files."
                             )
                     target_key = layer.get("glass_target")
+                    if layer.get("apply_to_glass") and not target_key:
+                        all_windows_carids.add(base_carid)
                     if not layer.get("apply_to_glass") or not target_key:
                         continue
                     if not isinstance(target_key, str):
@@ -2223,6 +2135,15 @@ def generate_multi_skin_mod(project_data, output_path=None, progress_callback=No
                 window_targets_by_carid[base_carid] = find_window_targets(
                     base_carid, target_keys
                 )
+
+        own_panes_by_carid: dict[str, set[str]] = {}
+        for base_carid in all_windows_carids:
+            from core.window_targets import windows_beside_lamps
+
+            windows = windows_beside_lamps(base_carid)
+            if windows:
+                own_panes_by_carid[base_carid] = set(windows)
+                window_targets_by_carid.setdefault(base_carid, {}).update(windows)
 
         window_panes_by_carid = {}
         for base_carid, targets in window_targets_by_carid.items():
@@ -2322,7 +2243,6 @@ def generate_multi_skin_mod(project_data, output_path=None, progress_callback=No
                             color_map_source_2 = skin["color_map_path_2"],
                             author_name        = author,
                             material_properties= skin.get("material_properties"),
-                            skin_data_ref      = skin,
                             skin_id            = skin_id,
                         )
                     else:
@@ -2336,7 +2256,6 @@ def generate_multi_skin_mod(project_data, output_path=None, progress_callback=No
                             color_map_source   = skin["color_map_path"],
                             author_name        = author,
                             material_properties= skin.get("material_properties"),
-                            skin_data_ref      = skin,
                             skin_id            = skin_id,
                         )
 
@@ -2364,7 +2283,7 @@ def generate_multi_skin_mod(project_data, output_path=None, progress_callback=No
                         )
                         dds_identifier = skin_id
                         dds_filename   = f"{dds_prefix}_skin_{skin_id}.dds"
-                        dds_filename   = _copy_dedup(dds_path, dest_skin_folder, dds_filename)
+                        dds_filename   = _copy_dedup(dds_path, dest_skin_folder, dds_filename, color=True)
 
                         process_jbeam_files(
                             dest_skin_folder, dds_identifier, skin_name, author,
@@ -2392,14 +2311,27 @@ def generate_multi_skin_mod(project_data, output_path=None, progress_callback=No
                     if not ok:
                         print(f"  [WARNING] Material properties failed for {skin_folder}")
 
+                if skin.get("emissive_dds_path") or skin.get("emissive_dds_path_2"):
+                    print("  → Emissive glow...")
+                    ok = apply_emissive_glow(
+                        skin, base_carid, skin_folder, dest_skin_folder,
+                        variant_suffix=variant_suffix, skin_id=skin_id,
+                        second_body=needs_double_layer,
+                    )
+                    if not ok:
+                        print(f"  [WARNING] Emissive glow failed for {skin_folder}")
+
                 if skin.get("custom_layers"):
                     print("  → Custom layers...")
                     panes = window_panes_by_carid.get(base_carid, {})
                     ok = _inject_custom_layers(
                         skin, base_carid, skin_folder, dest_skin_folder,
-                        variant_suffix=variant_suffix,
+                        variant_suffix=variant_suffix, skin_id=skin_id,
                         window_target_materials={
                             key: pane["material"] for key, pane in panes.items()
+                        },
+                        all_window_materials={
+                            panes[key]["material"] for key in own_panes_by_carid.get(base_carid, ())
                         },
                         window_inside_materials={
                             key: pane["inside_material"]
@@ -2421,18 +2353,15 @@ def generate_multi_skin_mod(project_data, output_path=None, progress_callback=No
                         and layer.get("glass_target") in panes
                         and panes[layer["glass_target"]].get("part")
                     }
+                    if any(layer.get("apply_to_glass") and not layer.get("glass_target")
+                           for layer in skin["custom_layers"]):
+                        for key in own_panes_by_carid.get(base_carid, ()):
+                            if panes[key].get("part"):
+                                window_parts_for_skin[panes[key]["part"]] = panes[key]["part_label"]
                     if window_parts_for_skin:
                         from core.window_parts import add_window_slots
 
                         add_window_slots(dest_skin_folder, window_parts_for_skin)
-
-                if "emissive_dds_path" in skin:
-                    print("  → Emissive glow...")
-                    ok = apply_emissive_glow(
-                        skin, base_carid, skin_folder, dest_skin_folder
-                    )
-                    if not ok:
-                        print(f"  [WARNING] Emissive glow failed for {skin_folder}")
 
                 _write_bss_watermark(dest_skin_folder, mod_name, author)
 

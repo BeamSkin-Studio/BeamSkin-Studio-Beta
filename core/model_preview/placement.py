@@ -5,6 +5,7 @@ import re
 from dataclasses import dataclass, field, replace
 from typing import Optional
 
+from .jbeam_expressions import resolve_tree, slot_scope, text_of, variable_values
 from .jbeam_reader import (
     FlexbodyPlacement,
     VehicleIndex,
@@ -16,12 +17,15 @@ from .jbeam_reader import (
     flexbody_group_names,
     flexbody_placements,
     jbeam_node_positions,
+    part_fits,
+    place_options,
     resolve_prop_rows,
     slot_accepts,
     wheel_anchor_group,
     wheel_group_positions as compute_wheel_group_positions,
+    wheel_node_groups,
 )
-from .beamng_parts import ACTIVE_PREFIX, base_mesh_name
+from .beamng_parts import ACTIVE_PREFIX, OCCUPANT_PART, OCCUPANTS, base_mesh_name
 from .game_placements import prop_placement, rotation_matrix
 from .vehicle_fs import VehicleFS, find_beamng_content
 
@@ -94,23 +98,15 @@ def _apply_prefix(value, prefix: str, suffix: str):
     if isinstance(value, tuple):
         return tuple(_apply_prefix(v, prefix, suffix) for v in value)
     if isinstance(value, dict):
-        return {_apply_prefix(k, prefix, suffix): _apply_prefix(v, prefix, suffix)
-                for k, v in value.items()}
+        return type(value)((_apply_prefix(k, prefix, suffix), _apply_prefix(v, prefix, suffix))
+                           for k, v in value.items())
     return value
-
-
-def _lua_text(value) -> str:
-    if value is None:
-        return ""
-    if isinstance(value, float) and value.is_integer():
-        return str(int(value))
-    return str(value)
 
 
 def _prefixed_part(part, variables: dict):
     if not _uses_prefix(part):
         return part
-    prefix, suffix = _lua_text(variables.get("$prefix")), _lua_text(variables.get("$suffix"))
+    prefix, suffix = text_of(variables.get("$prefix")), text_of(variables.get("$suffix"))
     return replace(part, **{f: _apply_prefix(getattr(part, f), prefix, suffix)
                             for f in _PREFIX_FIELDS})
 
@@ -122,8 +118,9 @@ def resolve_parts(
     slot_stats: dict[str, int] | None = None,
     inherit_slot_transforms: bool = True,
     variable_overrides: dict | None = None,
+    every_chosen: bool = False,
+    absent=frozenset(),
 ) -> tuple[list[str], list[str]]:
-    variable_overrides = variable_overrides or {}
     values = [v for v in chosen.values() if isinstance(v, str) and v]
     main = main_name if main_name in index.parts else next(
         (v for v in values if v in index.parts and index.parts[v].slot_type == "main"), ""
@@ -140,8 +137,9 @@ def resolve_parts(
     }
     active: list[str] = []
     unresolved: list[str] = []
-    active_seen: set[str] = set()
-    visited_paths: set[tuple[str, str]] = set()
+    reached: set[str] = set()
+    walk: list[tuple] = []
+    order: list[str] = []
     index.part_variables = {}
     index.part_transform_options = {}
     index.part_slot_chains = {}
@@ -154,81 +152,134 @@ def resolve_parts(
     originals.clear()
     instance_count: dict[str, int] = {}
 
-    def visit(
-        name: str,
-        path: str,
-        inherited_options: dict | None = None,
-        inherited_variables: dict | None = None,
-        slot_chain: tuple[str, ...] = (),
-        ancestors: frozenset[str] = frozenset(),
-    ):
-        if not name or name in ancestors or (name, path) in visited_paths:
-            return
-        part = originals.get(name) or index.parts.get(name)
+    def picked(slot, path: str) -> str:
+        by_path, by_name = chosen_by_path.get(path.strip("/")), chosen_by_slot.get(slot.name)
+        pick = (by_path if by_path is not None else by_name) if every_chosen else (
+            by_name if by_name is not None else by_path)
+        if isinstance(pick, str):
+            if pick in ("", "none"):
+                return ""
+            part = index.parts.get(pick)
+            if part is None and pick not in absent:
+                return pick
+            if part is not None and (every_chosen or part_fits(slot, part)):
+                return pick
+        return "" if slot.default in absent else slot.default
+
+    def visit(name: str, path: str, parent: str, slot, inherited_options: dict,
+              slot_chain: tuple[str, ...], above: tuple[str, ...], slots_above: tuple[str, ...]):
+        part = index.parts.get(name)
         if part is None:
             if name not in unresolved:
                 unresolved.append(name)
             return
-        visited_paths.add((name, path))
+        reached.add(name)
         count = instance_count.get(name, 0) + 1
         instance_count[name] = count
         key = name if count == 1 else f"{name}#{count}"
-        part_variables = dict(inherited_variables or {})
-        instance = _prefixed_part(part, part_variables)
-        if instance is not part or key != name:
+        active.append(key)
+        walk.append((key, parent, slot, part))
+        index.part_transform_options[key] = inherited_options
+        index.part_slot_chains[key] = (*slot_chain, name)
+        for child_slot in part.slots:
+            inside = slots_above.count(child_slot.name) + (slot is not None
+                                                           and slot.name == child_slot.name)
+            if child_slot.max_recursion is not None and inside + 1 > child_slot.max_recursion:
+                continue
+            spath = f"{path}/{child_slot.name}"
+            pick = picked(child_slot, spath)
+            if not pick:
+                continue
+            if slot_stats is not None:
+                slot_stats["active"] = slot_stats.get("active", 0) + 1
+                if pick in index.parts:
+                    slot_stats["resolved"] = slot_stats.get("resolved", 0) + 1
+            if len(above) >= 50 or (child_slot.max_recursion is None and pick in (*above, name)):
+                continue
+            child_options = dict(inherited_options) if inherit_slot_transforms else {}
+            child_options.update(child_slot.transform_options)
+            visit(pick, spath, key, child_slot, child_options,
+                  (*slot_chain, name, f"slot:{child_slot.name}"), (*above, name),
+                  (*slots_above, slot.name) if slot is not None else slots_above)
+        if parent:
+            order.append(key)
+
+    if main:
+        order.append(main)
+        visit(main, "", "", None, {}, (), (), ())
+    if every_chosen:
+        for value in values:
+            if value not in reached:
+                visit(value, "", main if main in reached else "", None, {}, (), (), ())
+    _work_out_variables(index, walk, order if main in reached else active, variable_overrides or {})
+
+    for key, _parent, _slot, part in walk:
+        instance = _prefixed_part(part, index.part_variables[key])
+        if instance is not part or key != part.name:
             originals.setdefault(key, index.parts.get(key))
             index.parts[key] = instance
-        if key not in active_seen:
-            active_seen.add(key)
-            active.append(key)
-        index.part_transform_options[key] = dict(inherited_options or {})
-        index.part_slot_chains[key] = (*slot_chain, name)
-        index.part_variables[key] = part_variables
-        for slot in part.slots:
-            spath = f"{path}/{slot.name}"
-            pick = chosen_by_path.get(spath.strip("/"), chosen_by_slot.get(slot.name))
-            if not isinstance(pick, str):
-                pick = slot.default
-            if pick:
-                if slot_stats is not None:
-                    slot_stats["active"] = slot_stats.get("active", 0) + 1
-                    if pick in index.parts:
-                        slot_stats["resolved"] = slot_stats.get("resolved", 0) + 1
-            child_options = dict(inherited_options or {}) if inherit_slot_transforms else {}
-            child_options.update(slot.transform_options)
-            child_variables = dict(part_variables)
-            child_variables.update(slot.variables)
-            visit(
-                pick,
-                spath,
-                child_options,
-                child_variables,
-                (*slot_chain, name, f"slot:{slot.name}"),
-                ancestors | {name},
-            )
-
-    visit(main, "")
-    for value in values:
-        if value not in active_seen and value not in instance_count:
-            visit(value, "")
     return active, unresolved
 
 
-def _part_variable_scopes(
-    active: list[str],
-    index: VehicleIndex,
-    variable_overrides: dict,
-) -> tuple[dict, dict[str, dict]]:
-    global_variables: dict = {}
-    for name in active:
-        for variable, value in index.parts[name].variables.items():
-            global_variables.setdefault(variable, value)
-    global_variables.update(variable_overrides)
-    scopes = {
-        name: {**global_variables, **index.part_variables.get(name, {})}
-        for name in active
-    }
-    return global_variables, scopes
+def _work_out_variables(index: VehicleIndex, walk: list, order: list, chosen: dict) -> None:
+    components: dict = {}
+    if walk:
+        components = dict(walk[0][3].components)
+    by_key = {key: (parent, slot, part) for key, parent, slot, part in walk}
+
+    scopes: dict[str, dict] = {}
+    every: dict = {}
+    for key in (*order[:1], *reversed(order[1:])):
+        parent, slot, part = by_key[key]
+        scope = slot_scope(slot.variables if slot is not None else {}, scopes.get(parent, {}), components)
+        if part.variable_rows:
+            own = variable_values(part.variable_rows, chosen, components, scope)
+            every.update(own)
+            scope = {**scope, **own}
+        scopes[key] = scope
+
+    for final in (False, True):
+        scopes = {}
+        for key, parent, slot, part in walk:
+            scope = scopes[key] = slot_scope(
+                slot.variables if slot is not None else {}, scopes.get(parent, every), components)
+            if final or not part.components:
+                continue
+            values = part.components
+            if "$" in repr(values):
+                values = resolve_tree(values, components, scope)
+            _merge_tables(components, values)
+    index.components = components
+    index.part_variables = scopes
+
+
+def _merge_tables(target: dict, source: dict) -> None:
+    for key, value in source.items():
+        if isinstance(value, dict):
+            table = target.get(key)
+            table = target[key] = dict(table) if isinstance(table, dict) else {}
+            _merge_tables(table, value)
+        else:
+            target[key] = value
+
+
+_SECTION_ROWS = {"flexbodies": "flexbody_rows", "props": "prop_rows", "nodes": "node_rows"}
+
+
+def _options_by_part(index: VehicleIndex, active: list, section: str) -> dict[str, dict]:
+    left: dict = {}
+    out: dict = {}
+    for key in active:
+        part = index.parts[key]
+        slot_options = index.part_transform_options.get(key) or {}
+        options = out[key] = {**left, **slot_options}
+        if not getattr(part, _SECTION_ROWS[section]):
+            continue
+        own = place_options(part.left_options.get(section) or {})
+        if "$" in repr(own):
+            own = resolve_tree(own, index.components, index.part_variables[key])
+        left = {name: value for name, value in {**options, **own}.items() if name not in slot_options}
+    return out
 
 
 def _cargobox_preview_alignment(
@@ -472,6 +523,8 @@ def compute_part_plan(
     main_name = ""
 
     slot_stats: dict[str, int] = {}
+    absent: set[str] = set()
+    every_chosen = bool(derived or live_cf or exact)
 
     def resolve():
         nonlocal chosen
@@ -485,7 +538,7 @@ def compute_part_plan(
                 chosen[f"__exact{i}"] = n
         result_ = resolve_parts(
             index, chosen, main_name, slot_stats, inherit_slot_transforms,
-            variable_overrides)
+            variable_overrides, every_chosen, absent)
         if live_cf:
             extras = _backfill_parts(index, live_cf, result_[0])
             if extras:
@@ -495,7 +548,7 @@ def compute_part_plan(
                 slot_stats.clear()
                 result_ = resolve_parts(
                     index, chosen, main_name, slot_stats, inherit_slot_transforms,
-                    variable_overrides)
+                    variable_overrides, every_chosen, absent)
         return result_
 
     if derived:
@@ -537,16 +590,14 @@ def compute_part_plan(
                 index.errors += other.errors
             extra_cars.append(owner)
         active, unresolved = resolve()
-    for _round in range(12):
+    for _round in range(24):
         if not unresolved:
             break
-        known_parts = len(index.parts)
-        add_common_parts(vfs, index, only_names=unresolved)
+        add_common_parts(vfs, index, only_names=unresolved, defining=not (derived or live_cf))
+        absent.update(n for n in unresolved if n not in index.parts)
         active, unresolved = resolve()
-        if len(index.parts) == known_parts:
-            break
 
-    unresolved = [n for n in unresolved
+    unresolved = [n for n in sorted(absent)
                   if n.startswith(carid) or _owner_stem(n, stems) == carid]
     if exact and derived:
         fitted = [n for n in active
@@ -562,23 +613,27 @@ def compute_part_plan(
         shown = ", ".join(unresolved[:6]) + (" ..." if len(unresolved) > 6 else "")
         notes.append(f"{len(unresolved)} part(s) of the car were not found in the jbeams: {shown}")
 
-    component_values: dict = {}
-    variable_values: dict = {}
+    component_values = index.components
+    part_variable_values = index.part_variables
+    options_of = {section: _options_by_part(index, active, section) for section in _SECTION_ROWS}
+
+    node_positions: dict = {}
+    raw_node_positions: dict = {}
+    groups_of: dict = {}
+    node_groups: set = set()
     for name in active:
         part = index.parts[name]
-        for component, values in part.components.items():
-            if isinstance(values, dict):
-                existing = component_values.get(component)
-                if not isinstance(existing, dict):
-                    existing = {}
-                existing.update(values)
-                component_values[component] = existing
-            else:
-                component_values[component] = values
-        for variable, value in part.variables.items():
-            variable_values.setdefault(variable, value)
-    variable_values, part_variable_values = _part_variable_scopes(
-        active, index, variable_overrides)
+        variables = part_variable_values[name]
+        node_positions.update(jbeam_node_positions(
+            part.node_rows, component_values, variables, options_of["nodes"][name], groups_of))
+        if not GAME_FORMULA:
+            raw_node_positions.update(jbeam_node_positions(
+                part.node_rows, component_values, variables))
+        for _section, rows in part.wheel_sections:
+            node_groups |= wheel_node_groups(rows, component_values, variables)
+    node_groups.update(*groups_of.values())
+    if GAME_FORMULA:
+        raw_node_positions = node_positions
     flexbody_rows_by_part: dict[str, tuple] = {}
     prop_rows_by_part: dict[str, tuple[dict, ...]] = {}
     flex_meshes_by_part: dict[str, tuple[str, ...]] = {}
@@ -586,10 +641,16 @@ def compute_part_plan(
     for name in active:
         part = index.parts[name]
         flex_rows, flex_errors = active_flexbody_rows(
-            part.flexbody_rows, component_values, part_variable_values[name]
+            part.flexbody_rows, component_values, part_variable_values[name],
+            options_of["flexbodies"][name],
+            None if every_chosen or not node_groups else node_groups,
         )
         prop_rows, prop_errors = active_prop_rows(
-            part.prop_rows, component_values, part_variable_values[name])
+            part.prop_rows, component_values, part_variable_values[name],
+            options_of["props"][name])
+        if OCCUPANT_PART in part.name:
+            flex_rows = tuple(row for row in flex_rows if row[0] not in OCCUPANTS)
+            prop_rows = tuple(prop for prop in prop_rows if prop["mesh"] not in OCCUPANTS)
         flexbody_rows_by_part[name] = flex_rows
         flex_meshes = tuple(
             row[0] for row in flex_rows
@@ -601,28 +662,6 @@ def compute_part_plan(
         meshes_by_part[name] = tuple(dict.fromkeys((*flex_meshes, *prop_meshes)))
         notes.extend(f"{name}: {error}" for error in (*flex_errors, *prop_errors))
 
-    node_positions: dict = {}
-    raw_node_positions: dict = {}
-
-    def merge_node_positions(target: dict, rows: dict) -> None:
-        for node, position in rows.items():
-            previous = target.get(node)
-            if previous is None or sum(value != 0.0 for value in position) > sum(
-                value != 0.0 for value in previous
-            ):
-                target[node] = position
-
-    for name in active:
-        part = index.parts[name]
-        variables = part_variable_values[name]
-        raw_nodes = jbeam_node_positions(
-            part.node_rows, component_values, variables)
-        transformed_nodes = jbeam_node_positions(
-            part.node_rows, component_values, variables,
-            index.part_transform_options.get(name),
-        )
-        merge_node_positions(raw_node_positions, raw_nodes)
-        merge_node_positions(node_positions, transformed_nodes)
     wheel_group_positions: dict = {}
     raw_wheel_group_positions: dict = {}
     for name in active:
@@ -642,6 +681,8 @@ def compute_part_plan(
                     pressure_wheel=section == "pressureWheels",
                 )
             )
+            if GAME_FORMULA:
+                continue
             raw_wheel_group_positions.update(
                 compute_wheel_group_positions(
                     rows,
@@ -653,11 +694,14 @@ def compute_part_plan(
                 )
             )
 
+    if GAME_FORMULA:
+        raw_wheel_group_positions = wheel_group_positions
+
     prop_placements_by_part: dict[str, dict[str, tuple[FlexbodyPlacement, ...]]] = {}
     for name in active:
         resolved_props, errors = resolve_prop_rows(
             prop_rows_by_part[name], node_positions, component_values, part_variable_values[name],
-            index.part_transform_options.get(name),
+            options_of["props"][name],
         )
         placed: dict[str, list[FlexbodyPlacement]] = {}
         for row in resolved_props:
@@ -665,7 +709,6 @@ def compute_part_plan(
             if placement is None:
                 errors += (f"{row['mesh']}: skipped prop with an unusable node frame",)
                 continue
-            placement = replace(placement, is_prop=True)
             placed.setdefault(row["mesh"], []).append(placement)
         prop_placements_by_part[name] = {
             mesh: tuple(items) for mesh, items in placed.items()
@@ -679,7 +722,7 @@ def compute_part_plan(
         ))
         notes.extend(f"{name}: {error}" for error in errors)
     cargo_alignment = _cargobox_preview_alignment(
-        active, index, variable_values, meshes_by_part
+        active, index, part_variable_values.get(active[0]), meshes_by_part
     )
     cargo_shift_y, cargo_parts, cargo_meshes, cab_meshes, box_meshes = (
         cargo_alignment if cargo_alignment is not None
@@ -696,6 +739,7 @@ def compute_part_plan(
 
     result: Placements = {}
     anchored_all: set = set()
+    as_authored: set = set()
     wheel_meshes_all: set = set()
     wheel_placements_all: dict[str, tuple[FlexbodyPlacement, ...]] = {}
     dump: list[str] = []
@@ -703,7 +747,7 @@ def compute_part_plan(
         dump.append(f"wheel groups: {wheel_group_positions}")
     for name in active:
         part = index.parts[name]
-        inherited_options = index.part_transform_options.get(name, {})
+        inherited_options = options_of["flexbodies"][name]
         flexbody_options = inherited_options
         if name in cargo_parts:
             flexbody_options = {
@@ -843,6 +887,7 @@ def compute_part_plan(
             for mesh, placements in prop_placements_by_part[name].items():
                 finals = [tuple(round(c, 3) for c in p.position) for p in placements]
                 dump.append(f"   prop {mesh}: {finals}")
+        as_authored.update(set(flex_meshes_by_part[name]) - placements_by_mesh.keys())
         for mesh, placements in placements_by_mesh.items():
             if derived and not exact and mesh in result:
                 continue
@@ -854,6 +899,11 @@ def compute_part_plan(
                 continue
             result[mesh] = result.get(mesh, ()) + placements
         notes.extend(f"{name}: {error}" for error in errors)
+
+    if GAME_FORMULA:
+        for mesh in as_authored & result.keys():
+            if FlexbodyPlacement() not in result[mesh]:
+                result[mesh] = (FlexbodyPlacement(), *result[mesh])
 
     if live_cf:
         drawn = {m.casefold() for name in active for m in meshes_by_part[name]}

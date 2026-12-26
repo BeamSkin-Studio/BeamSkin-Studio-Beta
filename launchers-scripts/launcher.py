@@ -4,20 +4,19 @@ from __future__ import annotations
 import os
 import subprocess
 import sys
-import threading
+import tempfile
 import time
-import urllib.request
+import webbrowser
+from importlib.util import find_spec
 
 def _ensure_pyside6() -> None:
-    try:
-        import PySide6
-    except ImportError:
+    if find_spec("PySide6") is None:
         print("[LAUNCHER] PySide6 not found — attempting pip install …")
         subprocess.check_call(
             [sys.executable, "-m", "pip", "install", "PySide6", "--quiet"]
         )
         print("[LAUNCHER] PySide6 installed — restarting launcher …")
-        os.execl(sys.executable, sys.executable, *sys.argv)
+        sys.exit(subprocess.call([sys.executable, *sys.argv]))
 
 
 _ensure_pyside6()
@@ -26,15 +25,6 @@ script_dir = os.path.dirname(os.path.abspath(__file__))
 parent_dir = os.path.dirname(script_dir)
 if parent_dir not in sys.path:
     sys.path.insert(0, parent_dir)
-
-from PySide6.QtCore import (Qt, QThread, Signal, QObject,
-                             QTimer, QPropertyAnimation, QEasingCurve)
-from PySide6.QtGui  import QColor, QFont, QPixmap, QPainter, QPen, QBrush
-from PySide6.QtWidgets import (
-    QApplication, QWidget, QFrame, QLabel, QVBoxLayout, QHBoxLayout,
-    QPushButton, QProgressBar, QMessageBox,
-)
-from gui.theme import COLORS
 
 _REQUIRED = [
     ("PySide6",   "PySide6"),
@@ -57,6 +47,84 @@ _PIP_SPECS = {
 _ALL_PACKAGES = _REQUIRED + _OPTIONAL
 _OPTIONAL_NAMES = {p for p, _ in _OPTIONAL}
 
+READY_SIGNAL     = os.path.join(tempfile.gettempdir(), "BeamSkinStudio_ready.signal")
+POLL_INTERVAL_MS = 40
+SPLASH_LIMIT_S   = 30
+
+_FAILED_NOTE     = os.path.join(tempfile.gettempdir(), "BeamSkinStudio_optional_failed.txt")
+_FAILED_NOTE_AGE = 7 * 24 * 3600
+
+
+def _failed_before() -> set:
+    try:
+        if time.time() - os.path.getmtime(_FAILED_NOTE) > _FAILED_NOTE_AGE:
+            return set()
+        with open(_FAILED_NOTE, encoding="utf-8") as f:
+            lines = f.read().splitlines()
+        return set(lines[1:]) if lines and lines[0] == sys.version else set()
+    except OSError:
+        return set()
+
+
+def _note_failed(names: set) -> None:
+    try:
+        with open(_FAILED_NOTE, "w", encoding="utf-8") as f:
+            f.write("\n".join([sys.version, *sorted(names)]))
+    except OSError as exc:
+        print(f"[LAUNCHER] Could not write {_FAILED_NOTE}: {exc}")
+
+
+def _missing_packages() -> list:
+    missing = [pkg for pkg, module in _ALL_PACKAGES if find_spec(module) is None]
+    if any(pkg in _OPTIONAL_NAMES for pkg in missing):
+        failed = _failed_before()
+        missing = [pkg for pkg in missing if pkg not in failed]
+    return missing
+
+
+def _find_main_py() -> str:
+    for folder in (parent_dir, script_dir):
+        path = os.path.join(folder, "main.py")
+        if os.path.exists(path):
+            return path
+    return ""
+
+
+def _windowed_python() -> str:
+    exe = sys.executable
+    if sys.platform == "win32" and os.path.basename(exe).lower() == "python.exe":
+        windowed = os.path.join(os.path.dirname(exe), "pythonw.exe")
+        if os.path.exists(windowed):
+            return windowed
+    return exe
+
+
+def _start_main_app(main_py: str) -> subprocess.Popen:
+    try:
+        os.remove(READY_SIGNAL)
+    except OSError:
+        pass
+    options = {}
+    if sys.platform == "win32":
+        options["creationflags"] = subprocess.CREATE_NO_WINDOW
+    else:
+        options.update(stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    return subprocess.Popen([_windowed_python(), main_py], cwd=os.path.dirname(main_py), **options)
+
+
+_missing  = _missing_packages()
+_main_py  = _find_main_py()
+_main_app = None
+if __name__ == "__main__" and _main_py and not _missing:
+    _main_app = _start_main_app(_main_py)
+
+from PySide6.QtCore import Qt, QThread, Signal, QObject, QTimer
+from PySide6.QtGui  import QFont, QPixmap
+from PySide6.QtWidgets import (
+    QApplication, QWidget, QFrame, QLabel, QVBoxLayout, QPushButton, QProgressBar,
+)
+from gui.theme import COLORS
+
 
 class _InstallSignals(QObject):
     progress = Signal(str, float)
@@ -64,26 +132,17 @@ class _InstallSignals(QObject):
 
 
 class _InstallWorker(QThread):
-    def __init__(self):
+    def __init__(self, missing: list):
         super().__init__()
-        self.signals = _InstallSignals()
+        self.signals  = _InstallSignals()
+        self._missing = missing
 
     def run(self):
         try:
-            missing = []
-            for pkg_name, import_name in _ALL_PACKAGES:
-                try:
-                    __import__(import_name)
-                except ImportError:
-                    missing.append(pkg_name)
-
-            if not missing:
-                self.signals.progress.emit("All dependencies ready!", 1.0)
-                self.signals.finished.emit(True, "")
-                return
-
-            total = len(missing) + 1
-            step  = 0
+            missing = self._missing
+            failed  = set()
+            total   = len(missing) + 1
+            step    = 0
 
             self.signals.progress.emit("Updating pip…", step / total)
             subprocess.run(
@@ -95,7 +154,7 @@ class _InstallWorker(QThread):
             )
             step += 1
 
-            for pkg_name, _ in [(p, n) for p, n in _ALL_PACKAGES if p in missing]:
+            for pkg_name in missing:
                 self.signals.progress.emit(f"Installing {pkg_name}…",
                                            step / total)
                 result = subprocess.run(
@@ -108,6 +167,7 @@ class _InstallWorker(QThread):
                 if result.returncode != 0 and pkg_name in _OPTIONAL_NAMES:
                     print(f"[LAUNCHER] Optional package {pkg_name} failed to "
                           f"install — continuing without it")
+                    failed.add(pkg_name)
                     step += 1
                     continue
                 if result.returncode != 0:
@@ -117,6 +177,8 @@ class _InstallWorker(QThread):
                     )
                 step += 1
 
+            if failed:
+                _note_failed(failed | _failed_before())
             self.signals.progress.emit("All dependencies installed!", 1.0)
             self.signals.finished.emit(True, "")
 
@@ -232,17 +294,13 @@ class SplashWindow(QWidget):
         return f
 
     def _try_load_logo(self):
-        script_dir = os.path.dirname(os.path.abspath(__file__))
-        parent_dir = os.path.dirname(script_dir)
-        logo_path = os.path.join(
-            parent_dir, "gui", "Icons", "BeamSkin_Studio_White.png"
-        )
-        if not os.path.exists(logo_path):
-            logo_path = os.path.join(
-                script_dir, "gui", "Icons", "BeamSkin_Studio_White.png"
-            )
+        logo_path = next((path for path in (
+            os.path.join(folder, "gui", "Icons", name)
+            for name in ("BeamSkin_Studio_White_small.png", "BeamSkin_Studio_White.png")
+            for folder in (parent_dir, script_dir)
+        ) if os.path.exists(path)), "")
 
-        if os.path.exists(logo_path):
+        if logo_path:
             px = QPixmap(logo_path).scaled(
                 160, 160, Qt.KeepAspectRatio, Qt.SmoothTransformation
             )
@@ -368,87 +426,114 @@ class SplashWindow(QWidget):
             self._no_btn.setVisible(False)
 
 
+class _SplashCloser(QObject):
+
+    def __init__(self, splash: SplashWindow, main_app: subprocess.Popen):
+        super().__init__(splash)
+        self._splash   = splash
+        self._main_app = main_app
+        self._give_up  = time.monotonic() + SPLASH_LIMIT_S
+        self._timer = QTimer(self)
+        self._timer.setInterval(POLL_INTERVAL_MS)
+        self._timer.timeout.connect(self._look)
+        self._timer.start()
+
+    def _offer_report(self, code: int):
+        def report():
+            try:
+                sys.path.insert(0, os.path.dirname(_main_py))
+                from core import problem_report
+                path = problem_report.write(f"(the app ended while it was starting, exit code {code})")
+                problem_report.show_in_folder(path)
+                self._splash.show_choice(f"Saved: {os.path.basename(path)}\nPlease send it to us on Discord or GitHub.",
+                                         "Open Discord", "Close",
+                                         lambda: webbrowser.open("https://discord.gg/mbr3YxZzrr"), QApplication.quit)
+            except Exception as e:
+                print(f"[LAUNCHER] no report: {type(e).__name__}: {e}")
+                self._splash.show_error(f"The report couldn't be created: {e}", "Close", QApplication.quit)
+
+        self._splash._bar.hide()
+        self._splash.setFixedHeight(490)
+        self._splash.findChild(QFrame).setFixedHeight(490)
+        self._splash.show_choice("BeamSkin Studio could not start. Run install.bat to repair it,\n"
+                                 "or create a report and send it to us." if sys.platform == "win32" else
+                                 "BeamSkin Studio could not start. Run install_linux.sh to repair it,\n"
+                                 "or create a report and send it to us.",
+                                 "Create report", "Close", report, QApplication.quit)
+
+    def _look(self):
+        if os.path.exists(READY_SIGNAL):
+            try:
+                os.remove(READY_SIGNAL)
+            except OSError:
+                pass
+            code = 0
+        elif self._main_app.poll() is not None:
+            code = self._main_app.returncode
+            print(f"[LAUNCHER] main.py ended before its window was shown (exit code {code})")
+            if code:
+                self._timer.stop()
+                self._offer_report(code)
+                return
+        elif time.monotonic() > self._give_up:
+            code = 0
+        else:
+            return
+        self._timer.stop()
+        QApplication.exit(code)
+
+
 def _launch_main_app(splash: SplashWindow):
-    script_dir  = os.path.dirname(os.path.abspath(__file__))
-    parent_dir  = os.path.dirname(script_dir)
-    main_py     = os.path.join(parent_dir, "main.py")
-
-    if not os.path.exists(main_py):
-        main_py = os.path.join(script_dir, "main.py")
-
-    if not os.path.exists(main_py):
+    global _main_app
+    if not _main_py:
         splash.show_error(
             "main.py not found — check your installation.",
             "Close",
             QApplication.quit,
         )
         return
-
-    if sys.platform == "win32":
-        subprocess.Popen(
-            ["pythonw", main_py],
-            cwd=os.path.dirname(main_py),
-            creationflags=subprocess.CREATE_NO_WINDOW,
-        )
-    else:
-        subprocess.Popen(
-            [sys.executable, main_py],
-            cwd=os.path.dirname(main_py),
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-        )
+    if _main_app is None:
+        _main_app = _start_main_app(_main_py)
+    _SplashCloser(splash, _main_app)
 
 
 def main():
     app = QApplication(sys.argv)
-    app.setHighDpiScaleFactorRoundingPolicy(
-        Qt.HighDpiScaleFactorRoundingPolicy.PassThrough
-    )
 
     splash = SplashWindow()
-    splash.show()
-    QApplication.processEvents()
 
-    script_dir = os.path.dirname(os.path.abspath(__file__))
-    for candidate in [
-        os.path.join(script_dir, "version.txt"),
-        os.path.join(os.path.dirname(script_dir), "version.txt"),
-    ]:
-        if os.path.exists(candidate):
-            try:
-                ver = open(candidate).read().strip()
-                splash.set_version(f"v{ver}")
-            except Exception:
-                pass
+    for folder in (script_dir, parent_dir):
+        try:
+            with open(os.path.join(folder, "version.txt"), encoding="utf-8") as f:
+                splash.set_version(f"v{f.read().strip()}")
             break
+        except OSError:
+            continue
 
-    worker = _InstallWorker()
+    if _missing and _main_py:
+        worker = _InstallWorker(_missing)
 
-    def on_progress(msg: str, pct: float):
-        splash.set_status(msg, pct)
+        def on_finished(success: bool, error_msg: str):
+            if not success:
+                splash.show_error(
+                    f"Setup failed: {error_msg}",
+                    "Close",
+                    QApplication.quit,
+                )
+                return
+            splash.set_status("Launching BeamSkin Studio…", 1.0)
+            _launch_main_app(splash)
 
-    def on_finished(success: bool, error_msg: str):
-        if not success:
-            splash.show_error(
-                f"Setup failed: {error_msg}",
-                "Close",
-                QApplication.quit,
-            )
-            return
-
+        worker.signals.progress.connect(splash.set_status)
+        worker.signals.finished.connect(on_finished)
+        worker.start()
+        splash.show()
+    else:
         splash.set_status("Launching BeamSkin Studio…", 1.0)
-        QTimer.singleShot(400, lambda: _launch_and_close(splash))
-
-    worker.signals.progress.connect(on_progress)
-    worker.signals.finished.connect(on_finished)
-    worker.start()
+        splash.show()
+        _launch_main_app(splash)
 
     sys.exit(app.exec())
-
-
-def _launch_and_close(splash: SplashWindow):
-    _launch_main_app(splash)
-    QTimer.singleShot(200, QApplication.quit)
 
 
 if __name__ == "__main__":

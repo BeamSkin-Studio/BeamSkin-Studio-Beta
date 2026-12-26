@@ -18,6 +18,8 @@ datas = [
     (os.path.join("gui", "Icons"),                         os.path.join("gui", "Icons")),
     (os.path.join("gui", "images"),                        os.path.join("gui", "images")),
     (os.path.join("core", "localization", "languages"),    os.path.join("core", "localization", "languages")),
+    (os.path.join("gui", "skin_maker", "web"),              os.path.join("gui", "skin_maker", "web")),
+    (os.path.join("gui", "skin_maker", "shaders"),          os.path.join("gui", "skin_maker", "shaders")),
     (os.path.join("vehicles"),                              "vehicles"),
     ("beamskin_studio_exporter_mod",                        "beamskin_studio_exporter_mod"),
     ("version.txt",                                         "."),
@@ -26,8 +28,18 @@ datas = [
 
 datas = [d for d in datas if os.path.exists(d[0])]
 
+# main_window.py loads the pages by name, prewarm.py the 3D preview, and utils/later.py requests:
+# PyInstaller cannot see these by itself
+LOADED_BY_NAME = [
+    "gui.tabs.generator", "gui.tabs.howto", "gui.tabs.car_list", "gui.tabs.uv_exporter",
+    "gui.tabs.add_vehicles_tab", "gui.tabs.settings_tab", "gui.tabs.about",
+    "gui.components.model_preview_panel", "requests", "numpy", "deep_translator",
+    "msgpack", "zstandard",
+]
+
 binaries = []
-extra_hidden = ["PySide6.QtOpenGL", "PySide6.QtOpenGLWidgets"]
+extra_hidden = ["PySide6.QtOpenGL", "PySide6.QtOpenGLWidgets",
+                "PySide6.QtWebEngineCore", "PySide6.QtWebEngineWidgets"]     # the Skin Maker's 3D view
 try:
     import wgpu
     from PyInstaller.utils.hooks import collect_all
@@ -37,6 +49,10 @@ try:
     extra_hidden += _w_hiddens + ["cffi"]
 except ImportError:
     pass
+
+# the Skin Maker is big and new: list all of it, so a lazily imported part is never left out
+from PyInstaller.utils.hooks import collect_submodules
+extra_hidden += collect_submodules("core.skin_maker") + collect_submodules("gui.skin_maker")
 
 a = Analysis(
     ["main.py"],
@@ -48,7 +64,7 @@ a = Analysis(
         "PySide6.QtNetwork",
         "PIL.GifImagePlugin",      # 3D preview Showcase: 360° GIF
         "PIL.WebPImagePlugin",     # 3D preview Showcase: 360° WebP
-    ] + extra_hidden,
+    ] + LOADED_BY_NAME + extra_hidden,
     hookspath=[],
     hooksconfig={},
     runtime_hooks=["pyi_rth_beamskin.py"],
@@ -73,7 +89,7 @@ exe = EXE(
     bootloader_ignore_signals=False,
     strip=False,
     upx=True,
-    upx_exclude=[],
+    upx_exclude=['addon_host32.exe', 'addon_host64.exe', 'paintnet_host.dll'],    # (they must stay as they are)
     runtime_tmpdir=None,
     console=False,
     disable_windowed_traceback=False,

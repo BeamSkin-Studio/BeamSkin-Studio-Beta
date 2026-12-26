@@ -32,10 +32,13 @@ datas += [
     ('gui/Icons',                           'gui/Icons'),
     ('gui/images',                          'gui/images'),
     ('vehicles',                            'vehicles'),
-    ('data',                                'data'),
+    ('LICENSE',                             '.'),
     ('beamskin_studio_exporter_mod',        'beamskin_studio_exporter_mod'),
     # Language files — critical for the localisation system
     ('core/localization/languages',         'core/localization/languages'),
+    # The Skin Maker's 3D view (a page) and its icons
+    ('gui/skin_maker/web',                  'gui/skin_maker/web'),
+    ('gui/skin_maker/shaders',              'gui/skin_maker/shaders'),
 ]
 datas = [d for d in datas if os.path.exists(d[0])]
 
@@ -88,6 +91,7 @@ hiddenimports = [
     'core.add_vehicles',
 
     'gui',
+    'gui.application',
     'gui.main_window',
     'gui.state',
     'gui.theme',
@@ -110,6 +114,7 @@ hiddenimports = [
     'gui.tabs.generator',
     'gui.tabs.settings_tab',
     'gui.tabs.howto',
+    'gui.tabs.uv_exporter',
     'gui.tabs.about',
     'gui.tabs.add_vehicles_tab',
     'gui.tabs.online_tab',
@@ -194,8 +199,9 @@ for _pkg in ['gui', 'gui.components', 'gui.tabs', 'core', 'utils']:
     except Exception as _e:
         print(f"[SPEC] Could not collect submodules from {_pkg}: {_e}")
 
-# compiled game meshes (.cdae / .cached.dts) are read with lazily imported packages
-hiddenimports += ['msgpack', 'zstandard']
+# compiled game meshes (.cdae / .cached.dts) are read with lazily imported packages;
+# requests is imported by name (utils/later.py)
+hiddenimports += ['msgpack', 'zstandard', 'numpy', 'deep_translator']
 
 # Deduplicate
 hiddenimports = list(set(hiddenimports))
@@ -255,7 +261,7 @@ exe = EXE(
     bootloader_ignore_signals=False,
     strip=False,
     upx=True,
-    upx_exclude=[],
+    upx_exclude=['addon_host32.exe', 'addon_host64.exe', 'paintnet_host.dll'],    # (they must stay as they are)
     runtime_tmpdir=None,
     console=False,          # No console window for the GUI app
     disable_windowed_traceback=False,

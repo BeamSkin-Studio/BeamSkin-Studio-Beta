@@ -15,17 +15,20 @@ class Localization:
         self.current_language = DEFAULT_LANGUAGE
         self.translations: Dict[str, Any] = {}
         self.fallback: Dict[str, Any] = {}
-        self.available_languages: Dict[str, Dict[str, str]] = {}
+        self._available: Optional[Dict[str, Dict[str, str]]] = None
         
         os.makedirs(LANGUAGES_DIR, exist_ok=True)
         
-        self._load_available_languages()
-        
         self.load_language(DEFAULT_LANGUAGE)
-    
+
+    @property
+    def available_languages(self) -> Dict[str, Dict[str, str]]:
+        if self._available is None:
+            self._available = {}
+            self._load_available_languages()
+        return self._available
+
     def _load_available_languages(self):
-        self.available_languages = {}
-        
         if not os.path.exists(LANGUAGES_DIR):
             print(f"[WARNING] Languages directory not found: {LANGUAGES_DIR}")
             return
@@ -40,7 +43,7 @@ class Localization:
                         lang_data = json.load(f)
                     
                     if '_meta' in lang_data:
-                        self.available_languages[lang_code] = {
+                        self._available[lang_code] = {
                             'name': lang_data['_meta'].get('name', lang_code),
                             'native': lang_data['_meta'].get('native_name', lang_code),
                             'flag': lang_data['_meta'].get('flag', '🌐'),
@@ -53,7 +56,7 @@ class Localization:
                 except Exception as e:
                     print(f"[ERROR] Failed to load language metadata for {filename}: {e}")
         
-        print(f"[DEBUG] Total languages available: {len(self.available_languages)}")
+        print(f"[DEBUG] Total languages available: {len(self._available)}")
     
     @staticmethod
     def _resolve_code(lang_code: str) -> str:
@@ -170,6 +173,24 @@ def set_language(lang_code: str) -> bool:
 
 def get_current_language() -> str:
     return _localization.current_language
+
+
+def system_language() -> str:
+    try:
+        from PySide6.QtCore import QLocale
+        wanted = [name.replace("-", "_").casefold() for name in QLocale.system().uiLanguages()]
+        names = [f[:-5] for f in os.listdir(LANGUAGES_DIR) if f.endswith(".json")]
+    except Exception as e:
+        print(f"[WARNING] Could not read the system's language: {e}")
+        return DEFAULT_LANGUAGE
+    for name in wanted:
+        language, _, region = name.partition("_")
+        if language == "en":
+            return "en_gb" if region in ("gb", "au", "nz", "ie", "za") and "en_gb" in names else DEFAULT_LANGUAGE
+        for code in sorted(names):
+            if code.casefold().split("_")[0] == language:
+                return code
+    return DEFAULT_LANGUAGE
 
 
 def get_available_languages() -> Dict[str, Dict[str, str]]:

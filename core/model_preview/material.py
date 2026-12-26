@@ -2,12 +2,15 @@ from __future__ import annotations
 
 import os
 import posixpath
+import threading
 from dataclasses import dataclass, replace
 from typing import Callable, Optional
 
 import numpy as np
 from PySide6.QtCore import Qt
 from PySide6.QtGui import QImage
+
+from core.model_preview import mip_cache
 
 DETAIL_CAP = 1024
 SURFACE_CAP = 4096
@@ -55,17 +58,21 @@ class PreviewMaterialSet:
     variant: Optional[PreviewMaterial] = None
 
 
-def _to_array(img: QImage) -> np.ndarray:
-    img = img.convertToFormat(QImage.Format_RGBA8888)
+def _pixels(img: QImage) -> np.ndarray:
     w, h, bpl = img.width(), img.height(), img.bytesPerLine()
     raw = np.frombuffer(img.constBits(), dtype=np.uint8, count=h * bpl)
-    return raw.reshape(h, bpl)[:, : w * 4].reshape(h, w, 4).copy()
+    return raw.reshape(h, bpl)[:, : w * 4].reshape(h, w, 4)
+
+
+def _to_array(img: QImage) -> np.ndarray:
+    img = mip_cache.as_rgba(img)
+    return _pixels(img).copy()
 
 
 def _to_image(arr: np.ndarray) -> QImage:
     arr = np.ascontiguousarray(arr, dtype=np.uint8)
     h, w = arr.shape[:2]
-    return QImage(arr.data, w, h, w * 4, QImage.Format_RGBA8888).copy()
+    return QImage(arr, w, h, w * 4, QImage.Format_RGBA8888)
 
 
 def _resized(img: QImage, w: int, h: int) -> QImage:
@@ -75,7 +82,8 @@ def _resized(img: QImage, w: int, h: int) -> QImage:
 
 
 def _channel_r(img: QImage, w: int, h: int) -> np.ndarray:
-    return _to_array(_resized(img, w, h))[:, :, 0]
+    img = mip_cache.as_rgba(_resized(img, w, h))
+    return _pixels(img)[:, :, 0].copy()
 
 
 def _number(stage: dict, key: str, default: float) -> float:
@@ -186,12 +194,13 @@ def stage_stamp(files: dict) -> tuple:
 UNDER_CAP = 2048
 UNDER_CAP_FULL = 16384
 _STRIP_ROWS = 512
+_FLOAT_ROWS = 32
 
 
 def _strip(img: QImage, sw: int, sh: int, y0: int, y1: int) -> np.ndarray:
     iw, ih = img.width(), img.height()
     if (iw, ih) == (sw, sh):
-        return _to_array(img.copy(0, y0, iw, y1 - y0))
+        return _pixels(img)[y0:y1]
     s0 = max(0, min(ih - 1, (y0 * ih) // sh))
     s1 = max(s0 + 1, min(ih, -(-(y1 * ih) // sh)))
     band = img.copy(0, s0, iw, s1 - s0)
@@ -208,7 +217,10 @@ def _build_under(layers: list, resolve, load, size: tuple, full: bool = False) -
 
     def get(path):
         if path not in memo:
-            memo[path] = load(path)
+            img = load(path)
+            if img is not None and (img.width(), img.height()) == (sw, sh):
+                img = mip_cache.as_rgba(img)
+            memo[path] = img
         img = memo[path]
         return img if img is not None and not img.isNull() else None
 
@@ -234,25 +246,34 @@ def _build_under(layers: list, resolve, load, size: tuple, full: bool = False) -
     bpl = out.bytesPerLine()
     view = np.frombuffer(out.bits(), dtype=np.uint8, count=sh * bpl).reshape(sh, bpl)[:, : sw * 4].reshape(sh, sw, 4)
 
-    for y0 in range(0, sh, _STRIP_ROWS):
+    def flatten(y0: int) -> None:
         y1 = min(sh, y0 + _STRIP_ROWS)
-        prem = np.zeros((y1 - y0, sw, 3), dtype=np.float32)
-        alpha = np.zeros((y1 - y0, sw), dtype=np.float32)
+        sheets = []
         for base, op, alpha_opacity, det_mean in prepared:
             rgba = _strip(base, sw, sh, y0, y1)
-            rgb = rgba[:, :, :3].astype(np.float32) / 255.0
             if op is not None:
-                cov = _strip(op, sw, sh, y0, y1)[:, :, 0].astype(np.float32) / 255.0
-            elif alpha_opacity:
-                cov = rgba[:, :, 3].astype(np.float32) / 255.0
+                cover = _strip(op, sw, sh, y0, y1)[:, :, 0]
             else:
-                cov = np.ones((y1 - y0, sw), dtype=np.float32)
-            cov = cov * det_mean
-            c3 = cov[:, :, None]
-            prem = rgb * c3 + prem * (1.0 - c3)
-            alpha = cov + alpha * (1.0 - cov)
-        view[y0:y1, :, :3] = np.clip(prem / np.maximum(alpha, 1e-4)[:, :, None] * 255.0, 0, 255).astype(np.uint8)
-        view[y0:y1, :, 3] = np.clip(alpha * 255.0, 0, 255).astype(np.uint8)
+                cover = rgba[:, :, 3] if alpha_opacity else None
+            sheets.append((rgba, cover, det_mean))
+        for first in range(0, y1 - y0, _FLOAT_ROWS):
+            rows = min(_FLOAT_ROWS, y1 - y0 - first)
+            prem = np.zeros((rows, sw, 3), dtype=np.float32)
+            alpha = np.zeros((rows, sw), dtype=np.float32)
+            for rgba, cover, det_mean in sheets:
+                rgb = rgba[first:first + rows, :, :3].astype(np.float32) / 255.0
+                cov = (np.ones((rows, sw), dtype=np.float32) if cover is None
+                       else cover[first:first + rows].astype(np.float32) / 255.0)
+                cov = cov * det_mean
+                c3 = cov[:, :, None]
+                prem = rgb * c3 + prem * (1.0 - c3)
+                alpha = cov + alpha * (1.0 - cov)
+            to = view[y0 + first:y0 + first + rows]
+            to[:, :, :3] = np.clip(prem / np.maximum(alpha, 1e-4)[:, :, None] * 255.0, 0, 255).astype(np.uint8)
+            to[:, :, 3] = np.clip(alpha * 255.0, 0, 255).astype(np.uint8)
+
+    from core.model_preview.preview_jobs import parallel_map
+    parallel_map(flatten, range(0, sh, _STRIP_ROWS))
     return out
 
 
@@ -393,8 +414,6 @@ _SKIN_MATERIAL_CACHE: dict[tuple, frozenset[str] | None] = {}
 
 
 def _skin_targets_from_paths(vfs, paths: list[str]) -> frozenset[str] | None:
-    from .jbeam_reader import decode_bytes, parse_loose_json
-
     stamp = tuple((path, vfs.stamp(path)) for path in paths)
     cache_key = (tuple(vfs.roots), stamp)
     if cache_key in _SKIN_MATERIAL_CACHE:
@@ -402,13 +421,15 @@ def _skin_targets_from_paths(vfs, paths: list[str]) -> frozenset[str] | None:
 
     targets: set[str] = set()
     catalog_read = False
-    for path in paths:
-        try:
-            data = parse_loose_json(decode_bytes(vfs.read(path)))
-        except (OSError, ValueError, KeyError) as e:
-            print(f"[WARNING] model_preview.material: cannot read {path}: {e}")
-            continue
-        if not isinstance(data, dict):
+    with _CATALOGUE_LOCK:
+        files = _materials_files(vfs, paths)
+    for path in set(paths) - {file.vpath for file in files}:
+        print(f"[WARNING] model_preview.material: cannot read {path}")
+    for file in files:
+        data = file.data
+        if data is None:
+            if file.problem is not None:
+                file.report()
             continue
         catalog_read = True
         for key, definition in data.items():
@@ -461,7 +482,7 @@ _SURFACE_MAP_KEYS = (
     "ambientOcclusionMap",
 )
 _TEXTURE_EXTS = (".dds", ".png", ".jpg", ".jpeg", ".tga", ".bmp")
-_FILE_CACHE: dict[tuple, dict] = {}
+_FILE_CACHE: dict[tuple, "_MaterialsFile"] = {}
 
 
 def _resolve_texture_vpath(vfs, base_dir: str, value: str) -> Optional[str]:
@@ -575,41 +596,166 @@ def _resolve_surface_stage(vfs, base_dir: str, stage: dict) -> Optional[dict]:
     return out
 
 
-def _read_materials_file(vfs, vpath: str, needles: list[bytes]) -> Optional[dict]:
-    from .jbeam_reader import decode_bytes, parse_loose_json
+class _Material:
+    __slots__ = ("vpath", "key", "definition", "names", "black", "skin", "_stage")
 
+    def __init__(self, vpath: str, key: str, definition: dict):
+        self.vpath, self.key, self.definition = vpath, key, definition
+        self.names = {
+            n.casefold() for n in (key, definition.get("name"), definition.get("mapTo"))
+            if isinstance(n, str) and n
+        }
+        self.black = 0 if "black" in key.casefold() else 1
+        self.skin = any(".skin." in n for n in self.names)
+        self._stage = None
+
+    def by_name(self, n: str) -> int:
+        map_to = self.definition.get("mapTo")
+        return 0 if (not isinstance(map_to, str) or not map_to or map_to.casefold() == n) else 1
+
+    @property
+    def stage(self) -> dict:
+        if self._stage is None:
+            definition = self.definition
+            stage = dict(_surface_stage(definition["Stages"]))
+            for flag in (
+                "alphaTest", "alphaRef", "translucent", "translucentBlendOp",
+                "doubleSided", "decal",
+            ):
+                if flag not in stage and flag in definition:
+                    stage[flag] = definition[flag]
+            paint_map = _paint_opacity_value(definition["Stages"])
+            layers = (_overlay_layers(definition["Stages"], stage)
+                      if any(_paint_stage(st) for st in definition["Stages"]) else [])
+            extra_keys: dict = {}
+            if paint_map:
+                extra_keys["_paintOpacity"] = paint_map
+            if layers:
+                extra_keys["_layers"] = layers
+            if (_paint_stage(stage) and not (stage.get("baseColorMap") or stage.get("diffuseMap"))
+                    and not stage.get("opacityMap")):
+                extra_keys["_paintFull"] = True
+            stage.update(extra_keys)
+            self._stage = stage
+        return self._stage
+
+
+class _MaterialsFile:
+    __slots__ = ("vpath", "data", "materials", "problem", "text")
+
+    def __init__(self, vpath: str, raw: bytes):
+        from .jbeam_reader import decode_bytes, parse_loose_json
+
+        self.vpath, self.data, self.materials = vpath, None, []
+        self.problem = self.text = None
+        try:
+            data = parse_loose_json(decode_bytes(raw))
+        except (ValueError, KeyError) as e:
+            self.problem, self.text = str(e), raw.lower()
+            return
+        if not isinstance(data, dict):
+            return
+        self.data = data
+        for key, definition in data.items():
+            if (isinstance(definition, dict) and isinstance(definition.get("Stages"), list)
+                    and any(isinstance(stage, dict) for stage in definition["Stages"])):
+                self.materials.append(_Material(vpath, key, definition))
+
+    def report(self) -> None:
+        print(f"[WARNING] model_preview.material: cannot read {self.vpath}: {self.problem}")
+
+
+def _materials_files(vfs, vpaths: list) -> list[_MaterialsFile]:
+    stamps = {}
+    for vpath in vpaths:
+        try:
+            stamps[vpath] = vfs.stamp(vpath)
+        except KeyError:
+            continue
+    unknown = [v for v, stamp in stamps.items() if stamp not in _FILE_CACHE]
+    read = {}
+    ahead = getattr(vfs, "read_ahead", None)
+    if ahead is not None:
+        ahead(unknown)
     try:
-        cache_key = (tuple(vfs.roots), vfs.stamp(vpath))
-    except KeyError:
-        return None
-    if cache_key in _FILE_CACHE:
-        return _FILE_CACHE[cache_key]
-    try:
-        raw = vfs.read(vpath)
-    except (OSError, KeyError):
-        return None
-    if not raw.startswith((b"\xff\xfe", b"\xfe\xff")):
-        low = raw.lower()
-        if not any(n in low for n in needles):
-            return None
-    try:
-        data = parse_loose_json(decode_bytes(raw))
-    except (ValueError, KeyError) as e:
-        print(f"[WARNING] model_preview.material: cannot read {vpath}: {e}")
-        return None
-    if not isinstance(data, dict):
-        return None
-    if len(_FILE_CACHE) > 300:
+        for vpath in unknown:
+            try:
+                read[vpath] = _MaterialsFile(vpath, vfs.read(vpath))
+            except (OSError, KeyError):
+                continue
+    finally:
+        if ahead is not None:
+            vfs.forget_ahead(unknown)
+    out = []
+    for vpath, stamp in stamps.items():
+        file = read.get(vpath) or _FILE_CACHE.get(stamp)
+        if file is not None:
+            out.append(file)
+    if len(_FILE_CACHE) + len(read) > 400:
         _FILE_CACHE.clear()
-    _FILE_CACHE[cache_key] = data
-    return data
+    _FILE_CACHE.update({stamps[vpath]: file for vpath, file in read.items()})
+    return out
+
+
+class _Catalogue:
+
+    def __init__(self, tiers: list):
+        self.problems = [file for files in tiers for file in files if file.problem is not None]
+        self._tiers = []
+        for files in tiers:
+            exact: dict = {}
+            dotted: dict = {}
+            for file in files:
+                for material in file.materials:
+                    for n in material.names:
+                        exact.setdefault(n, []).append(material)
+                        for i, ch in enumerate(n):
+                            if ch == ".":
+                                dotted.setdefault(n[:i], []).append((n, material))
+            self._tiers.append((exact, dotted))
+
+    def find(self, n: str, wanted: set) -> Optional[_Material]:
+        best = best_rank = None
+        for exact, _dotted in self._tiers:
+            chosen = rank = None
+            for material in exact.get(n, ()):
+                own = (material.by_name(n), material.black)
+                if (best is None or own[0] < best_rank[0]) and (chosen is None or own <= rank):
+                    chosen, rank = material, own
+            if chosen is not None:
+                best, best_rank = chosen, rank
+            if best is not None and best_rank[0] == 0:
+                break
+        if best is not None:
+            return best
+        options: dict = {}
+        for _exact, dotted in self._tiers:
+            for name, material in dotted.get(n, ()):
+                if name not in wanted and not (material.skin and not (material.names & wanted)):
+                    options[name] = (material.black, len(name)), material
+        return min(options.values(), key=lambda option: option[0])[1] if options else None
+
+
+_CATALOGUES: dict = {}
+_CATALOGUE_LOCK = threading.RLock()
+
+
+def _catalogue(vfs, tiers: list) -> _Catalogue:
+    key = tuple(tuple(vfs.stamp(vpath) for vpath in vpaths) for vpaths in tiers)
+    with _CATALOGUE_LOCK:
+        found = _CATALOGUES.pop(key, None)
+        if found is None:
+            found = _Catalogue([_materials_files(vfs, vpaths) for vpaths in tiers])
+            while len(_CATALOGUES) >= 3:
+                del _CATALOGUES[next(iter(_CATALOGUES))]
+        _CATALOGUES[key] = found
+        return found
 
 
 def build_material_defs(vfs, carid: str, dae_vpaths, needed) -> dict[str, dict]:
     wanted = {n.casefold() for n in needed if n}
     if not wanted:
         return {}
-    needles = [n.encode("utf-8", "replace") for n in wanted]
 
     seen: set[str] = set()
 
@@ -631,85 +777,19 @@ def build_material_defs(vfs, carid: str, dae_vpaths, needed) -> dict[str, dict]:
             car_dirs.append(d)
     if carid:
         car_dirs.append(f"vehicles/{carid}/")
-    tiers = [
-        lambda: files_in(car_dirs),
-        lambda: files_in(["vehicles/common/"]),
-        lambda: files_in(["vehicles/"]),
-    ]
-
-    exact: dict[str, tuple] = {}
-    variants: dict[str, dict[str, tuple]] = {}
-
-    def rank(n: str, key: str, definition: dict) -> tuple:
-        map_to = definition.get("mapTo")
-        by_map = 0 if (not isinstance(map_to, str) or not map_to or map_to.casefold() == n) else 1
-        return by_map, 0 if "black" in key.casefold() else 1
-
-    for tier in tiers:
-        if all(n in exact and exact[n][3][0] == 0 for n in wanted):
-            break
-        tier_exact: dict[str, tuple] = {}
-        for vpath in tier():
-            data = _read_materials_file(vfs, vpath, needles)
-            if not data:
-                continue
-            for key, definition in data.items():
-                if not isinstance(definition, dict) or not isinstance(definition.get("Stages"), list):
-                    continue
-                names = {
-                    n.casefold() for n in (key, definition.get("name"), definition.get("mapTo"))
-                    if isinstance(n, str) and n
-                }
-                if any(".skin." in n for n in names) and not (names & wanted):
-                    continue
-                stage = _surface_stage(definition["Stages"])
-                if stage is None:
-                    continue
-                stage = dict(stage)
-                for flag in (
-                    "alphaTest", "alphaRef", "translucent", "translucentBlendOp",
-                    "doubleSided", "decal",
-                ):
-                    if flag not in stage and flag in definition:
-                        stage[flag] = definition[flag]
-                paint_map = _paint_opacity_value(definition["Stages"])
-                layers = (_overlay_layers(definition["Stages"], stage)
-                          if any(_paint_stage(st) for st in definition["Stages"]) else [])
-                extra_keys: dict = {}
-                if paint_map:
-                    extra_keys["_paintOpacity"] = paint_map
-                if layers:
-                    extra_keys["_layers"] = layers
-                if (_paint_stage(stage) and not (stage.get("baseColorMap") or stage.get("diffuseMap"))
-                        and not stage.get("opacityMap")):
-                    extra_keys["_paintFull"] = True
-                if extra_keys:
-                    stage = dict(stage)
-                    stage.update(extra_keys)
-                for n in names:
-                    entry = (vpath, key, stage, rank(n, key, definition), definition)
-                    if n in wanted:
-                        if ((n not in exact or entry[3][0] < exact[n][3][0])
-                                and (n not in tier_exact or entry[3] <= tier_exact[n][3])):
-                            tier_exact[n] = entry
-                    else:
-                        for i, ch in enumerate(n):
-                            if ch == "." and n[:i] in wanted:
-                                variants.setdefault(n[:i], {})[n] = (
-                                    vpath, key, stage, (1, rank(n, key, definition)[1], len(n)), definition)
-        exact.update(tier_exact)
+    catalogue = _catalogue(vfs, [files_in(car_dirs), files_in(["vehicles/common/"]), files_in(["vehicles/"])])
+    for file in catalogue.problems:
+        if any(n.encode("utf-8", "replace") in file.text for n in wanted):
+            file.report()
 
     out: dict[str, dict] = {}
     for n in wanted:
-        entry = exact.get(n)
-        if entry is None and n in variants:
-            entry = min(variants[n].values(), key=lambda e: e[3])
-        if entry is None:
+        material = catalogue.find(n, wanted)
+        if material is None:
             continue
-        vpath, key, stage, _rank, definition = entry
-        resolved = _resolve_surface_stage(vfs, posixpath.dirname(vpath), stage)
-        if resolved is not None or isinstance(definition.get("Stages"), list):
-            out[n] = {"name": key, "file": vpath, "stage": resolved, "definition": definition}
+        definition = material.definition
+        resolved = _resolve_surface_stage(vfs, posixpath.dirname(material.vpath), material.stage)
+        out[n] = {"name": material.key, "file": material.vpath, "stage": resolved, "definition": definition}
     return out
 
 

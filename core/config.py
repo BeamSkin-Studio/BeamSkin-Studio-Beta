@@ -121,8 +121,46 @@ VARIANT_LABELS = {
 }
 
 
+VARIANT_CONFIGS = {
+    "md_series:armor": "md_60_armored_police",
+    "md_series:box": "md_60_cargobox",
+    "md_series:bus": "md_60_schoolbus",
+    "midtruck:ambulance": "6x6_shelter_diesel",
+    "pickup:box": "d45_cargobox_A",
+    "van:box": "deliverytruck",
+}
+
+
 def get_variant_label(carid: str, suffix: str, default: str) -> str:
     key = f"{carid.lower()}:{(suffix or '').strip().lower()}"
     if key in VARIANT_LABELS:
         return VARIANT_LABELS[key]
     return user_variant_info(carid, suffix).get("label") or default
+
+
+def _skin_material_base(mat_key: str) -> str:
+    parts = mat_key.split(".")
+    return ".".join(parts[:-2] if len(parts) > 2 else parts[:1]).casefold()
+
+
+def is_variant_material(carid: str, variant_suffix: str, mat_key: str) -> bool:
+    if not variant_suffix:
+        return False
+    suffix = variant_suffix.strip()
+    try:
+        from core.model_preview.skin_template import variant_materials
+        own = variant_materials(carid, suffix)
+    except Exception as e:
+        print(f"[WARNING] is_variant_material: {type(e).__name__}: {e}")
+        own = None
+    base = _skin_material_base(mat_key)
+    if own is not None:
+        return base in own
+    return base == suffix.casefold()
+
+
+def material_match_prefix(template_name: str) -> str:
+    parts = template_name.split(".")
+    if len(parts) > 2:
+        return ".".join(parts[:-1]) + "."
+    return f"{parts[0]}.skin."

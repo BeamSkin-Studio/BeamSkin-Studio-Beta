@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import copy
+import dataclasses
+import functools
 import inspect
 import json
 import numpy as np
@@ -43,12 +45,16 @@ from core.model_preview import store
 from core.model_preview.dae_geometry import DaeParseError, PreviewModel
 from core.model_preview.group_visibility import auto_visible_group_names
 from core.model_preview.mesh_matching import match_mesh_names
-from core.model_preview.sources import PreviewSource, load_source
-from core.model_preview.preview_jobs import PreviewJobs, sources_job, surface_job, texture_job
+from core.model_preview.sources import PreviewSource, load_source, prefetch as prefetch_source
+from core.model_preview.preview_jobs import (PreviewJobs, UserPictures, drawn_image, forget_textures, rest_job,
+                                             sources_job, start_textures, surface_job, template_vpaths,
+                                             texture_job, texture_vpaths)
 from core.model_preview import renderers
+from core.model_preview import gc_pause
 from core.model_preview import environment as env_mod
 from core.model_preview import exporter_mod
 from core.model_preview import material as material_mod
+from core.model_preview import mip_cache
 from gui.theme import COLORS, font
 from gui.components.exporter_mod_dialog import exporter_gate, run_exporter_dialog
 from gui.components.dialog_kit import DialogShell, kind_badge
@@ -59,6 +65,7 @@ from gui.components.panel_kit import (
     CardFrame as _CardFrame,
     ConfigRow as _ConfigRow,
     StatusLabel as _StatusLabel,
+    ViewNote as _ViewNote,
     WrapLabel as _WrapLabel,
     car_display_name as _car_display_name,
     card as _card,
@@ -90,6 +97,7 @@ _HAYSTACK_ROLE = Qt.UserRole + 1
 _GLASS_TOKENS = ("glass", "window", "windshield", "windscreen", "backlight")
 
 
+@functools.lru_cache(maxsize=16384)
 def _is_glass(name: str) -> bool:
     low = name.lower()
     return any(tok in low for tok in _GLASS_TOKENS)
@@ -103,6 +111,7 @@ def _is_interior(name: str) -> bool:
     return any(tok in low for tok in _PLAIN_TOKENS)
 
 
+@functools.lru_cache(maxsize=16384)
 def _is_plain(name: str) -> bool:
     return _is_interior(name) and not _is_glass(name)
 
@@ -160,10 +169,10 @@ def _model_error(exc) -> str:
     return "The model couldn\u2019t be loaded. " + describe(exc)
 
 
-def _stack_files(layers) -> list:
+def _stack_files(layers, skin) -> list:
     from core.model_preview.layer_stack import stack_files
     try:
-        return stack_files(layers)
+        return stack_files(layers, skin)
     except Exception:
         return []
 
@@ -275,13 +284,33 @@ class _LoadingOverlay(QWidget):
         self.detail.setText(text)
 
 
+def _parts_summary(model: PreviewModel) -> str:
+    active = sum(1 for g in model.groups if g.active)
+    parts = len({g.part for g in model.groups if g.active and g.part})
+    return (f"{parts} parts, {active} meshes"
+            + (f"  ·  {len(model.warnings)} note(s)" if model.warnings else ""))
+
+
+def _structure(model: PreviewModel) -> tuple:
+    return (model.uv_set_count, model.skin_materials, model.variant_skin_materials,
+            [(g.name, g.node, g.material, g.has_uv, g.uv_sets, g.uv_fallback, g.source, g.part, g.active)
+             for g in model.groups])
+
+
+def _settle_uv_sets(model: PreviewModel) -> None:
+    if model.uv_set_count < 2:
+        for group in model.groups:
+            group.uv_fallback = False
+
+
 class _LoadWorker(QThread):
     done = Signal(int, object, str)
 
     def __init__(self, token: int, source: PreviewSource, uv_set: int = 0,
                  chosen_parts: dict | None = None, mesh_names=None, variant: str = "",
-                 parent=None, game_placements=None, config_entry=None):
+                 parent=None, game_placements=None, config_entry=None, on_materials=None):
         super().__init__(parent)
+        self._on_materials = on_materials
         self._config_entry = config_entry
         self._token = token
         self._source = source
@@ -295,7 +324,6 @@ class _LoadWorker(QThread):
         try:
             source = self._source
             if self._config_entry is not None:
-                import dataclasses
                 from core.model_preview import configs as configs_mod
                 chosen = configs_mod.read_config(self._config_entry)
                 if chosen is None:
@@ -306,14 +334,18 @@ class _LoadWorker(QThread):
                 roots = tuple(dict.fromkeys(
                     tuple(source.extra_roots) + configs_mod.roots_for(self._config_entry)))
                 source = dataclasses.replace(source, extra_roots=roots)
-            model = load_source(
-                source,
-                self._uv_set,
-                self._chosen_parts,
-                self._mesh_names,
-                self._variant,
-                game_placements=self._game_placements,
-            )
+            with gc_pause.gc_paused(linger=True):
+                model = load_source(
+                    source,
+                    self._uv_set,
+                    self._chosen_parts,
+                    self._mesh_names,
+                    self._variant,
+                    game_placements=self._game_placements,
+                    on_materials=self._on_materials,
+                    used_first=self._config_entry is not None,
+                )
+            _settle_uv_sets(model)
             self.done.emit(self._token, model, "")
         except (DaeParseError, ValueError, OSError) as e:
             print(f"[WARNING] model preview: model load failed: {type(e).__name__}: {e}")
@@ -501,21 +533,29 @@ class ModelPreviewPanel(QWidget):
         self._chain: list = []
         self._chain_pos = -1
         self._failed_specs: set = set()
+        self._renderer_problems: list = []
         self._demoted_software = False
         self._renderer_note = ""
         self._cur_image: QImage | None = None
         self._cur_full = False
         self._cur_material = None
         self._cur_variant_material = None
+        self._exact: bool | None = None
         self._surface_materials: dict = {}
         self._layered_materials: dict = {}
         self._layered_loaded = False
         self._env_id = env_mod.get_preference()
         self._stage: dict | None = None
         self._custom_layers: list = []
+        self._skin_extras: dict = {}
         self._layer_images: dict = {}
+        self._layer_files: tuple = (None, {})
+        self._layers_busy = False
         self._layers_sig = None
         self._stack_mode = False
+        self._tex_mode = None
+        self._skin_templates: dict = {}
+        self._templates_for = None
         self._stage_resolve = None
         self._window_layers: list = []
         self._win_busy = False
@@ -526,30 +566,41 @@ class ModelPreviewPanel(QWidget):
         self._material_cache: tuple | None = None
         self.viewport3d = _NullViewport()
         self._forced = False
+        self._skin_files: tuple = ([], [])
         self._texture_cache: dict[tuple, QImage | None] = {}
-        self._texture_entries: list[tuple[str, str]] = []
+        self._pictures = UserPictures(self._load_image)
         try:
             self._loader_takes_full = len(inspect.signature(texture_loader).parameters) >= 2
         except (TypeError, ValueError):
             self._loader_takes_full = False
 
         self._jobs = PreviewJobs(self)
+        if QApplication.instance() is not None:
+            QApplication.instance().aboutToQuit.connect(self._wait_for_threads)
         self._jobs.finished.connect(self._on_job_done)
+        self._jobs.finished.connect(self._draw_if_complete)
+        self._rest_timer = QTimer(self)
+        self._rest_timer.setSingleShot(True)
+        self._rest_timer.setInterval(120)
+        self._rest_timer.timeout.connect(self._read_rest)
+        self._rows_timer = QTimer(self)
+        self._rows_timer.setSingleShot(True)
+        self._rows_timer.setInterval(15)
+        self._rows_timer.timeout.connect(self._make_other_rows)
+        self._list_timer = QTimer(self)
+        self._list_timer.setSingleShot(True)
+        self._list_timer.setInterval(600)
+        self._list_timer.timeout.connect(self._show_configs)
+        self._rest_waiting = None
         self._tex_debounce = QTimer(self)
         self._tex_debounce.setSingleShot(True)
         self._tex_debounce.timeout.connect(self._submit_texture_job)
         self._submitted_stamp: tuple | None = None
-        self._plain_key: tuple | None = None
+        self._skin_keys: tuple = (None, None)
         self._surface_busy = False
         self._tex_busy = False
         self._tex_reason = "load"
-        self._badge_dots = 0
-        self._badge_anim = QTimer(self)
-        self._badge_anim.setInterval(350)
-        self._badge_anim.timeout.connect(self._tick_badge)
-        self._badge_hide_timer = QTimer(self)
-        self._badge_hide_timer.setSingleShot(True)
-        self._badge_hide_timer.timeout.connect(lambda: self._badge.hide())
+        self._note_reason = "load"
 
         self._dirty = False
         self._applied_stamp: tuple | None = None
@@ -583,9 +634,11 @@ class ModelPreviewPanel(QWidget):
         self._viewport_stack.setContentsMargins(0, 0, 0, 0)
         self._loading = _LoadingOverlay()
         self._viewport_stack.addWidget(self._loading)
+        self._note = _ViewNote(self._viewport_host, self._loading)
         self._loading_hide_timer = QTimer(self)
         self._loading_hide_timer.setSingleShot(True)
         self._loading_hide_timer.timeout.connect(self._finish_loading)
+        self._cover_waits = False
         view_lay.addWidget(self._viewport_host, 1)
 
         status_bar = QFrame()
@@ -611,47 +664,7 @@ class ModelPreviewPanel(QWidget):
         sb.addWidget(self.sidebar_btn)
         view_lay.addWidget(status_bar)
 
-        self._badge = QFrame(self)
-        self._badge.setObjectName("mpv_texture_status")
-        self._badge.setAttribute(Qt.WA_TransparentForMouseEvents, True)
-        badge_layout = QVBoxLayout(self._badge)
-        badge_layout.setContentsMargins(28, 22, 28, 22)
-        badge_layout.setSpacing(12)
-        self._badge_label = QLabel("")
-        self._badge_label.setAlignment(Qt.AlignCenter)
-        self._badge_label.setFont(font(13, "bold"))
-        self._badge_label.setWordWrap(True)
-        badge_layout.addWidget(self._badge_label)
-        self._badge_bar = QProgressBar()
-        self._badge_bar.setRange(0, 0)
-        self._badge_bar.setTextVisible(False)
-        self._badge_bar.setFixedHeight(8)
-        badge_layout.addWidget(self._badge_bar)
-        self._badge.setFixedSize(300, 100)
-        c = COLORS
-        self._badge.setStyleSheet(f"""
-            QFrame#mpv_texture_status {{
-                background:{c.get('card_bg', '#26262c')};
-                border:1px solid {c.get('border', '#3a3a42')}; border-radius:10px;
-            }}
-            QLabel {{ color:{c.get('text', '#ffffff')}; background:transparent; }}
-            QProgressBar {{
-                background:{c.get('app_bg', '#18181c')}; border:none; border-radius:4px;
-            }}
-            QProgressBar::chunk {{
-                background:{c.get('accent', '#4a9eff')}; border-radius:4px;
-            }}
-        """)
-        self._badge.hide()
         self._viewport_host.installEventFilter(self)
-
-        self._interaction_overlay = QFrame(self)
-        self._interaction_overlay.setObjectName("mpv_busy_overlay")
-        self._interaction_overlay.setAttribute(Qt.WA_StyledBackground, True)
-        self._interaction_overlay.setStyleSheet(
-            "QFrame#mpv_busy_overlay { background:rgba(16, 16, 18, 155); }"
-        )
-        self._interaction_overlay.hide()
         self._splitter.addWidget(view_card)
 
         side_scroll = QScrollArea()
@@ -735,6 +748,8 @@ class ModelPreviewPanel(QWidget):
         self.config_list.setSelectionMode(QListWidget.SingleSelection)
         self.config_list.itemClicked.connect(self._on_config_clicked)
         self.config_list.itemActivated.connect(self._on_config_clicked)
+        self.config_list.verticalScrollBar().valueChanged.connect(self._make_rows_in_sight)
+        self.config_list.verticalScrollBar().rangeChanged.connect(self._make_rows_in_sight)
         cfg.addWidget(self.config_list, 1)
 
         self.config_info = _WrapLabel("")
@@ -756,14 +771,6 @@ class ModelPreviewPanel(QWidget):
         side.addWidget(self.model_card)
 
         self.texture_card, tex, self.h_texture = _card(_t("model_preview.skin_texture", "Skin texture"))
-        self.texture_combo = QComboBox()
-        self.texture_combo.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
-        self.texture_combo.setMinimumContentsLength(8)
-        self.texture_combo.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Fixed)
-        self.texture_combo.setMinimumWidth(0)
-        self.texture_combo.currentIndexChanged.connect(self._apply_texture)
-        tex.addWidget(self.texture_combo)
-
         self.texture_empty = _WrapLabel(_t("model_preview.no_texture",
                                            "No skin texture selected yet. The car shows its stock look."))
         self.texture_empty.setProperty("muted", True)
@@ -1049,6 +1056,12 @@ class ModelPreviewPanel(QWidget):
         self._config_entry = None
         self._pending_source = None
         self._config_rows: dict = {}
+        self._rows_to_make: dict = {}
+        self._rows_wait = False
+        self._list_waits = False
+        self._parts_wait: tuple | None = None
+        self._pictures_due: set = set()
+        self._pictures_asked: set = set()
 
         self._update_texture_visibility()
         self.apply_theme()
@@ -1091,6 +1104,8 @@ class ModelPreviewPanel(QWidget):
             self.beamng_parts_status.setVisible(False)
         open_ = (not configs) or self._parts_open
         self.parts_body.setVisible(open_)
+        if open_:
+            self._show_parts()
         self.parts_toggle_btn.setVisible(configs)
         self.parts_toggle_btn.setText(("Hide ▴" if self._parts_open else "Show ▾") if configs else "")
         self.parts_label.setText((_t("model_preview.parts_config", "Parts of this config") if configs
@@ -1140,13 +1155,40 @@ class ModelPreviewPanel(QWidget):
             return
         if force:
             self._configs_car = None
-        from core.model_preview.preview_jobs import configs_job
+        from core.model_preview.preview_jobs import config_list_job
         carid, variant = self._carid, self._variant or ""
+        self.config_info.setText(_t("model_preview.finding_configs", "Looking for configurations…"))
+        self._jobs.cancel("config_pictures")
+        self._jobs.submit("configs", lambda: config_list_job(carid, variant), queue="side")
+
+    def _submit_config_pictures_job(self, keys=None):
+        from core.model_preview.preview_jobs import config_pictures_job
+        asked = self._pictures_due & (self._pictures_asked | set(keys)) if keys is not None \
+            else set(self._pictures_due)
+        carid, entries = self._carid, [e for e in self._configs if e.key in asked]
+        if not carid or not entries:
+            return
+        self._pictures_asked = asked
         thumb = _ConfigRow.THUMB
         ratio = max(1.0, self.devicePixelRatioF() or 1.0)
         size = (int(thumb.width() * ratio), int(thumb.height() * ratio))
-        self.config_info.setText(_t("model_preview.finding_configs", "Looking for configurations…"))
-        self._jobs.submit("configs", lambda: configs_job(carid, size, variant), side=True)
+        self._jobs.submit("config_pictures", lambda: config_pictures_job(carid, entries, size),
+                          queue="side")
+
+    def _on_config_pictures(self, token: int, result, error: str):
+        if not self._jobs.is_current("config_pictures", token) or error or result is None:
+            return
+        carid, images = result
+        if carid != self._carid:
+            return
+        self._pictures_due -= self._pictures_asked
+        self._pictures_asked = set()
+        self._config_images.update(images)
+        for key, image in images.items():
+            item = self._config_rows.get(key)
+            row = self.config_list.itemWidget(item) if item is not None else None
+            if isinstance(row, _ConfigRow):
+                row.set_image(image)
 
     def _on_configs(self, token: int, result, error: str):
         if not self._jobs.is_current("configs", token):
@@ -1157,21 +1199,36 @@ class ModelPreviewPanel(QWidget):
             self._configs_car = self._configs_key()
             self._configs = []
         else:
-            carid, entries, images = result
+            carid, entries = result
             if carid != self._carid:
                 return
             self._configs_car = self._configs_key()
             self._configs = list(entries)
-            self._config_images = dict(images)
             keep = self._config_entry.key if self._config_entry is not None else None
             self._config_entry = next((e for e in self._configs if e.key == keep), None)
-        self._fill_configs()
         pending, self._pending_source = self._pending_source, None
-        if pending is not None and self._configs_mode():
-            if self._config_entry is None:
-                self._config_entry = self._initial_config()
-                self._mark_active_config()
-            self._start_load(pending)
+        self._pictures_due, self._pictures_asked = {e.key for e in self._configs}, set()
+        self._list_waits = True
+        if pending is None or not self._configs_mode():
+            self._show_configs()
+            return
+        if self._config_entry is None:
+            self._config_entry = self._initial_config()
+        self._start_load(pending)
+        self._list_timer.start()
+        keys = [e.key for e in self._configs]
+        at = keys.index(self._config_entry.key) if self._config_entry is not None else 0
+        self._submit_config_pictures_job(keys[max(0, at - 7):max(8, at + 1)])
+
+    def _show_configs(self):
+        self._list_timer.stop()
+        if not self._list_waits:
+            return
+        self._list_waits = False
+        self._fill_configs()
+        if self._model is not None:
+            self._update_config_info(_parts_summary(self._model))
+        self._rest_timer.start()
 
     def _initial_config(self):
         if not self._configs:
@@ -1182,6 +1239,10 @@ class ModelPreviewPanel(QWidget):
             return hit
         vanilla = [e for e in self._configs if e.origin == "vanilla"]
         if self._variant:
+            from core.model_preview import configs as configs_mod
+            hit = configs_mod.with_body_of(vanilla, self._carid, self._variant)
+            if hit is not None:
+                return hit
             key = self._variant.strip().casefold()
             shipped = vanilla + sorted((e for e in self._configs if e.origin == "mod"),
                                        key=lambda e: e.stem.casefold())
@@ -1197,16 +1258,19 @@ class ModelPreviewPanel(QWidget):
         return next((e for e in vanilla if e.is_default), None) or (vanilla or self._configs)[0]
 
     def _fill_configs(self):
+        self._rows_wait = True
         self.config_list.clear()
         self._config_rows = {}
+        self._rows_to_make = {entry.key: entry for entry in self._configs}
+        size = QSize(10, 0)
         for entry in self._configs:
             item = QListWidgetItem()
             item.setData(Qt.UserRole, entry.key)
-            row = _ConfigRow(entry, self._config_images.get(entry.key))
-            item.setSizeHint(QSize(10, row.sizeHint().height()))
+            item.setSizeHint(size)
             self.config_list.addItem(item)
-            self.config_list.setItemWidget(item, row)
             self._config_rows[entry.key] = item
+            if size.height() == 0:
+                size = self._make_config_row(entry.key)
         counts = {}
         for e in self._configs:
             counts[e.origin] = counts.get(e.origin, 0) + 1
@@ -1218,12 +1282,55 @@ class ModelPreviewPanel(QWidget):
         self._origin_btns[0].setText(f"All {len(self._configs)}" if self._configs else "All")
         self._filter_configs()
         self._mark_active_config()
+        self._rows_wait = False
+        self._make_rows_in_sight()
         if not self._configs:
             self.config_info.setText(_t(
                 "model_preview.no_configs",
                 "No configurations found for this car. The model is shown with its default parts."))
 
+    def _make_config_row(self, key) -> QSize:
+        entry, item = self._rows_to_make.pop(key), self._config_rows[key]
+        row = _ConfigRow(entry, self._config_images.get(key))
+        size = QSize(10, row.sizeHint().height())
+        if item.sizeHint() != size:
+            item.setSizeHint(size)
+        self.config_list.setItemWidget(item, row)
+        if self._config_entry is not None and key == self._config_entry.key:
+            row.set_active(True)
+        return size
+
+    def _make_rows_in_sight(self, *_):
+        if self._rows_wait or not self._rows_to_make:
+            return
+        view = self.config_list.viewport().rect()
+        keys = []
+        for key in self._rows_to_make:
+            item = self._config_rows.get(key)
+            if item is not None and not item.isHidden() and self.config_list.visualItemRect(item).intersects(view):
+                keys.append(key)
+        for key in keys:
+            if key in self._rows_to_make:
+                self._make_config_row(key)
+        if self._pictures_due:
+            shown = [key for key in self._pictures_due if key not in self._rows_to_make]
+            if not self._pictures_asked.issuperset(shown):
+                self._submit_config_pictures_job(shown)
+
+    def _make_other_rows(self):
+        until = time.perf_counter() + 0.008
+        for key in list(self._rows_to_make):
+            self._make_config_row(key)
+            if time.perf_counter() > until:
+                break
+        if self._rows_to_make:
+            self._rows_timer.start()
+        elif self._pictures_due and self._pictures_asked != self._pictures_due:
+            self._submit_config_pictures_job()
+
     def _filter_configs(self):
+        if self._list_waits:
+            return
         terms = self.config_search.text().casefold().split()
         origin = {1: "vanilla", 2: "mod", 3: "custom"}.get(self._origin_group.checkedId())
         by_key = {e.key: e for e in self._configs}
@@ -1237,6 +1344,7 @@ class ModelPreviewPanel(QWidget):
             hide = (origin is not None and e.origin != origin) or not all(t in hay for t in terms)
             item.setHidden(hide)
             shown += 0 if hide else 1
+        self._make_rows_in_sight()
         if self._configs and shown == 0:
             self.config_info.setText(_t("model_preview.no_config_match", "No configuration matches."))
         elif self._configs:
@@ -1365,6 +1473,7 @@ class ModelPreviewPanel(QWidget):
         self._chain = renderers.build_chain(pref)
         self._forced = pref != renderers.AUTO
         self._failed_specs = set()
+        self._renderer_problems = []
         self._demoted_software = False
         self._gl_error = ""
         self._renderer_note = ""
@@ -1393,6 +1502,7 @@ class ModelPreviewPanel(QWidget):
                 last_error = f"{renderers.spec_name(spec)}: {type(e).__name__}: {e}"
                 print(f"[WARNING] model preview: could not create {renderers.spec_name(spec)} viewport: {last_error}")
                 self._failed_specs.add(spec)
+                self._renderer_problems.append(last_error)
                 continue
             self._chain_pos = i
             self._install_viewport(vp, spec)
@@ -1410,6 +1520,8 @@ class ModelPreviewPanel(QWidget):
         vp.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
         vp.glError.connect(lambda message, vp=vp: self._on_gl_error(message, vp))
         vp.rendererInfo.connect(lambda desc, software, vp=vp: self._on_renderer_info(desc, software, vp))
+        if hasattr(vp, "frameDrawn"):
+            vp.frameDrawn.connect(self._on_frame_drawn)
         old = self.viewport3d
         if isinstance(old, QWidget) and old is not vp:
             self._viewport_stack.removeWidget(old)
@@ -1420,6 +1532,13 @@ class ModelPreviewPanel(QWidget):
         self.viewport3d = vp
         vp.set_background(QColor(COLORS.get("app_bg", "#18181c")))
         exact = hasattr(vp, "set_layered_materials")
+        mip_cache.set_wanted(exact)
+        other_kind, self._exact = self._exact not in (None, exact), exact
+        if other_kind:
+            self._forget_textures()
+        if hasattr(vp, "materials_pending"):
+            vp.materials_pending = lambda: self._surface_busy or not self._loading.isHidden()
+            vp.covered = lambda: not self._loading.isHidden() and not self._shows_next()
         self.env_row.setVisible(exact)
         if exact:
             vp.set_environment(self._env_id)
@@ -1427,32 +1546,51 @@ class ModelPreviewPanel(QWidget):
         self._apply_exposure(vp)
         if self._model is not None:
             vp.set_model(self._model)
-            vp.set_unskinned_groups({g.name for g in self._model.groups if _is_glass(g.name)})
-            vp.set_plain_groups({g.name for g in self._model.groups if _is_plain(g.name)})
-            vp.set_skin_groups(self._viewport_skin_group_names(self._model))
-            vp.set_variant_material(
-                self._cur_variant_material, self._variant_skin_group_names(self._model),
-                full_res=self._cur_full)
+            self._push_groups(self._model)
             if exact or not getattr(self._surface_materials, "partial", False):
                 vp.set_surface_materials(self._surface_materials)
             else:
                 vp.set_surface_materials({k: v for k, v in self._surface_materials.items() if v is not None})
             if exact:
                 vp.set_layered_materials(self._layered_materials)
+                self._push_skin_templates()
             vp.set_surface_assignments(self._surface_assignments(self._model))
             vp.set_visible_groups(self._checked(), refit=True)
         if self._cur_material is not None:
             vp.set_material(self._cur_material, full_res=self._cur_full)
-            vp.set_palette_colors([(c.redF(), c.greenF(), c.blueF()) for c in self._paint_colors])
         elif self._cur_image is not None:
             vp.set_texture_image(self._cur_image, full_res=self._cur_full)
+        self._send_paints()
         self._gl_error = ""
-        if (exact and self._model is not None and self._surface_materials
+        self._win_sig = None
+        if other_kind:
+            self._open_textures_again()
+        elif (exact and self._model is not None and self._surface_materials
                 and not self._layered_loaded and not self._surface_busy):
             self._submit_surface_job(self._model)
         elif (not exact and self._model is not None and getattr(self._surface_materials, "partial", False)
                 and not self._surface_busy):
             self._submit_surface_job(self._model)
+        if self._model is not None:
+            self._submit_window_job(force=False)
+
+    def _forget_textures(self):
+        self._cur_image = self._cur_material = self._cur_variant_material = None
+        self._pictures = UserPictures(self._load_image)
+        self._texture_cache = {}
+        self._material_cache = None
+        self._window_image_cache = {}
+        self._layer_images, self._layer_files = {}, (None, {})
+        self._skin_templates, self._templates_for = {}, None
+
+    def _open_textures_again(self):
+        if self._model is not None:
+            self._submit_surface_job(self._model)
+        if self._custom_layers or self._skin_extras:
+            self._submit_layers_job()
+        if self._stage or any(self._skin_files):
+            self._tex_debounce.stop()
+            self._submit_texture_job()
 
     def _on_renderer_info(self, description: str, software: bool, vp):
         if vp is not self.viewport3d:
@@ -1469,7 +1607,10 @@ class ModelPreviewPanel(QWidget):
             if later:
                 self._demoted_software = True
                 note = "OpenGL was software-only, switched automatically"
+                self._renderer_problems.append(f"{description}: no graphics card used")
                 QTimer.singleShot(0, lambda i=later[0], n=note: self._activate(i, n))
+                return
+        renderers.remember(description, "; ".join(self._renderer_problems))
 
     def _on_gl_error(self, message: str, vp=None):
         if vp is not None and vp is not self.viewport3d:
@@ -1478,6 +1619,7 @@ class ModelPreviewPanel(QWidget):
         spec = self._chain[self._chain_pos] if 0 <= self._chain_pos < len(self._chain) else None
         if spec is not None:
             self._failed_specs.add(spec)
+            self._renderer_problems.append(f"{renderers.spec_name(spec)}: {message}")
         if not self._forced:
             later = [i for i in range(len(self._chain))
                      if self._chain[i] not in self._failed_specs]
@@ -1493,6 +1635,7 @@ class ModelPreviewPanel(QWidget):
         if spec is not None:
             self.renderer_label.setText(f"Renderer: {renderers.spec_name(spec)} \u2014 couldn\u2019t start")
         renderers.set_active("")
+        renderers.remember("", "; ".join(self._renderer_problems) or message)
         self.status.setText(f"The 3D preview couldn\u2019t start. {_describe_error_text(message)} {hint}")
 
     def _style_paint_buttons(self):
@@ -1510,32 +1653,32 @@ class ModelPreviewPanel(QWidget):
 
     def _send_paints(self):
         if self.viewport3d is not None:
-            self.viewport3d.set_palette_colors(
-                [(c.redF(), c.greenF(), c.blueF()) for c in self._paint_colors])
+            colors = [(c.redF(), c.greenF(), c.blueF()) for c in self._paint_colors]
+            self.viewport3d.set_palette_colors(colors)
+            if hasattr(self.viewport3d, "set_paint_colors"):
+                self.viewport3d.set_paint_colors(colors if self._stack_paints() else None)
 
-    def _push_texture(self, image, full: bool):
-        self.paint_row.setVisible(False)
+    def _stack_paints(self) -> bool:
+        skin = self._skin_extras
+        return self._stack_active() and bool(
+            skin.get("color_map_path") or (skin.get("emissive_dds_path") and skin.get("glow_paint_color")))
+
+    def _show_paints(self):
+        if self._cur_material is None:
+            self.paint_row.setVisible(self._stack_paints())
+        self._send_paints()
+
+    def _push_skins(self, image, variant_image, full: bool):
         self._cur_image, self._cur_full = image, full
         self._cur_material = None
-        self._cur_variant_material = None
-        self._update_surface_paint(None)
-        if self.viewport3d is not None:
-            self.viewport3d.set_material(None)
-            self.viewport3d.set_variant_material(None, set())
-            self.viewport3d.set_texture_image(image, full_res=full)
-            self._push_surface_assignments()
-
-    def _push_variant_texture(self, image, full: bool):
-        self.paint_row.setVisible(False)
-        self._cur_image, self._cur_full = image, full
-        self._cur_material = None
+        self._show_paints()
         self._cur_variant_material = (
-            material_mod.PreviewMaterial(albedo=image) if image is not None else None
+            material_mod.PreviewMaterial(albedo=variant_image) if variant_image is not None else None
         )
         self._update_surface_paint(None)
         if self.viewport3d is not None:
             self.viewport3d.set_material(None)
-            self.viewport3d.set_texture_image(None, full_res=full)
+            self.viewport3d.set_texture_image(image, full_res=full)
             self.viewport3d.set_variant_material(
                 self._cur_variant_material,
                 self._variant_skin_group_names(self._model),
@@ -1599,8 +1742,12 @@ class ModelPreviewPanel(QWidget):
 
     def _stop_surface_busy(self):
         self._surface_busy = False
+        self._rest_timer.start()
         if not self._tex_busy and not self._win_busy:
-            self._hide_badge()
+            self._note.clear()
+
+    def _stock_full_res(self) -> bool:
+        return bool(self.full_res_check.isChecked())
 
     def _submit_surface_job(self, model: PreviewModel):
         self._jobs.cancel("surfaces")
@@ -1618,13 +1765,14 @@ class ModelPreviewPanel(QWidget):
         defs = {key: value for key, value in (defs or {}).items() if key in used}
         if not defs or vfs is None:
             self._stop_surface_busy()
+            self._take_templates({})
             return
         loader = self._load_image
         self._surface_busy = True
-        self._show_badge("load")
+        self._note_loading()
         self.status.setText("Loading textures…")
         layered = hasattr(self.viewport3d, "set_layered_materials")
-        paint, full = getattr(self, "_surface_paint", None), bool(self._cur_full)
+        paint, full = getattr(self, "_surface_paint", None), self._stock_full_res()
         template = (self._carid or "", self._variant or "",
                     tuple(getattr(model, "variant_skin_materials", ()) or ())) if self._carid else None
         self._submit_window_job(force=False)
@@ -1642,7 +1790,7 @@ class ModelPreviewPanel(QWidget):
         self._layered_materials = {}
         self._layered_loaded = False
         self._tex_busy = False
-        self._plain_key = None
+        self._skin_keys = (None, None)
         self._submitted_stamp = None
         self._applied_stamp = None
         self._pending_stamp = None
@@ -1651,13 +1799,10 @@ class ModelPreviewPanel(QWidget):
         self._stage = None
         self._stage_resolve = None
         self._stage_uv_flag = None
-        self._texture_entries = []
-        self.texture_combo.blockSignals(True)
-        self.texture_combo.clear()
-        self.texture_combo.blockSignals(False)
+        self._skin_files = ([], [])
         self._update_texture_visibility()
-        self._hide_badge()
-        self._push_texture(None, self._cur_full)
+        self._note.clear()
+        self._push_skins(None, None, self._cur_full)
 
     def set_car(
         self,
@@ -1679,7 +1824,10 @@ class ModelPreviewPanel(QWidget):
         if car_changed:
             self._clear_car_texture_state()
             self._jobs.cancel("configs")
+            self._jobs.cancel("config_pictures")
             self._configs, self._config_images, self._config_rows = [], {}, {}
+            self._rows_to_make, self._pictures_due, self._pictures_asked = {}, set(), set()
+            self._list_waits = False
             self._configs_car = None
             self._config_entry = None
             self._pending_source = None
@@ -1701,6 +1849,7 @@ class ModelPreviewPanel(QWidget):
             self.model_combo.blockSignals(False)
             self._update_model_label()
             self._show_model(None)
+            mip_cache.clear()
             self._end_loading()
             self.status.setText("Select a car to preview.")
             return
@@ -1919,6 +2068,8 @@ class ModelPreviewPanel(QWidget):
         if self._configs_mode():
             if self._configs_car != self._configs_key():
                 self._pending_source = self._sources[index]
+                want = self._wanted_uv()
+                prefetch_source(self._sources[index], _DEFAULT_UV_SET if want is None else want)
                 return
             if self._config_entry is None:
                 self._config_entry = self._initial_config()
@@ -1935,31 +2086,21 @@ class ModelPreviewPanel(QWidget):
         self.model_label.setVisible(bool(self.model_label.text()) and len(self._sources) <= 1)
 
     def _update_texture_visibility(self):
-        n = len(self._texture_entries)
-        self.texture_combo.setVisible(n > 1)
-        self.texture_empty.setVisible(n == 0)
+        self.texture_empty.setVisible(not any(self._skin_files))
 
-    def set_textures(self, entries: list[tuple[str, str]]):
-        previous = self.texture_combo.currentData()
-        self._texture_entries = [(label, path) for label, path in entries if path and os.path.isfile(path)]
-        self.texture_combo.blockSignals(True)
-        self.texture_combo.clear()
-        for label, path in self._texture_entries:
-            self.texture_combo.addItem(label, path)
-        if previous:
-            i = self.texture_combo.findData(previous)
-            if i >= 0:
-                self.texture_combo.setCurrentIndex(i)
-        self.texture_combo.blockSignals(False)
+    def set_textures(self, skins: list[str], variant_skins: list[str] = ()):
+        self._skin_files = tuple([path for path in paths if path] for paths in (skins, variant_skins))
         self._update_texture_visibility()
         self._apply_texture()
 
     def _on_full_res_toggled(self, checked: bool):
         store.set_option("full_res_textures", bool(checked))
         self._apply_texture()
+        if self._custom_layers or self._skin_extras:
+            self._submit_layers_job()
         self._submit_window_job(force=False)
 
-    _WINDOW_FILE_KEYS = ("dds_path", "opacity_map_path", "roughness_map_path", "metallic_map_path",
+    _WINDOW_FILE_KEYS = ("dds_path", "opacity_map_path", "emissive_dds_path", "roughness_map_path", "metallic_map_path",
                          "normal_map_path", "opacity_detail_map_path", "roughness_detail_map_path",
                          "metallic_detail_map_path", "inside_dds_path", "inside_opacity_map_path",
                          "inside_roughness_map_path", "inside_metallic_map_path",
@@ -1985,7 +2126,7 @@ class ModelPreviewPanel(QWidget):
             self._jobs.cancel("windows")
             self._win_busy, self._win_sig, self._win_model = False, None, None
             vp.set_window_materials(())
-            self._finish_badge_if_idle()
+            self._finish_note()
             return
         full = bool(self.full_res_check.isChecked())
         sig = (id(model), repr(self._window_layers), full)
@@ -1994,19 +2135,28 @@ class ModelPreviewPanel(QWidget):
         self._win_sig = sig
         self._win_busy = True
         if not self._tex_busy and not self._surface_busy:
-            self._show_badge("load", "Loading window artwork")
+            self._note_loading(text="Loading window artwork")
         from core.model_preview.window_layers import build_window_materials
         layers, loader, cache = copy.deepcopy(self._window_layers), self._load_image, self._window_image_cache
+        cap = 4096 if full else 2048
         self._jobs.submit("windows", lambda: (model, build_window_materials(
-            model, layers, lambda path: loader(path, full), 4096 if full else 2048,
-            image_cache=cache)), priority=1)
+            model, layers, lambda path, red: drawn_image(path, full, loader, cap, red), cap,
+            image_cache=cache)), queue="art")
 
-    def _finish_badge_if_idle(self):
-        if self._tex_busy or self._surface_busy or self._win_busy or not hasattr(self, "_badge"):
+    _NOTES = {"load": "Loading textures", "update": "Updating textures", "reload": "Reloading textures"}
+
+    def _note_loading(self, reason: str = "load", text: str = ""):
+        self._note_reason = reason
+        self._note.busy(text or self._NOTES[reason])
+
+    def _finish_note(self):
+        if self._tex_busy or self._surface_busy or self._win_busy or not self._note.loading:
             return
-        if getattr(self, "_badge_kind", "") in ("load", "update", "reload") and self._badge.isVisible():
-            verb = "updated" if getattr(self, "_tex_reason", "load") in ("update", "reload") else "loaded"
-            self._show_badge("done", f"Textures {verb}  \u2713")
+        if self._unread_skins():
+            self._note.clear()
+            return
+        updated = self._note_reason != "load"
+        self._note.done("Textures updated" if updated else "Textures loaded", always=updated)
 
     def set_material_stage(self, stage: dict | None, resolve: Callable[[str], str | None] | None = None):
         self._stage = stage or None
@@ -2023,10 +2173,12 @@ class ModelPreviewPanel(QWidget):
         return {group.name for group in model.groups if _takes_skin(model, group)}
 
     def _viewport_skin_group_names(self, model: PreviewModel | None) -> set[str] | None:
-        groups = self._skin_group_names(model)
+        groups, variant = self._skin_group_names(model), self._variant_skin_group_names(model)
         if groups is None:
-            return None
-        return groups - self._variant_skin_group_names(model)
+            if not variant:
+                return None
+            groups = {group.name for group in model.groups}
+        return groups - variant
 
     def _variant_skin_group_names(self, model: PreviewModel | None) -> set[str]:
         if model is None or not model.variant_skin_materials:
@@ -2037,51 +2189,68 @@ class ModelPreviewPanel(QWidget):
         }
 
     def _stack_active(self) -> bool:
-        if not self._custom_layers or not hasattr(self.viewport3d, "set_skin_template_materials"):
+        if not (self._custom_layers or self._skin_extras) or not hasattr(self.viewport3d, "set_skin_template_materials"):
             return False
-        from core.model_preview.skin_template import placeholder_of
-        return any(placeholder_of(t) is not None for t in (getattr(self, "_skin_templates", None) or {}).values()
+        from core.model_preview.skin_template import placeholder_of, template_dirs
+        if self._templates_for != (self._carid, self._variant):
+            return bool(template_dirs(self._carid or "", self._variant or ""))
+        return any(placeholder_of(t) is not None for t in self._skin_templates.values()
                    if getattr(t, "material", None) is not None)
 
     def _active_stage(self) -> dict | None:
         return None if self._stack_active() else self._stage
 
-    def set_custom_layers(self, layers: list | None):
-        layers = [dict(l) for l in (layers or []) if isinstance(l, dict)]
-        sig = repr(layers)
+    def set_custom_layers(self, layers: list | None, skin: dict | None = None):
+        layers, skin = [dict(l) for l in (layers or []) if isinstance(l, dict)], dict(skin or {})
+        sig = repr((layers, skin))
         if sig == self._layers_sig:
             return
         self._layers_sig = sig
-        old_files = set(_stack_files(self._custom_layers))
-        self._custom_layers = layers
-        if set(_stack_files(layers)) - set(self._layer_images) or old_files != set(_stack_files(layers)):
+        old_files = set(_stack_files(self._custom_layers, self._skin_extras))
+        self._custom_layers, self._skin_extras = layers, skin
+        files = set(_stack_files(layers, skin))
+        if files - set(self._layer_images) or old_files != files:
             self._submit_layers_job()
         else:
             self._refresh_stack()
+        self._show_paints()
 
     def _submit_layers_job(self):
-        layers = copy.deepcopy(self._custom_layers)
-        if not layers:
+        layers, skin = copy.deepcopy((self._custom_layers, self._skin_extras))
+        if not (layers or skin) or not hasattr(self.viewport3d, "set_skin_template_materials"):
             self._jobs.cancel("layers")
-            self._layer_images = {}
+            self._layers_busy = False
+            self._layer_images, self._layer_files = {}, (None, {})
             self._refresh_stack()
             return
         from core.model_preview.layer_stack import load_stack_images
-        loader, full = self._load_image, bool(self.full_res_check.isChecked())
-        self._jobs.submit("layers", lambda: (layers, load_stack_images(layers, lambda p: loader(p, full))),
-                          priority=1)
+        pictures, full = self._pictures, bool(self.full_res_check.isChecked())
+        cap = self._skin_cap(full)
+        if self._layer_files[0] != (full, cap):
+            self._layer_files = (full, cap), {}
+        known = self._layer_files[1]
+        self._jobs.submit("layers", lambda: ((layers, skin), load_stack_images(
+            layers, lambda path, red: pictures.get(path, full, cap, red), known, skin)),
+            priority=1, queue="art")
+        self._layers_busy = True
 
     def _refresh_stack(self):
         self._push_skin_templates()
         mode = self._stack_active()
-        if mode != self._stack_mode:
+        if mode != self._stack_mode or self._tex_mode not in (None, mode):
             self._stack_mode = mode
             if self.viewport3d is not None:
                 self.viewport3d.set_skin_groups(self._viewport_skin_group_names(self._model))
                 self._push_surface_assignments()
             self._follow_stage_uv()
             self._material_cache = None
-            self._apply_texture()
+            self._show_paints()
+            if self._tex_mode != mode:
+                self._apply_texture()
+
+    def _take_templates(self, templates: dict):
+        self._skin_templates, self._templates_for = templates, (self._carid, self._variant)
+        self._refresh_stack()
 
     def set_material_overrides(self, props: dict | None):
         props = dict(props or {})
@@ -2092,18 +2261,18 @@ class ModelPreviewPanel(QWidget):
 
     def _push_skin_templates(self):
         if hasattr(self.viewport3d, "set_skin_template_materials"):
-            templates = _templates_with_overrides(getattr(self, "_skin_templates", None) or {},
-                                                  getattr(self, "_mat_overrides", None) or {})
+            templates = _templates_with_overrides(self._skin_templates, getattr(self, "_mat_overrides", None) or {})
             if self._stack_active():
-                from core.model_preview.layer_stack import apply_layers
+                from core.model_preview.layer_stack import apply_layers, apply_skin
                 try:
+                    templates = apply_skin(templates, self._skin_extras, self._layer_images)
                     templates = apply_layers(templates, self._custom_layers, self._layer_images)
                 except Exception as e:
                     print(f"[WARNING] model preview: custom layers as stages failed: {type(e).__name__}: {e}")
             self.viewport3d.set_skin_template_materials(templates)
 
     def _template_uv(self):
-        templates = getattr(self, "_skin_templates", None) or {}
+        templates = self._skin_templates
         try:
             from core.model_preview import bng_material as bm
             from core.model_preview.skin_template import SKIN_VPATH, VARIANT_VPATH
@@ -2139,129 +2308,73 @@ class ModelPreviewPanel(QWidget):
         if self.uv_combo.currentIndex() != want:
             self.uv_combo.setCurrentIndex(want)
 
-    def _load_image(self, path: str, full: bool):
+    def _load_image(self, path: str, full: bool, data=None):
+        if data is not None:
+            return self._texture_loader(path, full, data) if getattr(
+                self._texture_loader, "takes_data", False) else None
         if self._loader_takes_full:
             return self._texture_loader(path, full)
         return self._texture_loader(path)
 
+    _load_image.takes_data = True
+
     def _apply_texture(self, *_):
-        self._tex_debounce.start(150)
+        self._tex_debounce.start(150 if self._loading.isHidden() else 0)
 
     @staticmethod
-    def _plain_cache_key(path: str, full: bool):
+    def _skin_cache_key(path: str, full: bool):
         try:
-            return (path, os.path.getmtime(path), os.path.getsize(path), full)
+            return (path, os.path.getmtime(path), os.path.getsize(path), full) if path else None
         except OSError:
-            return None
+            return path, 0, 0, full
 
-    _BADGE_STYLES = {
-        "load": "Loading textures",
-        "update": "Texture files changed, updating",
-        "reload": "Reloading textures",
-        "done": "",
-    }
-
-    def _show_badge(self, kind: str, text: str = ""):
-        self._badge_kind = kind
-        self._badge_base = text or self._BADGE_STYLES[kind]
-        self._badge_hide_timer.stop()
-        self._badge_dots = 0
-        self._tick_badge(advance=False)
-        self._badge_bar.setVisible(kind != "done")
-        self._badge.layout().activate()
-        if kind == "done":
-            self._set_texture_busy(False)
-        else:
-            self._set_texture_busy(True)
-        self._badge.show()
-        self._position_badge()
-        self._badge.raise_()
-        if kind == "done":
-            self._badge_anim.stop()
-            self._badge_hide_timer.start(1600)
-        else:
-            self._badge_anim.start()
-
-    def _tick_badge(self, advance: bool = True):
-        if advance:
-            self._badge_dots = (self._badge_dots + 1) % 4
-        if getattr(self, "_badge_kind", "") == "done":
-            self._badge_label.setText(self._badge_base)
-        else:
-            self._badge_label.setText(self._badge_base + "…" if self._badge_base else "")
-        self._position_badge()
-
-    def _position_badge(self):
-        if not hasattr(self, "_badge") or not self._badge.isVisible():
-            return
-        host = self._viewport_host
-        center = host.mapTo(self, host.rect().center())
-        self._badge.move(
-            max(0, center.x() - self._badge.width() // 2),
-            max(0, center.y() - self._badge.height() // 2),
-        )
-
-    def _set_texture_busy(self, busy: bool):
-        self._splitter.setEnabled(not busy)
-        if busy:
-            self._interaction_overlay.setGeometry(self.rect())
-            self._interaction_overlay.show()
-            self._interaction_overlay.raise_()
-            self._badge.raise_()
-        else:
-            self._interaction_overlay.hide()
-
-    def _hide_badge(self):
-        self._badge_anim.stop()
-        self._badge_hide_timer.stop()
-        self._badge.hide()
-        self._set_texture_busy(False)
+    def _skin_cap(self, full: bool) -> int | None:
+        if hasattr(self.viewport3d, "set_layered_materials") and hasattr(self.viewport3d, "_cap"):
+            try:
+                return int(self.viewport3d._cap(full))
+            except Exception:
+                pass
+        return None
 
     def _submit_texture_job(self, reason: str = "load"):
-        if self._cur_material is None and self._cur_image is None and reason == "update":
+        if (self._cur_material is None and self._cur_image is None and self._cur_variant_material is None
+                and reason == "update"):
             reason = "load"
         self._tex_reason = reason
         full = self.full_res_check.isChecked()
-        path = self.texture_combo.currentData()
-        active = self._active_stage()
-        stage = copy.deepcopy(active) if active else None
-        variant_texture = (
-            not stage
-            and self.texture_combo.currentText().casefold().endswith("(variant)")
-        )
+        skins = tuple(next((path for path in paths if os.path.isfile(path)), paths[0] if paths else "")
+                      for paths in self._skin_files)
+        self._tex_mode = self._stack_active()
+        stage = copy.deepcopy(self._stage) if self._stage and not self._tex_mode else None
         self._submitted_stamp = self._files_stamp()
-        self._plain_key = None
+        unread, self._skin_keys = self._unread_skins(), (None, None)
+        known = [None, None]
 
         if not stage:
-            if not path:
+            self._skin_keys = tuple(self._skin_cache_key(path, full) for path in skins)
+            known = [self._texture_cache.get(key) for key in self._skin_keys]
+            if not any(skins) or (reason == "load" and all(
+                    key in self._texture_cache for path, key in zip(skins, self._skin_keys) if path)):
                 self._jobs.cancel("texture")
                 self._tex_busy = False
-                self._hide_badge()
-                self._push_texture(None, full)
+                self._push_skins(*known, full)
+                self._finish_note()
                 self._applied_stamp, self._pending_stamp = self._submitted_stamp, None
+                if self._unread_skins() != unread:
+                    self._update_status()
                 return
-            if not variant_texture:
-                key = self._plain_cache_key(path, full)
-                if key is not None and key in self._texture_cache:
-                    self._jobs.cancel("texture")
-                    self._tex_busy = False
-                    self._hide_badge()
-                    self._push_texture(self._texture_cache[key], full)
-                    self._applied_stamp, self._pending_stamp = self._submitted_stamp, None
-                    return
-                self._plain_key = key
 
         resolve = self._stage_resolve or (lambda value: value)
         loader = self._load_image
-        cached = self._material_cache
+        cached, pictures = self._material_cache, self._pictures
+        upload_cap = self._skin_cap(full)
         self._tex_busy = True
-        self._show_badge(reason if reason in ("load", "update", "reload") else "load")
+        self._note_loading(reason)
         self.status.setText({"load": "Loading textures…", "update": "Texture files changed, updating…",
                              "reload": "Reloading textures…"}.get(reason, "Loading textures…"))
         self._jobs.submit(
             "texture",
-            lambda: texture_job(
-                stage, resolve, path, full, loader, cached, variant_texture))
+            lambda: texture_job(stage, resolve, skins, full, loader, cached, pictures, known, upload_cap))
 
     def _on_job_done(self, kind: str, token: int, result, error: str):
         if kind == "sources":
@@ -2270,12 +2383,16 @@ class ModelPreviewPanel(QWidget):
         if kind == "configs":
             self._on_configs(token, result, error)
             return
+        if kind == "config_pictures":
+            self._on_config_pictures(token, result, error)
+            return
         if kind == "surfaces":
             if not self._jobs.is_current(kind, token):
                 return
             if error or result is None:
                 print(f"[WARNING] model preview: stock materials failed: {error or 'no result'}")
                 self._stop_surface_busy()
+                self._take_templates({})
                 return
             model, materials, layered, templates = result
             if model is not self._model:
@@ -2291,23 +2408,29 @@ class ModelPreviewPanel(QWidget):
                 self.viewport3d.set_surface_materials(materials)
             if hasattr(self.viewport3d, "set_layered_materials"):
                 self.viewport3d.set_layered_materials(self._layered_materials)
-            self._skin_templates = templates or {}
-            self._refresh_stack()
-            self._push_skin_templates()
+            self._take_templates(templates or {})
             self._push_surface_assignments()
             self._follow_stage_uv()
             self._submit_window_job(force=False)
             self._surface_busy = False
-            self._finish_badge_if_idle()
+            self._rest_timer.start()
+            if not self._tex_busy and self.status.text() == "Loading textures…":
+                self._update_status()
+            self._finish_note()
+            return
+        if kind == "rest":
+            if self._jobs.is_current(kind, token) and result is not None:
+                self._take_rest(*result)
             return
         if kind == "layers":
             if not self._jobs.is_current(kind, token):
                 return
+            self._layers_busy = False
             if error or result is None:
                 print(f"[WARNING] model preview: custom layer maps failed: {error or 'no result'}")
                 return
-            layers, images = result
-            if repr(layers) == self._layers_sig:
+            drawn, images = result
+            if repr(drawn) == self._layers_sig:
                 self._layer_images = images
                 self._refresh_stack()
             return
@@ -2323,50 +2446,45 @@ class ModelPreviewPanel(QWidget):
                 if model is self._model and hasattr(self.viewport3d, "set_window_materials"):
                     self.viewport3d.set_window_materials(panes)
                     self._win_model = model
-            if self._tex_busy or self._surface_busy:
-                return
-            if getattr(self, "_badge_kind", "") in ("load", "update", "reload") and self._badge.isVisible():
-                self._finish_badge_if_idle()
+            self._finish_note()
             return
         if kind != "texture" or not self._jobs.is_current(kind, token):
             return
         self._tex_busy = False
         if error or result is None:
-            if self._surface_busy or self._win_busy:
-                self._show_badge("load")
-            else:
-                self._hide_badge()
+            if not (self._surface_busy or self._win_busy):
+                self._note.clear()
             self.status.setText("The textures couldn\u2019t be updated. "
                                 + (error or "None of the texture files could be read."))
             return
         what, payload, stamp, full = result
         if what == "material":
             self._material_cache = (stamp, full, payload)
+            self._texture_cache = {}
             self._push_material(payload, full)
-        elif what == "variant-image":
-            self._push_variant_texture(payload, full)
         else:
-            key = self._plain_key
-            if key is not None:
-                self._texture_cache = {k: v for k, v in self._texture_cache.items() if k[0] != key[0]}
-                self._texture_cache[key] = payload
-            self._push_texture(payload, full)
+            self._texture_cache = {key: image for key, image in zip(self._skin_keys, payload) if key is not None}
+            self._push_skins(*payload, full)
         self._applied_stamp, self._pending_stamp = self._submitted_stamp, None
         verb = "updated" if self._tex_reason in ("update", "reload") else "loaded"
-        if self._surface_busy or self._win_busy:
-            self._show_badge("load")
-        else:
-            self._show_badge("done", f"Textures {verb}  \u2713")
-        if self._model is not None:
-            self._update_status()
+        unread = self._unread_skins()
+        self._finish_note()
+        if self._model is None:
+            self.status.setText(unread or f"Textures {verb}")
+            return
+        self._update_status()
+        if not unread:
             self.status.setText(self.status.text() + f"  ·  textures {verb}")
-        else:
-            self.status.setText(f"Textures {verb}")
+
+    def _unread_skins(self) -> str:
+        return "  ·  ".join(
+            f"{os.path.basename(key[0])} couldn\u2019t be {'read' if key[1] else 'found'}"
+            for key in self._skin_keys if key is not None and self._texture_cache.get(key, key) is None)
 
     def _watched_files(self) -> list[str]:
-        paths = [p for _, p in self._texture_entries] + self._window_files()
+        paths = [path for paths in self._skin_files for path in paths] + self._window_files()
         if self._stack_active():
-            paths += _stack_files(self._custom_layers)
+            paths += _stack_files(self._custom_layers, self._skin_extras)
         elif self._stage:
             try:
                 resolve = self._stage_resolve or (lambda value: value)
@@ -2400,10 +2518,13 @@ class ModelPreviewPanel(QWidget):
         self._reload_textures(auto=True)
 
     def _reload_textures(self, auto: bool = False):
-        self._texture_cache.clear()
         self._material_cache = None
-        self._window_image_cache = {}
-        if self._custom_layers:
+        if not auto:
+            self._pictures = UserPictures(self._load_image)
+            self._texture_cache = {}
+            self._window_image_cache = {}
+            self._layer_files = (None, {})
+        if self._custom_layers or self._skin_extras:
             self._submit_layers_job()
         self._tex_debounce.stop()
         self._submit_texture_job("update" if auto else "reload")
@@ -2411,15 +2532,25 @@ class ModelPreviewPanel(QWidget):
 
     def showEvent(self, event):
         super().showEvent(event)
+        if self._cover_waits:
+            self._end_loading()
         QTimer.singleShot(0, self._catch_up)
 
     def _catch_up(self):
         if (self.isVisible() and self.auto_refresh_check.isChecked() and not self._tex_busy
-                and self._files_stamp() != self._applied_stamp):
+                and self._applied_stamp is not None and self._files_stamp() != self._applied_stamp):
             self._reload_textures(auto=True)
 
     def _invalidate_load(self):
         self._token += 1
+        self._jobs.cancel("rest")
+        self._rest_waiting = None
+
+    def _wait_for_threads(self):
+        self._invalidate_load()
+        for worker in self.findChildren(_LoadWorker):
+            worker.wait(10000)
+        self._jobs.finish(10000)
 
     def _build_showcase_card(self, side):
         self._showcase_run = None
@@ -2559,7 +2690,7 @@ class ModelPreviewPanel(QWidget):
             notify(self.window(), _t("model_preview.showcase_no_vehicle",
                                      "Load a vehicle first, then take the pictures."), "warning")
             return
-        if self._loading.isVisible():
+        if self._loading.isVisible() or self._surface_busy or self._tex_busy or self._win_busy:
             notify(self.window(), _t("model_preview.showcase_wait",
                                      "The vehicle is still loading. Try again when it's shown."), "info")
             return
@@ -2639,6 +2770,9 @@ class ModelPreviewPanel(QWidget):
         run, self._showcase_run = self._showcase_run, None
         if run is not None:
             run.deleteLater()
+        waiting, self._rest_waiting = self._rest_waiting, None
+        if waiting is not None:
+            self._take_rest(*waiting)
         self.showcase_progress_row.setVisible(False)
         for b in (self.snapshot_btn, self.photo_set_btn, self.turntable_btn):
             b.setEnabled(True)
@@ -2673,8 +2807,8 @@ class ModelPreviewPanel(QWidget):
             kind = "warning"
         else:
             print(f"[ERROR] showcase: {reason}")
-            text = _t("model_preview.showcase_failed",
-                      "The pictures couldn't be saved. Turn on Log to File in Settings to see why.")
+            from core.user_errors import unexplained
+            text = unexplained(_t("model_preview.showcase_failed", "The pictures couldn't be saved."))
             kind = "error"
         notify(self.window(), text, kind)
 
@@ -2700,16 +2834,35 @@ class ModelPreviewPanel(QWidget):
 
     def _begin_loading(self, detail: str = ""):
         self._loading_hide_timer.stop()
+        self._cover_waits = False
         self._loading.set_detail(detail)
         self._loading.show()
         self._loading.raise_()
 
     def _finish_loading(self):
         self._loading.hide()
+        self.viewport3d.repaint()
         self.ready.emit()
+        self._rest_timer.start()
 
     def _end_loading(self):
-        self._loading_hide_timer.start(150)
+        self._cover_waits = not self.isVisible()
+        if not self._cover_waits:
+            self._loading_hide_timer.start(150)
+            self._draw_if_complete()
+
+    def _shows_next(self) -> bool:
+        return self._loading_hide_timer.isActive() and not (
+            self._surface_busy or self._tex_busy or self._win_busy or self._layers_busy
+            or self._tex_debounce.isActive())
+
+    def _draw_if_complete(self, *_):
+        if self._shows_next():
+            self.viewport3d.update()
+
+    def _on_frame_drawn(self):
+        if self._shows_next():
+            self._loading_hide_timer.start(0)
 
     def _on_model_changed(self, index: int):
         if index < 0 or index >= len(self._sources) or not self._carid:
@@ -2750,11 +2903,26 @@ class ModelPreviewPanel(QWidget):
         worker = _LoadWorker(
             self._token, source, self.uv_combo.currentIndex(),
             chosen_parts, mesh_names, self._variant, self,
-            game_placements=game_placements, config_entry=config)
+            game_placements=game_placements, config_entry=config,
+            on_materials=self._texture_head_start(source.carid))
         worker.done.connect(self._on_loaded)
         worker.finished.connect(worker.deleteLater)
         self._worker = worker
         worker.start()
+
+    def _texture_head_start(self, carid: str):
+        forget_textures()
+        if not carid or not hasattr(self.viewport3d, "set_layered_materials"):
+            return None
+        loader, full, token = self._load_image, self._stock_full_res(), self._token
+        skin_of = (self._carid or "", self._variant or "")
+
+        def start(vfs, find):
+            start_textures(
+                vfs, lambda: (template_vpaths(*skin_of, vfs) if find is None else
+                              texture_vpaths(find(), vfs)),
+                loader, full, wanted=lambda: self._token == token)
+        return start
 
     def _on_loaded(self, token: int, model, error: str):
         if token != self._token:
@@ -2765,6 +2933,7 @@ class ModelPreviewPanel(QWidget):
             self._end_loading()
             self.status.setText(f"The preview couldn\u2019t show this model. {_describe_error(e)}")
             print(f"[ERROR] model preview: {type(e).__name__}: {e}")
+        self._show_configs()
 
     def _handle_loaded(self, model, error: str):
         if model is None:
@@ -2776,19 +2945,13 @@ class ModelPreviewPanel(QWidget):
             self.uv_combo.blockSignals(True)
             self.uv_combo.setCurrentIndex(0)
             self.uv_combo.blockSignals(False)
-            if self._active_source is not None:
-                self._start_load(self._active_source, keep_uv=True)
-                return
         self._show_model(model)
         self.uv_combo.setVisible(model.uv_set_count > 1)
         visible = self._default_visible_groups(model)
         if self._configs_mode():
             self._fill_list(model, visible)
             self.viewport3d.set_visible_groups(visible, refit=True)
-            active = sum(1 for g in model.groups if g.active)
-            parts = len({g.part for g in model.groups if g.active and g.part})
-            self._update_config_info(f"{parts} parts, {active} meshes"
-                                     + (f"  ·  {len(model.warnings)} note(s)" if model.warnings else ""))
+            self._update_config_info(_parts_summary(model))
         elif self._beamng_mesh_names is not None:
             if not self._apply_beamng_part_selection(model):
                 self._fill_list(model, visible)
@@ -2802,6 +2965,56 @@ class ModelPreviewPanel(QWidget):
         warn = f"  ·  {len(model.warnings)} warning(s)" if model.warnings else ""
         self.status.setText(self.status.text() + warn)
         self._end_loading()
+
+    def _read_rest(self):
+        if self._surface_busy or not self._loading.isHidden():
+            return
+        self._make_other_rows()
+        model = self._model
+        if model is None or model.rest is None:
+            gc_pause.resume()
+            return
+        rest, model.rest, token = model.rest, None, self._token
+        self._jobs.submit("rest", lambda: rest_job(model, rest, lambda: self._token == token),
+                          queue="late")
+
+    def _take_rest(self, model: PreviewModel, full: PreviewModel, bounds: list):
+        if model is not self._model:
+            return
+        if self._showcase_run is not None:
+            self._rest_waiting = (model, full, bounds)
+            return
+        _settle_uv_sets(full)
+        shown, before = self._checked(), self._default_visible_groups(model)
+        same = _structure(model) == _structure(full)
+        full.template_skin_bases = model.template_skin_bases
+        for f in dataclasses.fields(PreviewModel):
+            setattr(model, f.name, getattr(full, f.name))
+        self.viewport3d.refresh_model(bounds)
+        if same:
+            self._refresh_list(model)
+        else:
+            visible = (self._default_visible_groups(model) - (before - shown)) | (shown - before)
+            self._push_groups(model)
+            self._push_surface_assignments()
+            self._fill_list(model, visible)
+            self.viewport3d.set_visible_groups(visible)
+            self._update_status()
+        if self._configs_mode():
+            self._update_config_info(_parts_summary(model))
+
+    def _push_groups(self, model: PreviewModel | None):
+        vp = self.viewport3d
+        vp.set_unskinned_groups(
+            {g.name for g in model.groups if _is_glass(g.name)} if model is not None else set()
+        )
+        vp.set_plain_groups(
+            {g.name for g in model.groups if _is_plain(g.name)} if model is not None else set()
+        )
+        vp.set_skin_groups(self._viewport_skin_group_names(model))
+        vp.set_variant_material(
+            self._cur_variant_material, self._variant_skin_group_names(model),
+            full_res=self._cur_full)
 
     def _default_visible_groups(self, model: PreviewModel) -> set[str]:
         if self._configs_mode():
@@ -2857,16 +3070,7 @@ class ModelPreviewPanel(QWidget):
             except Exception as e:
                 print(f"[WARNING] model preview: skin template materials: {type(e).__name__}: {e}")
         self.viewport3d.set_model(model)
-        self.viewport3d.set_unskinned_groups(
-            {g.name for g in model.groups if _is_glass(g.name)} if model is not None else set()
-        )
-        self.viewport3d.set_plain_groups(
-            {g.name for g in model.groups if _is_plain(g.name)} if model is not None else set()
-        )
-        self.viewport3d.set_skin_groups(self._viewport_skin_group_names(model))
-        self.viewport3d.set_variant_material(
-            self._cur_variant_material, self._variant_skin_group_names(model),
-            full_res=self._cur_full)
+        self._push_groups(model)
         self._surface_materials = {}
         self._layered_materials = {}
         self._layered_loaded = False
@@ -2883,59 +3087,95 @@ class ModelPreviewPanel(QWidget):
         self.save_btn.setEnabled(model is not None)
         self._refresh_presets()
         if model is None:
-            self.list_widget.blockSignals(True)
-            self.list_widget.clear()
-            self.list_widget.blockSignals(False)
+            self._parts_wait = None
+            self._clear_parts()
+
+    def _part_row(self, model: PreviewModel, g, skin_groups) -> tuple:
+        tris = (g.count or g.pending) // 3
+        note = ""
+        if not g.has_uv:
+            note = "  [no UVs]"
+        elif g.uv_fallback:
+            note = f"  [only {g.uv_sets} UV set(s)]"
+        tip = f"{g.name}\n{tris} tris"
+        if g.source:
+            tip += f"\nModel file: {g.source}"
+        if _is_glass(g.name):
+            tip += "\nGlass: drawn as plain translucent glass, the skin is not applied"
+        if _is_plain(g.name):
+            tip += "\nInterior: drawn plain, the skin is not applied"
+        if (
+            self._active_stage()
+            and model.skin_materials is not None
+            and skin_groups is not None
+            and g.name not in skin_groups
+            and not _is_glass(g.name)
+            and not _is_plain(g.name)
+        ):
+            tip += "\nThe selected vehicle material does not accept the active skin layer"
+        if not g.has_uv:
+            tip += "\nNo UV data: the skin cannot be shown on this part"
+        elif g.uv_fallback:
+            tip += (
+                f"\nThis part only has {g.uv_sets} UV set(s), so the selected UV set "
+                "does not exist on it. The skin is not drawn on it (the game shows the "
+                "base material there, e.g. an interior floor); it uses its stock material."
+            )
+        elif g.uv_range:
+            u0, v0, u1, v1 = g.uv_range
+            tip += f"\nUV range: U {u0:.2f}..{u1:.2f}, V {v0:.2f}..{v1:.2f}"
+        return f"{g.name}  ({tris} tris){note}", tip
+
+    def _clear_parts(self):
+        self.list_widget.blockSignals(True)
+        self.list_widget.clear()
+        self.list_widget.blockSignals(False)
 
     def _fill_list(self, model: PreviewModel, visible: set[str]):
+        self._parts_wait = model, {g.name for g in model.groups if g.name in visible}
+        if self.parts_body.isHidden():
+            self._clear_parts()
+        else:
+            self._show_parts()
+
+    def _show_parts(self):
+        if self._parts_wait is None:
+            return
+        (model, visible), self._parts_wait = self._parts_wait, None
         self.list_widget.blockSignals(True)
         self.list_widget.clear()
         skin_groups = self._skin_group_names(model)
         for g in model.groups:
-            tris = g.count // 3
-            note = ""
-            if not g.has_uv:
-                note = "  [no UVs]"
-            elif g.uv_fallback:
-                note = f"  [only {g.uv_sets} UV set(s)]"
-            item = QListWidgetItem(f"{g.name}  ({tris} tris){note}")
+            text, tip = self._part_row(model, g, skin_groups)
+            item = QListWidgetItem(text)
             item.setData(Qt.UserRole, g.name)
             item.setData(_HAYSTACK_ROLE, g.name.lower())
             item.setFlags(item.flags() | Qt.ItemIsUserCheckable)
             item.setCheckState(Qt.Checked if g.name in visible else Qt.Unchecked)
-            tip = f"{g.name}\n{tris} tris"
-            if g.source:
-                tip += f"\nModel file: {g.source}"
-            if _is_glass(g.name):
-                tip += "\nGlass: drawn as plain translucent glass, the skin is not applied"
-            if _is_plain(g.name):
-                tip += "\nInterior: drawn plain, the skin is not applied"
-            if (
-                self._active_stage()
-                and model.skin_materials is not None
-                and skin_groups is not None
-                and g.name not in skin_groups
-                and not _is_glass(g.name)
-                and not _is_plain(g.name)
-            ):
-                tip += "\nThe selected vehicle material does not accept the active skin layer"
-            if not g.has_uv:
-                tip += "\nNo UV data: the skin cannot be shown on this part"
-            elif g.uv_fallback:
-                tip += (
-                    f"\nThis part only has {g.uv_sets} UV set(s), so the selected UV set "
-                    "does not exist on it. The skin is not drawn on it (the game shows the "
-                    "base material there, e.g. an interior floor); it uses its stock material."
-                )
-            elif g.uv_range:
-                u0, v0, u1, v1 = g.uv_range
-                tip += f"\nUV range: U {u0:.2f}..{u1:.2f}, V {v0:.2f}..{v1:.2f}"
             item.setToolTip(tip)
             self.list_widget.addItem(item)
         self.list_widget.blockSignals(False)
         self._apply_filter()
 
+    def _refresh_list(self, model: PreviewModel):
+        if self._parts_wait is not None:
+            return
+        self.list_widget.blockSignals(True)
+        skin_groups = self._skin_group_names(model)
+        for i, g in enumerate(model.groups):
+            item = self.list_widget.item(i)
+            if item is None:
+                break
+            text, tip = self._part_row(model, g, skin_groups)
+            if item.text() != text:
+                item.setText(text)
+            if item.toolTip() != tip:
+                item.setToolTip(tip)
+        self.list_widget.blockSignals(False)
+
     def _checked(self) -> set[str]:
+        if self._parts_wait is not None:
+            return set(self._parts_wait[1])
         return {
             self.list_widget.item(i).data(Qt.UserRole)
             for i in range(self.list_widget.count())
@@ -2971,7 +3211,7 @@ class ModelPreviewPanel(QWidget):
 
     def eventFilter(self, obj, event):
         if obj is getattr(self, "_viewport_host", None) and event.type() == QEvent.Resize:
-            self._position_badge()
+            self._note.place()
         if (obj is getattr(self, "search", None) and event.type() == QEvent.KeyPress
                 and event.key() == Qt.Key_Backspace
                 and not self.search.text() and self._keywords):
@@ -2980,12 +3220,6 @@ class ModelPreviewPanel(QWidget):
             self._apply_filter()
             return True
         return super().eventFilter(obj, event)
-
-    def resizeEvent(self, event):
-        super().resizeEvent(event)
-        if hasattr(self, "_interaction_overlay"):
-            self._interaction_overlay.setGeometry(self.rect())
-        self._position_badge()
 
     def _commit_keyword(self):
         added = False
@@ -3054,6 +3288,9 @@ class ModelPreviewPanel(QWidget):
         n_plain = sum(1 for g in self._model.groups if g.name in checked and _is_plain(g.name))
         if n_plain:
             text += f"  ·  interior: {n_plain} parts (drawn without skin)"
+        unread = self._unread_skins()
+        if unread:
+            text = f"{unread}  ·  {text}"
         if self._gl_error:
             text = f"[3D error: {self._gl_error}]  " + text
         summary = self._model.assembly_summary
@@ -3400,6 +3637,10 @@ class ModelPreviewWindow(QWidget):
     def closeEvent(self, event):
         event.ignore()
         self.close_preview()
+
+    def prepare_quit(self):
+        if self.isVisible():
+            self.close_preview()
 
     def eventFilter(self, obj, event):
         if obj is self._host:

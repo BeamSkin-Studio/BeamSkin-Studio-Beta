@@ -1,4 +1,6 @@
 
+from __future__ import annotations
+
 from dataclasses import dataclass, field
 
 from PySide6.QtCore import QPointF, Qt

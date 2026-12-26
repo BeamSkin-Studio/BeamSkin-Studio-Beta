@@ -1,16 +1,18 @@
 from __future__ import annotations
+import importlib
 import os
 import traceback
 from typing import Dict, Optional
 
-from PySide6.QtCore import Qt, QTimer
-from PySide6.QtGui import QPixmap
+from PySide6.QtCore import Qt, QTimer, Signal
+from PySide6.QtGui import QCursor, QPixmap
 from PySide6.QtWidgets import QMainWindow, QWidget, QLabel, QVBoxLayout, QHBoxLayout, QApplication
 
 from gui.theme import COLORS, APP_QSS, font
 from gui.state   import state
-from gui.icon_helper import set_window_icon
+from gui.icon_helper import logo_path, set_window_icon
 from gui.widgets import Toast, FadeStack, notify
+from utils import session_log
 
 from gui.components.navigation import Topbar, Sidebar
 from gui.components.preview    import HoverPreviewManager, create_preview_overlay
@@ -76,7 +78,65 @@ class OnlineUnavailableTab(QWidget):
         pass
 
 
+class _Tabs(dict):
+
+    def __init__(self, make, plans: dict):
+        super().__init__()
+        self._make  = make
+        self._plans = dict(plans)
+        self._old: set = set()
+
+    def __contains__(self, name) -> bool:
+        return super().__contains__(name) or name in self._plans
+
+    def __missing__(self, name):
+        tab = self._make(name, *self._plans.pop(name))
+        if tab is None:
+            raise KeyError(name)
+        self[name] = tab
+        return tab
+
+    def __getitem__(self, name):
+        tab = super().__getitem__(name)
+        if name in self._old:
+            self._old.discard(name)
+            self._refresh(name, tab)
+        return tab
+
+    def get(self, name, default=None):
+        try:
+            return self[name]
+        except KeyError:
+            return default
+
+    @staticmethod
+    def _refresh(name, tab) -> None:
+        try:
+            tab.refresh_ui()
+        except Exception as e:
+            print(f"[ERROR] refresh_ui for {name}: {e}")
+
+    def mark_old(self, but=(), only: str = "") -> None:
+        for name, tab in list(self.items()):
+            if not hasattr(tab, "refresh_ui") or (only and name != only):
+                continue
+            if name in but:
+                self._old.discard(name)
+                self._refresh(name, tab)
+            else:
+                self._old.add(name)
+
+    def prepare_one(self) -> bool:
+        name = next(iter(self._old), None) or next(iter(self._plans), None)
+        if name is None:
+            return False
+        self.get(name)
+        return True
+
+
 class BeamSkinStudioApp(QMainWindow):
+    _error_nobody_caught = Signal()
+
     def __init__(self):
         super().__init__()
         QApplication.instance().setStyleSheet(APP_QSS)
@@ -132,63 +192,19 @@ class BeamSkinStudioApp(QMainWindow):
         self._build_tabs()
 
     def _build_tabs(self):
-        print("[DEBUG] _build_tabs: building all tab widgets")
-        from gui.tabs.generator    import GeneratorTab
-        from gui.tabs.howto        import HowToTab
-        from gui.tabs.car_list     import CarListTab
-        from gui.tabs.add_vehicles_tab import AddVehiclesTab
-        from gui.tabs.settings_tab     import SettingsTab
-        from gui.tabs.about        import AboutTab
-        from gui.tabs.uv_exporter  import UVExporterTab
-
-        try:
-            from gui.tabs.online_tab import OnlineTab as _OnlineTab
-            _online_cls    = _OnlineTab
-            _online_kwargs = {"notification_callback": self.show_notification}
-        except Exception as e:
-            print(f"[WARN] Could not import OnlineTab: {e}")
-            traceback.print_exc()
-            _online_cls    = None
-            _online_kwargs = {}
-            self.topbar.set_online_available(False)
-
-        tab_classes = {
-            "generator":    (GeneratorTab,   {"preview_manager": self.preview_manager,
-                                               "notification_callback": self.show_notification}),
-            "howto":        (HowToTab,       {}),
-            "carlist":      (CarListTab,     {}),
-            "uv_exporter":  (UVExporterTab,  {}),
-            "add_vehicles": (AddVehiclesTab, {"notification_callback": self.show_notification,
-                                               "refresh_vehicle_list_callback": self._refresh_vehicle_list}),
-            "settings":     (SettingsTab,    {"notification_callback": self.show_notification}),
-            "about":        (AboutTab,       {}),
-        }
-        if _online_cls is not None:
-            tab_classes["online_tab"] = (_online_cls, _online_kwargs)
-
-        for name, (cls, kwargs) in tab_classes.items():
-            try:
-                tab = cls(self, **kwargs)
-            except TypeError as first_exc:
-                try:
-                    tab = cls(self)
-                except Exception as e:
-                    print(f"[ERROR] Could not create tab '{name}': {first_exc!r}")
-                    traceback.print_exc()
-                    if name == "online_tab":
-                        self.topbar.set_online_available(False)
-                        continue
-                    tab = OnlineUnavailableTab(self, error=_short_reason(first_exc))
-            except Exception as e:
-                print(f"[ERROR] Could not create tab '{name}': {e}")
-                traceback.print_exc()
-                if name == "online_tab":
-                    self.topbar.set_online_available(False)
-                    continue
-                tab = OnlineUnavailableTab(self, error=_short_reason(e))
-
-            self.tabs[name] = tab
-            self._stack.addWidget(tab)
+        quiet = {"notification_callback": self.show_notification}
+        self.tabs = _Tabs(self._make_tab, {
+            "generator":    ("gui.tabs.generator", "GeneratorTab",
+                             {"preview_manager": self.preview_manager, **quiet}),
+            "howto":        ("gui.tabs.howto", "HowToTab", {}),
+            "carlist":      ("gui.tabs.car_list", "CarListTab", {}),
+            "uv_exporter":  ("gui.tabs.uv_exporter", "UVExporterTab", {}),
+            "add_vehicles": ("gui.tabs.add_vehicles_tab", "AddVehiclesTab",
+                             {"refresh_vehicle_list_callback": self._refresh_vehicle_list, **quiet}),
+            "settings":     ("gui.tabs.settings_tab", "SettingsTab", dict(quiet)),
+            "about":        ("gui.tabs.about", "AboutTab", {}),
+            "online_tab":   ("gui.tabs.online_tab", "OnlineTab", dict(quiet)),
+        })
 
         gen = self.tabs.get("generator")
         if gen and hasattr(gen, "add_car_to_project"):
@@ -201,8 +217,44 @@ class BeamSkinStudioApp(QMainWindow):
                 self.sidebar._author_entry,
             )
 
+        self._quiet_timer = QTimer(self)
+        self._quiet_timer.setInterval(150)
+        self._quiet_timer.timeout.connect(self._prepare_a_tab)
+        self._last_pointer = None
+
+    def _make_tab(self, name: str, module: str, cls_name: str, kwargs: dict) -> Optional[QWidget]:
+        try:
+            cls = getattr(importlib.import_module(module), cls_name)
+            try:
+                tab = cls(self._stack, **kwargs)
+            except TypeError as first_exc:
+                try:
+                    tab = cls(self._stack)
+                except Exception:
+                    raise first_exc
+        except Exception as e:
+            print(f"[ERROR] Could not create tab '{name}': {e!r}")
+            traceback.print_exc()
+            if name == "online_tab":
+                self.topbar.set_online_available(False)
+                return None
+            tab = OnlineUnavailableTab(self._stack, error=_short_reason(e))
+        self._stack.addWidget(tab)
+        return tab
+
+    def _prepare_a_tab(self):
+        from core.model_preview import prewarm
+        pointer = QCursor.pos()
+        busy = (prewarm.loading() or pointer != self._last_pointer or QApplication.mouseButtons() != Qt.NoButton
+                or QApplication.activeModalWidget() is not None or self.isMinimized())
+        self._last_pointer = pointer
+        if not busy and not self.tabs.prepare_one():
+            self._quiet_timer.stop()
 
     def switch_view(self, view_name: str):
+        if view_name == "skin_maker":
+            self.open_skin_maker()
+            return
         print(f"[DEBUG] switch_view: switching to {view_name!r}")
         if view_name not in self.tabs:
             print(f"[DEBUG] Tab '{view_name}' not found")
@@ -211,11 +263,45 @@ class BeamSkinStudioApp(QMainWindow):
         self.topbar.set_active(view_name)
         self.sidebar.setVisible(view_name == "generator")
 
-        idx = self._stack.indexOf(self.tabs[view_name])
-        self._stack.setCurrentIndex(idx)
+        tab = self.tabs.get(view_name)
+        if tab is None:
+            self.topbar.set_active(self.current_tab)
+            self.sidebar.setVisible(self.current_tab == "generator")
+            return
+        self._stack.setCurrentIndex(self._stack.indexOf(tab))
         self.current_tab = view_name
         self._push_discord_activity()
 
+
+    _skin_maker = None
+
+    def open_skin_maker(self):
+        if self._skin_maker is not None:
+            window = self._skin_maker
+            window.setWindowState(window.windowState() & ~Qt.WindowMinimized)
+            window.show()
+            window.raise_()
+            window.activateWindow()
+            return
+        carid = variant = ""
+        try:
+            gen = self.tabs.get("generator")
+            info = gen.project_data["cars"].get(gen.selected_car_for_skin) or {}
+            carid, variant = info.get("base_carid", "") or "", info.get("variant_suffix", "") or ""
+        except Exception as e:
+            print(f"[WARNING] open_skin_maker: no project vehicle: {type(e).__name__}: {e}")
+        try:
+            from gui.skin_maker.window import SkinMakerWindow
+            window = SkinMakerWindow(self.sidebar.get_author(), self.sidebar.get_mod_name(), carid, variant)
+        except Exception as e:
+            traceback.print_exc()
+            from core.user_errors import describe
+            notify(self, t("menu.skin_maker_failed", default="The Skin Maker could not be opened.") + " " + describe(e),
+                   kind="error")
+            return
+        self._skin_maker = window
+        window.destroyed.connect(lambda: setattr(self, "_skin_maker", None))
+        window.show()
 
     def _generate_mod(self):
         print("[DEBUG] _generate_mod: triggering mod generation")
@@ -256,12 +342,8 @@ class BeamSkinStudioApp(QMainWindow):
             except Exception as e:
                 print(f"[WARNING] _refresh_vehicle_list: gen.refresh_vehicle_list failed: {e}")
 
-        carlist = self.tabs.get("carlist")
-        if carlist and hasattr(carlist, "refresh_vehicle_list"):
-            try:
-                carlist.refresh_vehicle_list()
-            except Exception as e:
-                print(f"[WARNING] _refresh_vehicle_list: carlist.refresh_vehicle_list failed: {e}")
+        self.tabs.mark_old(only="carlist", but=(self.current_tab,))
+        self._quiet_timer.start()
 
     def show_notification(
         self, message: str, type: str = "info", duration: int = 3000
@@ -270,8 +352,7 @@ class BeamSkinStudioApp(QMainWindow):
 
 
     def _load_logo_pixmap(self) -> Optional[QPixmap]:
-        icon_dir = os.path.join("gui", "Icons")
-        path = os.path.join(icon_dir, "BeamSkin_Studio_White.png")
+        path = logo_path()
         if os.path.exists(path):
             return QPixmap(path)
         return None
@@ -279,6 +360,33 @@ class BeamSkinStudioApp(QMainWindow):
 
     def _post_init(self):
         self._start_discord_presence()
+        self._watch_for_errors()
+
+    def _watch_for_errors(self):
+        self._error_nobody_caught.connect(self._on_error_nobody_caught, Qt.QueuedConnection)
+        session_log.on_uncaught(self._error_nobody_caught.emit)
+        self._heartbeat = QTimer(self)
+        self._heartbeat.timeout.connect(session_log.heartbeat)
+        self._heartbeat.start(4000)
+        QApplication.instance().commitDataRequest.connect(
+            lambda _manager: session_log.ended("because the computer is shutting down"))
+
+    def _on_error_nobody_caught(self):
+        window = QApplication.activeWindow()
+        notify(window if isinstance(window, QMainWindow) else self, t(
+            "problem_report.uncaught", default="Something went wrong inside BeamSkin Studio. Save your work, and report it if "
+                                       "something stopped working."), "error", report=True)
+
+    def look_at_last_session(self):
+        def tell():
+            if QApplication.activeModalWidget() is not None:
+                QTimer.singleShot(1500, tell)
+                return
+            notify(self, t("problem_report.crashed", default="BeamSkin Studio closed unexpectedly last time. A report helps to fix it."),
+                   "warning", 20000, report=True)
+        if session_log.tidy_up():
+            print("[DEBUG] the last session ended without being closed")
+            tell()
 
     _DISCORD_TAB_TEXT = {
         "carlist":      ("discord.car_list",     "Browsing the car list"),
@@ -352,20 +460,16 @@ class BeamSkinStudioApp(QMainWindow):
 
     def _apply_language_early(self):
         try:
-            from core.localization import set_language
+            from core.localization import set_language, system_language
             from core.settings import app_settings
-            set_language(app_settings.get("language", "en_US"))
+            set_language(app_settings.get("language") or system_language())
         except Exception as e:
             print(f"[ERROR] _apply_language_early: {e}")
 
     def _refresh_all_tabs(self):
         print("[DEBUG] _refresh_all_tabs: refreshing all tab UIs")
-        for name, tab in self.tabs.items():
-            if hasattr(tab, "refresh_ui"):
-                try:
-                    tab.refresh_ui()
-                except Exception as e:
-                    print(f"[ERROR] refresh_ui for {name}: {e}")
+        self.tabs.mark_old(but=("generator", self.current_tab))
+        self._quiet_timer.start()
         if hasattr(self, "topbar"):
             try:
                 self.topbar.refresh_ui()
@@ -396,66 +500,61 @@ class BeamSkinStudioApp(QMainWindow):
             then()
             return
 
-        shown = show_legacy_migration_dialog_if_needed(self, then)
-        if not shown:
+        def _done():
+            self._apply_language_early()
+            self._refresh_all_tabs()
+            then()
+
+        if not show_legacy_migration_dialog_if_needed(self, _done):
             then()
 
     def show_setup_wizard(self):
         from gui.components.setup_wizard import show_setup_wizard
-        from core.settings import set_beamng_paths, mark_setup_complete
 
-        def _done(paths: dict):
-            set_beamng_paths(
-                beamng_install=paths.get("beamng_install"),
-                mods_folder=paths.get("mods_folder"),
-            )
+        def _done(chosen: dict):
+            from core.localization import set_language
+            from core.settings import mark_setup_complete, set_beamng_paths
+            from core.updater import CURRENT_VERSION
+            from gui.components.changelog_dialog import mark_changelog_seen
+            set_beamng_paths(beamng_install=chosen["beamng_install"], mods_folder=chosen["mods_folder"])
+            set_language(chosen["language"])
             mark_setup_complete()
-            try:
-                from core.localization import set_language as _set_lang
-                from core.settings import app_settings
-                _set_lang(app_settings.get("language", "en_US"))
-            except Exception as e:
-                print(f"[WARNING] _done: could not apply wizard language: {e}")
+            mark_changelog_seen(CURRENT_VERSION)
             self._refresh_all_tabs()
-            if paths.get("beamng_install") or paths.get("mods_folder"):
-                self.show_notification(t("project.notification.setup_complete"), type="success")
-            QTimer.singleShot(400, self.show_startup_warning)
+            if not chosen["data_moved"]:
+                self.show_notification(t("project.notification.data_folder_incomplete"), type="warning")
+            if chosen["show_guide"]:
+                self.switch_view("howto")
+            else:
+                self.sidebar.focus_mod_name()
 
-        show_setup_wizard(self, state.colors, _done)
+        show_setup_wizard(self, _done)
 
-    def show_startup_warning(self):
-        from gui.components.dialogs import show_wip_warning
-        show_wip_warning(self)
-        QTimer.singleShot(200, self._maybe_show_changelog)
+    _cache_upkeep_started = False
 
-    def _maybe_show_changelog(self):
-        from gui.components.changelog_dialog import show_changelog_if_needed
-        from core.updater import CURRENT_VERSION
-        show_changelog_if_needed(self, CURRENT_VERSION)
+    def start_cache_upkeep(self):
+        if self._cache_upkeep_started:
+            return
+        self._cache_upkeep_started = True
+        self._quiet_timer.start()
 
-    def prompt_update(self, new_version: str):
-        from gui.components.dialogs import show_update_dialog
-        show_update_dialog(self, new_version)
-
-
-    def show_startup_sequence(self):
-        if not self.isVisible():
-            self.show()
-        self.raise_()
-        self.activateWindow()
-
-        def _after_legacy_check():
+        def _trim_cache():
             try:
-                from core.settings import is_setup_complete
-                if not is_setup_complete():
-                    QTimer.singleShot(100, self.show_setup_wizard)
-                    return
-            except ImportError as _exc:
-                print(f"[WARNING] _after_legacy_check: {type(_exc).__name__}: {_exc}")
-            QTimer.singleShot(100, self.show_startup_warning)
+                from core.model_preview.disk_cache import trim_in_background
+                trim_in_background()
+            except Exception as exc:
+                print(f"[WARNING] cache trim: {type(exc).__name__}: {exc}")
+        QTimer.singleShot(15000, _trim_cache)
 
-        QTimer.singleShot(100, lambda: self.show_legacy_migration_prompt(_after_legacy_check))
-
+        try:
+            import threading
+            from core import cache_files
+            threading.Thread(target=cache_files.clear_if_off, name="cache-off-cleanup",
+                             daemon=True).start()
+            QApplication.instance().aboutToQuit.connect(
+                lambda: cache_files.clear_if_off(closing=True))
+        except Exception as exc:
+            print(f"[WARNING] cache off clean-up: {type(exc).__name__}: {exc}")
 
     _close_confirmed = False
 
@@ -463,11 +562,12 @@ class BeamSkinStudioApp(QMainWindow):
         gen = self.tabs.get("generator")
         if gen is not None and getattr(gen, "_project_dirty", False):
             print("[DEBUG] confirm_close: unsaved project changes detected, confirming with user")
-            return gen._confirm_discard_if_dirty(
+            if not gen._confirm_discard_if_dirty(
                 "project.unsaved.close_message",
                 "project.unsaved.close_title",
-            )
-        return True
+            ):
+                return False
+        return self._skin_maker is None or self._skin_maker.close()
 
     def closeEvent(self, event):
         print("[DEBUG] closeEvent: application closing")
@@ -485,14 +585,9 @@ def main():
     import sys
     from PySide6.QtWidgets import QApplication
     from PySide6.QtCore    import Qt
+    from gui.application   import BeamSkinApplication
 
-    try:
-        from gui.tabs.add_vehicles import load_added_vehicles_at_startup
-        load_added_vehicles_at_startup()
-    except Exception as _exc:
-        print(f"[WARNING] main: {type(_exc).__name__}: {_exc}")
-
-    app = QApplication.instance() or QApplication(sys.argv)
+    app = QApplication.instance() or BeamSkinApplication(sys.argv)
     app.setHighDpiScaleFactorRoundingPolicy(
         Qt.HighDpiScaleFactorRoundingPolicy.PassThrough
     )

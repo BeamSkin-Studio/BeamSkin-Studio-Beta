@@ -7,6 +7,9 @@ SCHEMA = "beamSkinStudio.vehicleParts"
 
 ACTIVE_PREFIX = "__active"
 
+OCCUPANTS = ("character_torso", "character_head")
+OCCUPANT_PART = "occupant_generic"
+
 _PLACEMENTS: dict = {}
 
 
@@ -50,6 +53,12 @@ def read_part_export(path: str) -> tuple[str, frozenset[str], int, dict[str, str
         name.strip() for name in raw_meshes if isinstance(name, str) and name.strip()
     )
     mesh_names = with_base_names(mesh_names)
+    if model != "unicycle":
+        mesh_names = frozenset(n for n in mesh_names if base_mesh_name(n) not in OCCUPANTS)
+        payload = {**payload, **{
+            key: [row for row in payload[key] if not (
+                isinstance(row, dict) and OCCUPANT_PART in str(row.get("partOrigin")))]
+            for key in ("flexbodies", "props") if isinstance(payload.get(key), list)}}
     if not mesh_names:
         raise ValueError("The live-parts export contains no mesh names.")
 

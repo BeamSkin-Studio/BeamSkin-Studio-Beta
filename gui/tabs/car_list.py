@@ -3,12 +3,12 @@ import json
 import os
 import re
 import zipfile
-from typing import List, Tuple
+from typing import List, Optional, Tuple
 
-from PySide6.QtCore    import Qt, QTimer, QRectF
-from PySide6.QtGui     import QPixmap, QColor, QPainter, QPen
+from PySide6.QtCore    import Qt, QPointF, QTimer, QRectF, QSize
+from PySide6.QtGui     import QIcon, QKeySequence, QPixmap, QColor, QPainter, QPen, QShortcut
 from PySide6.QtWidgets import (
-    QWidget, QFrame, QLabel, QPushButton, QLineEdit, QCheckBox,
+    QWidget, QFrame, QLabel, QPushButton, QLineEdit,
     QVBoxLayout, QHBoxLayout, QGridLayout, QScrollArea, QFileDialog, QDialog,
     QApplication, QSizePolicy,
 )
@@ -24,14 +24,14 @@ from core.user_errors import describe as describe_error, describe_text as descri
 try:
     from core.localization import t
 except ImportError as _exc:
-    print(f"[DEBUG] _pipe_tmp.py: import failed ({_exc}), using fallback")
+    print(f"[DEBUG] car_list: import failed ({_exc}), using fallback")
     def t(key, **kw):
         return kw.get('default', key)
 
 try:
     from utils.file_ops import load_added_vehicles_json
 except ImportError as _exc:
-    print(f"[DEBUG] _pipe_tmp.py: import failed ({_exc}), using fallback")
+    print(f"[DEBUG] car_list: import failed ({_exc}), using fallback")
     def load_added_vehicles_json():
         return {}
 
@@ -42,7 +42,7 @@ try:
         get_settings_path,
     )
 except ImportError as _exc:
-    print(f"[DEBUG] _pipe_tmp.py: import failed ({_exc}), using fallback")
+    print(f"[DEBUG] car_list: import failed ({_exc}), using fallback")
     _APP_DIR  = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
     _DATA_DIR = os.path.join(os.path.expanduser('~'), 'BeamSkinStudio')
     def get_bundle_path():
@@ -285,29 +285,31 @@ def _lerp_color(c1: str, c2: str, t: float) -> QColor:
     )
 
 
-def section_header(text: str) -> QFrame:
-    header = QFrame()
-    header.setFixedHeight(28)
-    header.setStyleSheet("background:transparent;border:none;")
-    row = QHBoxLayout(header)
-    row.setContentsMargins(2, 0, 0, 0)
-    row.setSpacing(6)
+def _drawn_icon(kind: str, color: str) -> QIcon:
+    size, big = 18, 3
+    picture = QPixmap(size * big, size * big)
+    picture.setDevicePixelRatio(big)
+    picture.fill(Qt.transparent)
+    with QPainter(picture) as p:
+        p.setRenderHint(QPainter.Antialiasing)
+        p.setPen(QPen(QColor(color), 1.7, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
+        if kind == "search":
+            p.drawEllipse(QPointF(7.8, 7.8), 4.8, 4.8)
+            p.drawLine(QPointF(11.4, 11.4), QPointF(15.2, 15.2))
+        elif kind == "list":
+            for y in (4.5, 9, 13.5):
+                p.drawLine(QPointF(3, y), QPointF(15, y))
+        else:
+            for x in (3, 10):
+                for y in (3, 10):
+                    p.drawRoundedRect(QRectF(x, y, 5, 5), 1, 1)
+    return QIcon(picture)
 
-    marker = QFrame()
-    marker.setFixedSize(3, 14)
-    marker.setStyleSheet(
-        f"background:{COLORS['accent']};border:none;border-radius:1px;"
-    )
-    row.addWidget(marker)
 
-    label = QLabel(text.upper())
-    label.setFont(font(10, "bold"))
-    label.setStyleSheet(
-        f"color:{COLORS['text']};background:transparent;border:none;"
-    )
-    row.addWidget(label)
-    row.addStretch()
-    return header
+def _label(widget: QLabel, color: str, size: int, bold: bool = False) -> QLabel:
+    widget.setStyleSheet(f"color:{COLORS[color]};background:transparent;border:none;"
+                         f"font-size:{size}px;font-weight:{'bold' if bold else 'normal'};")
+    return widget
 
 
 def panel_frame(radius: int = 10) -> QFrame:
@@ -343,6 +345,50 @@ class AnimatedCard(QFrame):
         p.end()
 
 
+class _CardPicture(QLabel):
+
+    _opened: dict = {}
+    _forget: Optional[QTimer] = None
+
+    def __init__(self, cut, radius: int, inset: int = 0, parent: Optional[QWidget] = None):
+        super().__init__(parent)
+        self._cut, self._radius, self._inset = cut, radius, inset
+        self._path = ""
+        self._pixmap: Tuple[Optional[tuple], Optional[QPixmap]] = (None, None)
+
+    def set_picture(self, path: str) -> None:
+        self._path = path
+        self.update()
+
+    @classmethod
+    def _open(cls, path: str) -> QPixmap:
+        if cls._forget is None:
+            cls._forget = QTimer(QApplication.instance())
+            cls._forget.setSingleShot(True)
+            cls._forget.timeout.connect(cls._opened.clear)
+        cls._forget.start(3000)
+        picture = cls._opened.get(path)
+        if picture is None:
+            picture = cls._opened[path] = QPixmap(path)
+        return picture
+
+    def paintEvent(self, event):
+        super().paintEvent(event)
+        area = self.rect().adjusted(self._inset, self._inset, -self._inset, -self._inset)
+        if not self._path or area.isEmpty():
+            return
+        ratio = self.devicePixelRatioF()
+        key = (self._path, area.width(), area.height(), ratio)
+        if self._pixmap[0] != key:
+            picture = self._cut(self._open(self._path), round(area.width() * ratio),
+                                round(area.height() * ratio), radius=round(self._radius * ratio))
+            picture.setDevicePixelRatio(ratio)
+            self._pixmap = (key, picture)
+        painter = QPainter(self)
+        painter.drawPixmap(area.topLeft(), self._pixmap[1])
+        painter.end()
+
+
 class CarListTab(QWidget):
     def __init__(self, parent: QWidget, **_):
         super().__init__(parent)
@@ -353,6 +399,7 @@ class CarListTab(QWidget):
         self._modern_col = 0
         self._modern_cols_current = 0
         self._view_mode: str = self._load_view_mode()
+        self._only_added = False
 
         self._setup_ui()
         self._populate()
@@ -405,60 +452,58 @@ class CarListTab(QWidget):
         outer_col.setContentsMargins(10, 10, 10, 10)
         outer_col.setSpacing(8)
 
-        outer_col.addWidget(section_header(t("car_list.title", default="Vehicle Library")))
+        head = QHBoxLayout()
+        head.setContentsMargins(2, 2, 2, 2)
+        head.setSpacing(6)
+        marker = self._marker = QFrame()
+        marker.setFixedSize(3, 16)
+        head.addWidget(marker)
+        self._title = QLabel()
+        head.addWidget(self._title)
+        head.addStretch(1)
+        self._count = QLabel()
+        head.addWidget(self._count)
+        outer_col.addLayout(head)
 
         top_bar = QHBoxLayout()
         top_bar.setSpacing(8)
 
         self._search = QLineEdit()
-        self._search.setPlaceholderText(
-            "🔍  " + t("car_list.search_placeholder", default="Search vehicle...")
-        )
         self._search.setClearButtonEnabled(True)
         self._search.setFixedHeight(36)
-        self._search.setFont(font(12))
-        self._search.setStyleSheet(f"""
-            QLineEdit {{
-                background:{COLORS['frame_bg']};
-                color:{COLORS['text']};
-                border:1px solid {COLORS['border']};
-                border-radius:8px;
-                padding:4px 10px;
-            }}
-            QLineEdit:focus {{
-                border-color:{COLORS.get('border_focus', COLORS['accent'])};
-            }}
-        """)
+        self._search_icon = self._search.addAction(QIcon(), QLineEdit.LeadingPosition)
         self._search.textChanged.connect(self._filter)
         top_bar.addWidget(self._search, 1)
 
-        toggle_track = QFrame()
+        self._btn_added = QPushButton()
+        self._btn_added.setCheckable(True)
+        self._btn_added.setFixedHeight(36)
+        self._btn_added.setCursor(Qt.PointingHandCursor)
+        self._btn_added.toggled.connect(self._show_only_added)
+        top_bar.addWidget(self._btn_added)
+
+        toggle_track = self._toggle_track = QFrame()
         toggle_track.setObjectName("viewToggleTrack")
         toggle_track.setFixedHeight(36)
-        toggle_track.setStyleSheet(f"""
-            QFrame#viewToggleTrack {{
-                background:{COLORS['frame_bg']};
-                border:1px solid {COLORS['border']};
-                border-radius:8px;
-            }}
-        """)
         toggle_row = QHBoxLayout(toggle_track)
         toggle_row.setContentsMargins(3, 3, 3, 3)
         toggle_row.setSpacing(3)
 
-        self._btn_classic = QPushButton(t("car_list.view_classic", default="Classic"))
-        self._btn_modern  = QPushButton(t("car_list.view_modern", default="Modern"))
+        self._btn_classic = QPushButton()
+        self._btn_modern  = QPushButton()
         for btn, mode in ((self._btn_classic, "classic"), (self._btn_modern, "modern")):
-            btn.setFixedSize(88, 30)
-            btn.setFont(font(11, "bold"))
+            btn.setFixedHeight(30)
+            btn.setIconSize(QSize(18, 18))
             btn.setCursor(Qt.PointingHandCursor)
+            btn.clicked.connect(lambda _c=False, m=mode: self._set_view(m))
             toggle_row.addWidget(btn)
-        self._btn_classic.clicked.connect(lambda: self._set_view("classic"))
-        self._btn_modern.clicked.connect(lambda: self._set_view("modern"))
-        self._update_toggle_style()
 
         top_bar.addWidget(toggle_track)
         outer_col.addLayout(top_bar)
+
+        self._nothing = self._build_nothing()
+        self._nothing.hide()
+        outer_col.addWidget(self._nothing, 1)
 
         self._scroll = QScrollArea()
         self._scroll.setWidgetResizable(True)
@@ -471,6 +516,96 @@ class CarListTab(QWidget):
         outer_col.addWidget(self._scroll, 1)
 
         root.addWidget(outer, 1)
+        self._dress()
+
+        QShortcut(QKeySequence.Find, self, activated=self._to_search, context=Qt.WidgetWithChildrenShortcut)
+        QShortcut(QKeySequence(Qt.Key_Escape), self._search, activated=self._search.clear, context=Qt.WidgetShortcut)
+
+    def _to_search(self) -> None:
+        self._search.setFocus(Qt.ShortcutFocusReason)
+        self._search.selectAll()
+
+    def _build_nothing(self) -> QWidget:
+        holder = QWidget()
+        holder.setStyleSheet("background:transparent;")
+        col = QVBoxLayout(holder)
+        col.setSpacing(6)
+        col.addStretch(1)
+        self._nothing_title, self._nothing_text = QLabel(), QLabel()
+        for label in (self._nothing_title, self._nothing_text):
+            label.setAlignment(Qt.AlignCenter)
+            label.setTextFormat(Qt.PlainText)
+            col.addWidget(label)
+        row = QHBoxLayout()
+        row.setSpacing(8)
+        row.addStretch(1)
+        self._nothing_row = row
+        row.addStretch(1)
+        col.addSpacing(6)
+        col.addLayout(row)
+        col.addStretch(2)
+        return holder
+
+    def _dress(self) -> None:
+        self._marker.setStyleSheet(f"background:{COLORS['accent']};border:none;border-radius:1px;")
+        _label(self._title, "text", 15, True).setText(t("car_list.title", default="Car List"))
+        _label(self._count, "text_secondary", 12)
+        self._search.setPlaceholderText(t("car_list.search_placeholder", default="Search vehicles..."))
+        self._search_icon.setIcon(_drawn_icon("search", COLORS["text_secondary"]))
+        self._search.setStyleSheet(f"""
+            QLineEdit {{
+                background:{COLORS['frame_bg']};
+                color:{COLORS['text']};
+                border:1px solid {COLORS['border']};
+                border-radius:8px;
+                padding:4px 6px;
+                font-size:13px;
+            }}
+            QLineEdit:focus {{
+                border-color:{COLORS.get('border_focus', COLORS['accent'])};
+            }}
+        """)
+        self._toggle_track.setStyleSheet(f"""
+            QFrame#viewToggleTrack {{
+                background:{COLORS['frame_bg']};
+                border:1px solid {COLORS['border']};
+                border-radius:8px;
+            }}
+        """)
+        self._btn_classic.setText(t("car_list.view_classic", default="List"))
+        self._btn_modern.setText(t("car_list.view_modern", default="Grid"))
+        self._btn_added.setText(t("car_list.added_by_you", default="Added by you"))
+        self._btn_added.setStyleSheet(f"""
+            QPushButton {{ background:{COLORS['frame_bg']}; color:{COLORS['text']}; border:1px solid {COLORS['border']};
+                           border-radius:8px; padding:0 12px; font-weight:bold; }}
+            QPushButton:hover {{ background:{COLORS['card_hover']}; }}
+            QPushButton:checked {{ background:{COLORS['accent']}; color:{COLORS['accent_text']}; border-color:{COLORS['accent']}; }}
+        """)
+        self._update_toggle_style()
+        _label(self._nothing_title, "text", 16, True).setText(t("car_list.no_results", default="No vehicles found"))
+        _label(self._nothing_text, "text_secondary", 13)
+        while self._nothing_row.count() > 2:
+            self._nothing_row.takeAt(1).widget().deleteLater()
+        for i, (text, run, style) in enumerate((
+                (t("car_list.clear_search", default="Clear the search"), self._clear_search, "primary"),
+                (t("car_list.add_a_vehicle", default="Add a vehicle"), lambda: self._go_to("add_vehicles"), "secondary"))):
+            button = self._mk_btn(text, lambda _c=False, r=run: r(), style)
+            button.setSizePolicy(QSizePolicy.Fixed, QSizePolicy.Fixed)
+            self._nothing_row.insertWidget(1 + i, button)
+
+    def _clear_search(self) -> None:
+        self._btn_added.setChecked(False)
+        self._search.clear()
+        self._search.setFocus()
+
+    def _go_to(self, page: str) -> None:
+        topbar = getattr(self.window(), "topbar", None)
+        if topbar is not None:
+            topbar.view_changed.emit(page)
+
+    def _show_only_added(self, on: bool) -> None:
+        self._only_added = on
+        self._filter(self._search.text())
 
     def _rebuild_inner(self):
         outer = QWidget()
@@ -504,20 +639,22 @@ class CarListTab(QWidget):
         self._modern_cols_current = 0
 
     def _update_toggle_style(self):
-        def _style(active: bool) -> str:
+        for button, mode, icon in ((self._btn_classic, "classic", "list"), (self._btn_modern, "modern", "grid")):
+            active = self._view_mode == mode
             bg  = COLORS["accent"]       if active else "transparent"
             bgh = COLORS["accent_hover"] if active else COLORS.get("card_hover", COLORS["card_bg"])
             tc  = COLORS["accent_text"]  if active else COLORS["text"]
-            return f"""
+            button.setIcon(_drawn_icon(icon, tc))
+            button.setStyleSheet(f"""
                 QPushButton {{
                     background:{bg};color:{tc};
                     border:none;
                     border-radius:6px;
+                    padding:0 12px 0 8px;
+                    font-weight:bold;
                 }}
                 QPushButton:hover {{ background:{bgh}; }}
-            """
-        self._btn_classic.setStyleSheet(_style(self._view_mode == "classic"))
-        self._btn_modern.setStyleSheet(_style(self._view_mode == "modern"))
+            """)
 
     def _set_view(self, mode: str):
         if mode == self._view_mode:
@@ -556,12 +693,19 @@ class CarListTab(QWidget):
 
         for carid, name, dev_added, suffix in all_vehicles:
             self._add_card(carid, name, developer_added=dev_added, variant_suffix=suffix)
+        self._btn_added.setVisible(bool(state.added_vehicles))
+        if not state.added_vehicles:
+            self._only_added = False
+            self._btn_added.blockSignals(True)
+            self._btn_added.setChecked(False)
+            self._btn_added.blockSignals(False)
+        self._sync_count(len(self._items))
 
     def _add_card(self, carid: str, name: str, developer_added: bool, variant_suffix: str = ""):
         if self._view_mode == "modern":
             card = self._build_modern_card(carid, name, developer_added, variant_suffix)
             self._items.append((card, carid, name))
-            self._list_layout.addWidget(card)
+            self._describe(card, carid, name, developer_added, variant_suffix)
         else:
             insert_pos = len(self._items)
             for i, (_, _, existing_name) in enumerate(self._items):
@@ -571,11 +715,8 @@ class CarListTab(QWidget):
 
             card = self._build_card(carid, name, developer_added, variant_suffix)
             self._items.insert(insert_pos, (card, carid, name))
-
-            while self._list_layout.count() > 1:
-                self._list_layout.takeAt(0)
-            for i, (w, _, _) in enumerate(self._items):
-                self._list_layout.insertWidget(i, w)
+            self._list_layout.insertWidget(insert_pos, card)
+            self._describe(card, carid, name, developer_added, variant_suffix)
 
             img_path = None
             if variant_suffix:
@@ -586,6 +727,12 @@ class CarListTab(QWidget):
                 get_image_path=(lambda p=img_path: p) if img_path else None,
                 display_name=name if variant_suffix else None,
             )
+
+    def _describe(self, card: QWidget, carid: str, name: str, added: bool, suffix: str) -> None:
+        from gui.components.navigation import _get_vehicle_variants
+        bodies = [] if suffix else [label for body, label in _get_vehicle_variants(carid) if body]
+        card.added = added
+        card.words = " ".join([name, carid, suffix, *bodies]).lower()
 
     def _attach_hover_preview(self, widget: QWidget, carid: str,
                               get_image_path=None, display_name=None) -> None:
@@ -660,31 +807,18 @@ class CarListTab(QWidget):
 
         if cols == self._modern_cols_current and card_w == getattr(self, "_modern_card_w", 0):
             return
+        moved = cols != self._modern_cols_current
         self._modern_cols_current = cols
         self._modern_card_w = card_w
 
+        if moved:
+            self._relayout_order(self._matching(self._search.text()))
         for card, _, _ in self._items:
-            self._list_layout.removeWidget(card)
-
-        for idx, (card, _, _) in enumerate(self._items):
-            r, c = divmod(idx, cols)
-            self._list_layout.addWidget(card, r, c)
             card.setFixedWidth(card_w)
-
-            img_lbl = card.findChild(QLabel, "vehicle_img")
-            if img_lbl is not None:
-                inner_w = card_w - 2 * GLOW_PAD
-                img_lbl.setGeometry(0, 0, inner_w, CARD_IMG_H)
-                img_path = card.property("img_path")
-                if img_path:
-                    img_lbl.setPixmap(self._rounded_top_pixmap(QPixmap(img_path), inner_w, CARD_IMG_H, radius=11))
-                else:
-                    img_lbl.resize(inner_w, CARD_IMG_H)
+            card.picture.setGeometry(0, 0, card_w - 2 * GLOW_PAD, CARD_IMG_H)
 
     def showEvent(self, event):
         super().showEvent(event)
-        self._modern_cols_current = 0
-        self._modern_card_w = 0
         self._reflow_modern_grid()
 
     def resizeEvent(self, event):
@@ -705,10 +839,10 @@ class CarListTab(QWidget):
         """)
 
         row = QHBoxLayout(card)
-        row.setContentsMargins(8, 8, 10, 8)
-        row.setSpacing(10)
+        row.setContentsMargins(8, 8, 12, 8)
+        row.setSpacing(12)
 
-        thumb = QLabel()
+        thumb = _CardPicture(self._rounded_pixmap, radius=6, inset=1)
         thumb.setFixedSize(THUMB_W, THUMB_H)
         thumb.setAlignment(Qt.AlignCenter)
         thumb.setStyleSheet(f"""
@@ -723,79 +857,64 @@ class CarListTab(QWidget):
         if not img_path:
             img_path = _get_default_image(carid)
         if img_path and os.path.exists(img_path):
-            thumb.setPixmap(
-                self._rounded_pixmap(QPixmap(img_path), THUMB_W - 2, THUMB_H - 2, radius=6)
-            )
+            thumb.set_picture(img_path)
         else:
             thumb.setText("🚗")
-            thumb.setFont(font(18))
+            thumb.setStyleSheet(thumb.styleSheet() + "font-size:22px;")
         row.addWidget(thumb)
 
         text_col = QVBoxLayout()
-        text_col.setSpacing(1)
+        text_col.setSpacing(2)
         text_col.setContentsMargins(0, 0, 0, 0)
+        text_col.addStretch(1)
 
-        name_lbl = QLabel(name)
-        name_lbl.setFont(font(13, "bold"))
-        name_lbl.setStyleSheet(
-            f"color:{COLORS['text']};background:transparent;border:none;"
-        )
-        text_col.addWidget(name_lbl)
+        name_row = QHBoxLayout()
+        name_row.setSpacing(8)
+        name_row.addWidget(_label(QLabel(name), "text", 14, True))
+        if developer_added:
+            name_row.addWidget(self._badge(card))
+        name_row.addStretch(1)
+        text_col.addLayout(name_row)
 
         id_text = f"{carid} ({variant_suffix})" if variant_suffix else carid
-        id_lbl = QLabel(id_text)
-        id_lbl.setFont(font(11))
-        id_lbl.setStyleSheet(
-            f"color:{COLORS['text_secondary']};background:transparent;border:none;"
-        )
-        text_col.addWidget(id_lbl)
+        text_col.addWidget(_label(QLabel(id_text), "text_secondary", 12))
+        text_col.addStretch(1)
 
         row.addLayout(text_col, 1)
 
         btn_row = QHBoxLayout()
         btn_row.setSpacing(6)
-
-        if not developer_added:
-            uv_btn = self._mk_btn(
-                t("car_list.get_uv_map"),
-                lambda _, c=carid: self._get_uv_map(c),
-                "primary",
-                compact=True,
-            )
-            btn_row.addWidget(uv_btn)
-        else:
-            local_uvs = _get_local_uv_map_paths(carid)
-            if local_uvs:
-                uv_btn = self._mk_btn(
-                    t("car_list.get_uv_map"),
-                    lambda _, c=carid: self._get_local_uv_map(c),
-                    "primary",
-                    compact=True,
-                )
-                btn_row.addWidget(uv_btn)
-
-        uvx_btn = self._mk_btn(
-            t("car_list.uv_template", default="UV Template"),
-            lambda _, c=carid, n=name, v=variant_suffix: self._open_uv_exporter(c, n, v),
-            "secondary",
-            compact=True,
-        )
-        btn_row.addWidget(uvx_btn)
-
-        copy_btn = self._mk_btn(
-            t("car_list.copy_id"),
-            lambda _, c=carid: self._copy_carid(c),
-            "secondary",
-            compact=True,
-        )
-        btn_row.addWidget(copy_btn)
+        for button in self._vehicle_buttons(card, carid, name, developer_added, variant_suffix):
+            button.setSizePolicy(QSizePolicy.Fixed, QSizePolicy.Fixed)
+            btn_row.addWidget(button)
 
         row.addLayout(btn_row)
         return card
 
+    def _badge(self, parent: QWidget) -> QLabel:
+        badge = QLabel(t("car_list.added_by_you", default="Added by you"), parent)
+        badge.setStyleSheet(f"QLabel {{ background:{COLORS['card_hover']}; color:{COLORS['text_secondary']}; border:none;"
+                            f"border-radius:8px; padding:1px 8px; font-size:11px; }}")
+        return badge
+
+    def _vehicle_buttons(self, card: QWidget, carid: str, name: str, added: bool, suffix: str) -> List[QPushButton]:
+        buttons = []
+        if not added or _get_local_uv_map_paths(carid):
+            uv = self._mk_btn(t("car_list.get_uv_map"), lambda _c=False: (self._get_local_uv_map if added else self._get_uv_map)(carid),
+                              "primary", compact=True, parent=card)
+            uv.setToolTip(t("car_list.get_uv_map_tip", default="Saves the UV pictures that come with the vehicle."))
+            buttons.append(uv)
+        template = self._mk_btn(t("car_list.uv_template", default="UV Template"),
+                                lambda _c=False: self._open_uv_exporter(carid, name, self._card_variant(card, suffix)),
+                                "secondary", compact=True, parent=card)
+        template.setToolTip(t("car_list.uv_template_tip", default="Draws a UV template from the 3D model, in the UV Exporter tab."))
+        copy = self._mk_btn(t("car_list.copy_id"), lambda _c=False: self._copy_carid(carid), "secondary", compact=True, parent=card)
+        copy.setToolTip(carid)
+        return buttons + [template, copy]
+
     def _build_modern_card(self, carid: str, name: str, developer_added: bool,
                            variant_suffix: str = "") -> AnimatedCard:
-        card = AnimatedCard()
+        card = AnimatedCard(self._list_widget)
         card.setObjectName("vehicle_card")
         card.setFixedWidth(CARD_W)
 
@@ -811,7 +930,7 @@ class CarListTab(QWidget):
         col.setContentsMargins(GLOW_PAD, GLOW_PAD, GLOW_PAD, GLOW_PAD + 5)
         col.setSpacing(8)
 
-        img_container = QFrame()
+        img_container = QFrame(card)
         img_container.setObjectName("vehicle_img_container")
         img_container.setFixedHeight(CARD_IMG_H)
         img_container.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
@@ -821,7 +940,7 @@ class CarListTab(QWidget):
             f"border-top-left-radius:9px; border-top-right-radius:9px; }}"
         )
 
-        img_lbl = QLabel(img_container)
+        img_lbl = card.picture = _CardPicture(self._rounded_top_pixmap, radius=11, parent=img_container)
         img_lbl.setObjectName("vehicle_img")
         img_lbl.setAlignment(Qt.AlignCenter)
         img_lbl.setStyleSheet("background:transparent;border:none;")
@@ -830,13 +949,11 @@ class CarListTab(QWidget):
         if variants:
             first_label, first_path = variants[0]
             card.setProperty("img_path", first_path)
-            img_lbl.setPixmap(
-                self._rounded_top_pixmap(QPixmap(first_path), inner_w, CARD_IMG_H, radius=9)
-            )
+            img_lbl.set_picture(first_path)
         else:
             card.setProperty("img_path", "")
             img_lbl.setText("🚗")
-            img_lbl.setFont(font(38))
+            img_lbl.setStyleSheet("background:transparent;border:none;font-size:48px;")
 
         if len(variants) > 1:
             _NAV_BTN = """
@@ -920,11 +1037,7 @@ class CarListTab(QWidget):
                 vl.setText(v_label)
                 vl.adjustSize()
                 vl.move(6, img_container.height() - vl.height() - 6)
-                iw = img_container.width() or inner_w
-                ih = img_container.height() or CARD_IMG_H
-                lbl.setPixmap(
-                    CarListTab._rounded_top_pixmap(QPixmap(v_path), iw, ih, radius=9)
-                )
+                lbl.set_picture(v_path)
                 for di, dw in enumerate(dws):
                     dw.setStyleSheet(
                         "background:white;border-radius:3px;border:none;"
@@ -937,103 +1050,66 @@ class CarListTab(QWidget):
 
         col.addWidget(img_container)
 
-        info = QWidget()
+        info = QWidget(card)
         info.setStyleSheet("background:transparent;border:none;")
         info_col = QVBoxLayout(info)
         info_col.setContentsMargins(10, 0, 10, 0)
         info_col.setSpacing(3)
 
-        name_lbl = QLabel(name)
-        name_lbl.setFont(font(13, "bold"))
+        name_lbl = _label(QLabel(name, info), "text", 14, True)
         name_lbl.setWordWrap(True)
-        name_lbl.setStyleSheet(
-            f"color:{COLORS['text']};background:transparent;border:none;"
-        )
         info_col.addWidget(name_lbl)
 
-        id_lbl = QLabel(carid)
-        id_lbl.setFont(font(11))
-        id_lbl.setStyleSheet(
-            f"color:{COLORS['text_secondary']};background:transparent;border:none;"
-        )
-        info_col.addWidget(id_lbl)
+        id_row = QHBoxLayout()
+        id_row.setSpacing(8)
+        id_row.addWidget(_label(QLabel(f"{carid} ({variant_suffix})" if variant_suffix else carid, info), "text_secondary", 12))
+        id_row.addStretch(1)
+        if developer_added:
+            id_row.addWidget(self._badge(info))
+        info_col.addLayout(id_row)
 
         col.addWidget(info)
 
-        btn_container = QWidget()
+        btn_container = QWidget(card)
         btn_container.setStyleSheet("background:transparent;border:none;")
         btn_row = QHBoxLayout(btn_container)
         btn_row.setContentsMargins(8, 0, 8, 0)
         btn_row.setSpacing(6)
-
-        if not developer_added:
-            uv_btn = self._mk_btn(
-                t("car_list.get_uv_map"),
-                lambda _, c=carid: self._get_uv_map(c),
-                "primary",
-                compact=True,
-            )
-            btn_row.addWidget(uv_btn)
-        else:
-            local_uvs = _get_local_uv_map_paths(carid)
-            if local_uvs:
-                uv_btn = self._mk_btn(
-                    t("car_list.get_uv_map"),
-                    lambda _, c=carid: self._get_local_uv_map(c),
-                    "primary",
-                    compact=True,
-                )
-                btn_row.addWidget(uv_btn)
-
-        uvx_btn = self._mk_btn(
-            t("car_list.uv_template", default="UV Template"),
-            lambda _, c=carid, n=name, card=card, v=variant_suffix: self._open_uv_exporter(
-                c, n, self._card_variant(card, v)),
-            "secondary",
-            compact=True,
-        )
-        btn_row.addWidget(uvx_btn)
-
-        copy_btn = self._mk_btn(
-            t("car_list.copy_id"),
-            lambda _, c=carid: self._copy_carid(c),
-            "secondary",
-            compact=True,
-        )
-        btn_row.addWidget(copy_btn)
+        for button in self._vehicle_buttons(card, carid, name, developer_added, variant_suffix):
+            btn_row.addWidget(button)
 
         col.addWidget(btn_container)
 
         return card
 
-    def _mk_btn(self, text: str, cmd, style: str = "primary", compact: bool = False) -> QPushButton:
-        btn = QPushButton(text)
-        btn.setFont(font(11, "bold"))
+    def _mk_btn(self, text: str, cmd, style: str = "primary", compact: bool = False,
+                parent: Optional[QWidget] = None) -> QPushButton:
+        btn = QPushButton(text, parent)
         btn.setFixedHeight(32 if compact else 36)
         if not compact:
             btn.setMinimumWidth(100)
         btn.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
         btn.setCursor(Qt.PointingHandCursor)
-        if style == "primary":
-            bg  = COLORS["accent"]
-            bgh = COLORS["accent_hover"]
-            tc  = COLORS["accent_text"]
-            border = "none"
-        else:
-            bg  = COLORS["card_bg"]
-            bgh = COLORS.get("card_hover", COLORS["card_bg"])
-            tc  = COLORS["text"]
-            border = f"1px solid {COLORS['border']}"
-        btn.setStyleSheet(f"""
-            QPushButton {{
-                background:{bg};color:{tc};
-                border-radius:7px;border:{border};
-                padding:4px {"4px" if compact else "14px"};
-            }}
-            QPushButton:hover {{ background:{bgh}; }}
-        """)
+        btn.setStyleSheet(self._btn_qss(style, compact))
         btn.clicked.connect(cmd)
         return btn
+
+    @staticmethod
+    def _btn_qss(style: str, compact: bool) -> str:
+        if style == "primary":
+            bg, bgh, tc, border = COLORS["accent"], COLORS["accent_hover"], COLORS["accent_text"], COLORS["accent"]
+        else:
+            bg, bgh, tc = COLORS["card_bg"], COLORS.get("card_hover", COLORS["card_bg"]), COLORS["text"]
+            border = COLORS["border"]
+        return f"""
+            QPushButton {{
+                background:{bg};color:{tc};
+                border-radius:7px;border:1px solid {border};
+                padding:4px {"10px" if compact else "14px"};
+                font-size:12px;font-weight:bold;
+            }}
+            QPushButton:hover {{ background:{bgh}; }}
+        """
 
     def _notify(self, msg: str, kind: str = "info", duration: int = 3000):
         try:
@@ -1047,35 +1123,28 @@ class CarListTab(QWidget):
 
     def _filter(self, text: str):
         print(f"[DEBUG] _filter: query={text!r}")
-        q = text.lower()
-        if not q:
-            for card, _, _ in self._items:
-                card.setVisible(True)
-            self._relayout_all()
-        else:
-            matches    = [(card, cid, nm) for card, cid, nm in self._items
-                          if q in cid.lower() or q in nm.lower()]
-            non_matches = [(card, cid, nm) for card, cid, nm in self._items
-                           if not (q in cid.lower() or q in nm.lower())]
-            for card, _, _ in non_matches:
-                card.setVisible(False)
-            for card, _, _ in matches:
-                card.setVisible(True)
-            self._relayout_order(matches)
+        matches = self._matching(text)
+        shown = {id(card) for card, _, _ in matches}
+        for card, _, _ in self._items:
+            card.setVisible(id(card) in shown)
+        self._relayout_order(matches)
+        self._sync_count(len(matches))
         self._scroll.verticalScrollBar().setValue(0)
 
-    def _relayout_all(self):
-        if self._view_mode == "modern":
-            for card, _, _ in self._items:
-                self._list_layout.removeWidget(card)
-            for idx, (card, _, _) in enumerate(self._items):
-                r, c = divmod(idx, self._modern_cols_current or 1)
-                self._list_layout.addWidget(card, r, c)
-        else:
-            while self._list_layout.count() > 1:
-                self._list_layout.takeAt(0)
-            for i, (w, _, _) in enumerate(self._items):
-                self._list_layout.insertWidget(i, w)
+    def _matching(self, text: str) -> list:
+        words = text.lower().split()
+        return [item for item in self._items if (item[0].added or not self._only_added)
+                and all(word in item[0].words for word in words)]
+
+    def _sync_count(self, shown: int) -> None:
+        total = len(self._items)
+        self._count.setText(
+            t("car_list.count", count=total, default=f"{total} vehicles") if shown == total else
+            t("car_list.count_some", shown=shown, count=total, default=f"{shown} of {total} vehicles"))
+        searched = self._search.text().strip()
+        self._nothing_text.setText(t("car_list.no_results_for", text=searched, default=f"Nothing matches “{searched}”.") if searched else "")
+        self._nothing.setVisible(not shown)
+        self._scroll.setVisible(bool(shown))
 
     def _relayout_order(self, ordered: list):
         if self._view_mode == "modern":
@@ -1091,17 +1160,15 @@ class CarListTab(QWidget):
                 self._list_layout.insertWidget(i, w)
 
     def refresh_ui(self):
-        self._search.setPlaceholderText(
-            "🔍  " + t("car_list.search_placeholder", default="Search vehicle...")
-        )
-        self._btn_classic.setText(t("car_list.view_classic", default="Classic"))
-        self._btn_modern.setText(t("car_list.view_modern", default="Modern"))
+        self._dress()
         self._items.clear()
         if hasattr(state, "carlist_items"):
             state.carlist_items.clear()
         self._rebuild_inner()
         self._populate()
         self._reflow_modern_grid()
+        if self._search.text() or self._only_added:
+            self._filter(self._search.text())
 
     def refresh_vehicle_list(self):
         print("[DEBUG] refresh_vehicle_list: refreshing car list UI")

@@ -3,13 +3,14 @@ from __future__ import annotations
 import json
 import os
 import posixpath
+import sys
 import threading
 import zipfile
 from dataclasses import dataclass, field
 from typing import Optional
 
 from .jbeam_reader import decode_bytes, parse_loose_json
-from .vehicle_fs import find_beamng_content
+from .vehicle_fs import find_beamng_content, for_a_moment, read_members, zip_listing
 
 VANILLA, MOD, CUSTOM = "vanilla", "mod", "custom"
 ORIGIN_ORDER = {VANILLA: 0, MOD: 1, CUSTOM: 2}
@@ -36,24 +37,47 @@ class ConfigEntry:
         return f"{self.origin}|{os.path.normcase(self.root)}|{self.vpath.casefold()}"
 
 
-def _read(root: str, vpath: str) -> Optional[bytes]:
+_ZIP_FILES: dict = {}
+
+
+def _zip_files(root: str) -> dict:
+    listing = zip_listing(root)
+    hit = _ZIP_FILES.get(root)
+    if hit is not None and hit[0] is listing:
+        return hit[1]
+    names: dict = {}
+    members = {}
+    for _low, name, vpath, info in listing:
+        names.setdefault(vpath.casefold(), name)
+        members[name] = info
+    files = {vpath: members[name] for vpath, name in names.items()}
+    while len(_ZIP_FILES) >= 16:
+        _ZIP_FILES.pop(next(iter(_ZIP_FILES)), None)
+    _ZIP_FILES[root] = (listing, files)
+    return files
+
+
+def _read_files(root: str, vpaths) -> dict[str, bytes]:
+    out: dict[str, bytes] = {}
+    if os.path.isdir(root):
+        for vpath in vpaths:
+            try:
+                with open(os.path.join(root, *vpath.split("/")), "rb") as f:
+                    out[vpath] = f.read()
+            except OSError:
+                pass
+        return out
     try:
-        if os.path.isdir(root):
-            with open(os.path.join(root, *vpath.split("/")), "rb") as f:
-                return f.read()
-        with zipfile.ZipFile(root) as z:
-            name = _zip_name(z, vpath)
-            return z.read(name) if name else None
-    except (OSError, KeyError, zipfile.BadZipFile):
-        return None
+        files = _zip_files(root)
+        wanted = {vpath: files[vpath.casefold()] for vpath in vpaths if vpath.casefold() in files}
+        data = read_members(root, list(wanted.values())) if wanted else {}
+    except (OSError, zipfile.BadZipFile):
+        return out
+    return {vpath: data[info.filename] for vpath, info in wanted.items() if info.filename in data}
 
 
-def _zip_name(z: zipfile.ZipFile, vpath: str) -> Optional[str]:
-    want = vpath.casefold()
-    for name in z.namelist():
-        if name.replace("\\", "/").lstrip("/").casefold() == want:
-            return name
-    return None
+def _read(root: str, vpath: str) -> Optional[bytes]:
+    return _read_files(root, (vpath,)).get(vpath)
 
 
 def _json(data: Optional[bytes]):
@@ -76,8 +100,12 @@ def _listing(root: str) -> list[str]:
         return []
     with _LIST_LOCK:
         hit = _LIST_CACHE.get(root)
-        if hit is not None and hit[0] == stamp:
-            return hit[1]
+        if hit is None or hit[0] != stamp:
+            hit = _LIST_CACHE[root] = (stamp, _list_files(root))
+        return hit[1]
+
+
+def _list_files(root: str) -> list[str]:
     out: list[str] = []
     try:
         if os.path.isdir(root):
@@ -86,23 +114,22 @@ def _listing(root: str) -> list[str]:
                 for n in names:
                     out.append(os.path.relpath(os.path.join(folder, n), root).replace("\\", "/"))
         elif zipfile.is_zipfile(root):
-            with zipfile.ZipFile(root) as z:
-                out = [n.replace("\\", "/").lstrip("/") for n in z.namelist()
-                       if not n.endswith("/") and n.replace("\\", "/").lstrip("/").lower().startswith("vehicles/")]
+            out = [vpath for low, _name, vpath, _info in zip_listing(root) if low.startswith("vehicles/")]
     except (OSError, zipfile.BadZipFile) as e:
         print(f"[WARNING] model_preview.configs: cannot list {root}: {type(e).__name__}: {e}")
-    with _LIST_LOCK:
-        _LIST_CACHE[root] = (stamp, out)
     return out
 
 
-def vehicle_dirs(root: str) -> set[str]:
-    out = set()
-    for vpath in _listing(root):
-        parts = vpath.split("/")
-        if len(parts) >= 3:
-            out.add(parts[1].lower())
-    return out
+_DIRS: dict = {}
+
+
+def vehicle_dirs(root: str) -> frozenset:
+    files = _listing(root)
+    hit = _DIRS.get(root)
+    if hit is None or hit[0] is not files:
+        parts = [vpath.split("/", 2) for vpath in files]
+        hit = _DIRS[root] = files, frozenset({p[1].lower() for p in parts if len(p) == 3})
+    return hit[1]
 
 
 def user_folder() -> str:
@@ -115,7 +142,22 @@ def user_folder() -> str:
         return os.path.dirname(os.path.normpath(mods))
     local = os.environ.get("LOCALAPPDATA", "")
     guess = os.path.join(local, "BeamNG", "BeamNG.drive", "current") if local else ""
+    if sys.platform.startswith("linux"):
+        try:
+            from utils.config_helper import linux_beamng_user_folders
+            guess = next(iter(linux_beamng_user_folders()), "")
+        except ImportError:
+            pass
     return guess if guess and os.path.isdir(guess) else ""
+
+
+def exposure_compensation() -> float:
+    try:
+        with open(os.path.join(user_folder(), "settings", "settings.json"), "r", encoding="utf-8") as f:
+            value = float(json.load(f).get("GraphicEVCompensation", 0.0))
+        return max(-5.0, min(5.0, value)) if value == value else 0.0
+    except (OSError, ValueError, TypeError, AttributeError):
+        return 0.0
 
 
 @dataclass
@@ -123,6 +165,32 @@ class ModInfo:
     name: str
     path: str
     active: bool = True
+
+
+_DATABASE: tuple = (None, None)
+
+
+def _database(path: str) -> Optional[list]:
+    global _DATABASE
+    try:
+        st = os.stat(path)
+        stamp = path, st.st_mtime_ns, st.st_size
+        if _DATABASE[0] == stamp:
+            return _DATABASE[1]
+        with open(path, "r", encoding="utf-8") as f:
+            db = json.load(f)
+    except (OSError, ValueError):
+        return None
+    mods = None
+    if isinstance(db, dict) and isinstance(db.get("mods"), dict):
+        mods = []
+        for name, entry in db["mods"].items():
+            if isinstance(entry, dict):
+                rel = entry.get("unpackedPath") or entry.get("fullpath") or ""
+                if isinstance(rel, str) and rel:
+                    mods.append((str(entry.get("modname") or name), rel, bool(entry.get("active", True))))
+    _DATABASE = stamp, mods
+    return mods
 
 
 def game_mods(include_inactive: bool = False) -> list[ModInfo]:
@@ -141,21 +209,10 @@ def game_mods(include_inactive: bool = False) -> list[ModInfo]:
         if active or include_inactive:
             out.append(ModInfo(name, path, active))
 
-    db = None
-    try:
-        with open(os.path.join(mods_dir, "db.json"), "r", encoding="utf-8") as f:
-            db = json.load(f)
-    except (OSError, ValueError):
-        db = None
-    if isinstance(db, dict) and isinstance(db.get("mods"), dict):
-        for name, entry in db["mods"].items():
-            if not isinstance(entry, dict):
-                continue
-            rel = entry.get("unpackedPath") or entry.get("fullpath") or ""
-            if not isinstance(rel, str) or not rel:
-                continue
-            path = os.path.join(base, *rel.strip("/").split("/"))
-            add(str(entry.get("modname") or name), path, bool(entry.get("active", True)))
+    known = _database(os.path.join(mods_dir, "db.json"))
+    if known is not None:
+        for name, rel, active in known:
+            add(name, os.path.join(base, *rel.strip("/").split("/")), active)
         unpacked = os.path.join(mods_dir, "unpacked")
         if os.path.isdir(unpacked):
             for n in sorted(os.listdir(unpacked)):
@@ -185,6 +242,7 @@ def _registered_roots(carid: str) -> list[str]:
         return []
 
 
+@for_a_moment
 def config_roots(carid: str) -> tuple[str, ...]:
     out = []
     for mod in game_mods():
@@ -195,6 +253,24 @@ def config_roots(carid: str) -> tuple[str, ...]:
         if carid.lower() in dirs or "common" in dirs:
             out.append(mod.path)
     return tuple(out)
+
+
+def shared_roots() -> list[str]:
+    content = find_beamng_content()
+    shared = [os.path.join(content, "vehicles", "common.zip")] if content else []
+    return shared + list(config_roots("common"))
+
+
+def read_ahead() -> None:
+    translate("vehiclesData.x")
+    content, files = find_beamng_content(), 0
+    if content:
+        zip_listing(os.path.join(content, "vehicles", "common.zip"))
+    for mod in game_mods():
+        if os.path.isfile(mod.path):
+            files += len(_listing(mod.path))
+            if files > 40_000:
+                break
 
 
 _TRANSLATIONS: Optional[dict] = None
@@ -227,13 +303,15 @@ def _entries_in(root: str, carid: str, origin: str, label: str, extra_roots=()) 
     prefix = f"vehicles/{carid}/".lower()
     files = {v.lower(): v for v in _listing(root) if v.lower().startswith(prefix)
              and "/" not in v[len(prefix):]}
-    out = []
+    found = []
     for low, vpath in sorted(files.items()):
-        if not low.endswith(".pc"):
-            continue
-        stem = posixpath.splitext(posixpath.basename(vpath))[0]
-        info_v = files.get(f"{prefix}info_{stem.lower()}.json")
-        info = _json(_read(root, info_v)) if info_v else None
+        if low.endswith(".pc"):
+            stem = posixpath.splitext(posixpath.basename(vpath))[0]
+            found.append((vpath, stem, files.get(f"{prefix}info_{stem.lower()}.json")))
+    infos = _read_files(root, [info_v for _vpath, _stem, info_v in found if info_v])
+    out = []
+    for vpath, stem, info_v in found:
+        info = _json(infos.get(info_v))
         info = info if isinstance(info, dict) else {}
         name = translate(info.get("Configuration") or info.get("Name") or "") or stem
         if name.startswith("vehiclesData."):
@@ -337,15 +415,14 @@ def thumbnails(entries) -> dict[str, bytes]:
                     if data:
                         out[e.key] = data
                 continue
-            with zipfile.ZipFile(root) as z:
-                names = {n.replace("\\", "/").lstrip("/").casefold(): n for n in z.namelist()}
-                for e in group:
-                    folder = posixpath.dirname(e.vpath)
-                    for ext in _THUMB_EXTS:
-                        real = names.get(f"{folder}/{e.stem}{ext}".casefold())
-                        if real:
-                            out[e.key] = z.read(real)
-                            break
+            files = _zip_files(root)
+            pictures = {}
+            for e in group:
+                folder = posixpath.dirname(e.vpath)
+                names = [f"{folder}/{e.stem}{ext}" for ext in _THUMB_EXTS]
+                pictures[e.key] = next((n for n in names if n.casefold() in files), None)
+            data = _read_files(root, [n for n in pictures.values() if n])
+            out.update({key: data[n] for key, n in pictures.items() if n in data})
         except (OSError, zipfile.BadZipFile) as err:
             print(f"[WARNING] model_preview.configs: thumbnails of {root}: {type(err).__name__}: {err}")
     return out
@@ -369,20 +446,9 @@ def read_design_slots(entries) -> None:
         if e.design_slots is None:
             by_root.setdefault(e.root, []).append(e)
     for root, group in by_root.items():
-        try:
-            if os.path.isdir(root):
-                for e in group:
-                    e.design_slots = _slots_of_pc(_read(root, e.vpath))
-                continue
-            with zipfile.ZipFile(root) as z:
-                names = {n.replace("\\", "/").lstrip("/").casefold(): n for n in z.namelist()}
-                for e in group:
-                    real = names.get(e.vpath.casefold())
-                    e.design_slots = _slots_of_pc(z.read(real) if real else None)
-        except (OSError, zipfile.BadZipFile) as err:
-            print(f"[WARNING] model_preview.configs: design slots of {root}: {type(err).__name__}: {err}")
-            for e in group:
-                e.design_slots = frozenset()
+        data = _read_files(root, [e.vpath for e in group])
+        for e in group:
+            e.design_slots = _slots_of_pc(data.get(e.vpath))
 
 
 def _variant_slots(suffix: str) -> set:
@@ -403,6 +469,12 @@ def _has_variant(slots: frozenset, suffix: str, rebadges: set) -> bool:
         return True
     return suffix in rebadges and any(
         x.startswith(suffix + "_") or x.endswith("_" + suffix) for x in slots)
+
+
+def with_body_of(entries, carid: str, variant: str) -> Optional[ConfigEntry]:
+    from core.config import VARIANT_CONFIGS
+    stem = VARIANT_CONFIGS.get(f"{carid}:{variant.strip()}".casefold(), "").casefold()
+    return next((e for e in entries if e.origin == VANILLA and e.stem.casefold() == stem), None)
 
 
 def for_variant(entries, carid: str, variant: str = "", variant_suffixes=None) -> list:

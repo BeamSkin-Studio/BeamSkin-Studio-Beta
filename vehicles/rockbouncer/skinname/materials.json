@@ -17,7 +17,7 @@
         "ambientOcclusionMap": "/vehicles/rockbouncer/rockbouncer_main_ao.data.png",
         "baseColorMap": "/vehicles/rockbouncer/skinname/rockbouncer_skin_skinname.dds",
         "clearCoatFactor": 1,
-        "clearCoatMap": "/vehicles/rockbouncer/rockbouncer_main_cc.data.png",
+        "clearCoatMap": "/vehicles/rockbouncer/rockbouncer_main_c.data.png",
         "diffuseMapUseUV": 1,
         "normalMap": "/vehicles/rockbouncer/rockbouncer_main_nm.normal.png",
         "opacityMap": "/vehicles/rockbouncer/rockbouncer_main_c.data.png",

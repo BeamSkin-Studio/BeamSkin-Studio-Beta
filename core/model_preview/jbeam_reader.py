@@ -1,17 +1,33 @@
 from __future__ import annotations
 
-import ast
 import json
 import math
 import os
 import posixpath
 import re
+import sys
+import threading
+import zipfile
 from dataclasses import dataclass, field
 
+import numpy as np
 
-_TOKEN = re.compile(r'"(?:\\.|[^"\\])*"|//[^\n]*|/\*.*?\*/', re.S)
-_TRAILING = re.compile(r",(\s*[\]}])")
-_MISSING = re.compile(r'([\]}"\d])([ \t]*\r?\n\s*)(["\[{\-\d])')
+from .jbeam_expressions import ERRORS as EXPRESSION_ERRORS, evaluate, resolve
+
+
+_TEXT = r'"[^"\\]*+(?:\\.[^"\\]*+)*+"'
+_STRING = re.compile(_TEXT, re.S)
+_CODE = re.compile(
+    r'[^"/]*+(?:(?:' + _TEXT + r'|"|/(?!/|\*.*?\*/))[^"/]*+)*+', re.S)
+_BLANK = re.compile(r'(?:[ \t\r\n\ufeff,]++|//[^\n]*+\n?|/\*(?:.*?\*/|.*))*+', re.S)
+_MAY_SKIP = frozenset(" \t\r\n\ufeff,/")
+_TRAILING = re.compile(r",(?=\s*+[\]}])")
+_VALUE_END = r'(?:' + _TEXT + r'|[^\s"\[\]{},:]++|[\]}])'
+_COMMAS_FINE = re.compile(
+    r'(?:\s++|[\[{:]++(?!\s*+,)|' + _VALUE_END + r'(?:\s*+,(?=\s*+[^\s,\]}:])|(?=\s*+[\]}:])))*+', re.S)
+_COMMAS_NEXT = re.compile(r'(' + _VALUE_END + r')|[\[{:]?', re.S)
+_COMMAS = re.compile(r'[ \t\r\n,]*+')
+_DECODER = json.JSONDecoder(strict=False)
 _NUM = re.compile(r"^-?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?$")
 _BARE = re.compile(r'[^\s,\]\}\[\{:"]+')
 _WHEEL_SECTIONS = (
@@ -25,7 +41,38 @@ _WHEEL_SECTIONS = (
 
 
 def _strip_comments(text: str) -> str:
-    return _TOKEN.sub(lambda m: m.group() if m.group()[0] == '"' else " ", text)
+    if "//" not in text and "/*" not in text:
+        return text
+    out = []
+    at = 0
+    while True:
+        end = _CODE.match(text, at).end()
+        out.append(text[at:end])
+        if end >= len(text):
+            break
+        out.append(" ")
+        if text[end + 1] == "/":
+            at = text.find("\n", end)
+            if at < 0:
+                break
+        else:
+            at = text.find("*/", end + 2) + 2
+    return "".join(out)
+
+
+def _set_commas(text: str) -> str:
+    out = []
+    at, n = 0, len(text)
+    while at < n:
+        found = _COMMAS_NEXT.match(text, _COMMAS_FINE.match(text, at).end())
+        end = found.end()
+        out.append(text[at:end])
+        at = _COMMAS.match(text, end).end()
+        if at == end and found.start() == end:
+            raise ValueError("unterminated string")
+        if found.group(1) and at < n and text[at] not in "]}:":
+            out.append(",")
+    return "".join(out)
 
 
 class _Loose:
@@ -36,19 +83,8 @@ class _Loose:
         self.n = len(text)
 
     def _ws(self):
-        s, n = self.s, self.n
-        while self.i < n:
-            c = s[self.i]
-            if c in " \t\r\n\ufeff,":
-                self.i += 1
-            elif c == "/" and s.startswith("//", self.i):
-                j = s.find("\n", self.i)
-                self.i = n if j < 0 else j + 1
-            elif c == "/" and s.startswith("/*", self.i):
-                j = s.find("*/", self.i + 2)
-                self.i = n if j < 0 else j + 2
-            else:
-                break
+        if self.s[self.i:self.i + 1] in _MAY_SKIP:
+            self.i = _BLANK.match(self.s, self.i).end()
 
     def parse(self):
         return self.value(0)
@@ -82,19 +118,13 @@ class _Loose:
         return tok
 
     def _str(self):
-        s, j = self.s, self.i + 1
-        while j < self.n:
-            ch = s[j]
-            if ch == "\\":
-                j += 2
-                continue
-            if ch == '"':
-                break
-            j += 1
-        else:
+        m = _STRING.match(self.s, self.i)
+        if m is None:
             raise ValueError("unterminated string")
-        raw = s[self.i:j + 1]
-        self.i = j + 1
+        raw = m.group()
+        self.i = m.end()
+        if "\\" not in raw:
+            return raw[1:-1]
         try:
             return json.loads(raw, strict=False)
         except ValueError:
@@ -134,9 +164,14 @@ class _Loose:
 def parse_loose_json(text: str):
     text = text.lstrip("\ufeff")
     cleaned = _strip_comments(text)
-    fixed = _MISSING.sub(r"\1,\2\3", _TRAILING.sub(r"\1", cleaned))
     try:
-        return json.loads(fixed, strict=False)
+        return json.loads(_TRAILING.sub("", cleaned), strict=False)
+    except ValueError:
+        pass
+    try:
+        fixed = _set_commas(cleaned).lstrip(" \t\r\n")
+        if fixed[:1] in ("{", "["):
+            return _DECODER.raw_decode(fixed)[0]
     except ValueError:
         pass
     return _Loose(text).parse()
@@ -153,6 +188,9 @@ class SlotInfo:
     allow_types: tuple = ()
     variables: dict = field(default_factory=dict)
     transform_options: dict = field(default_factory=dict)
+    deny_types: tuple = ()
+    by_name: bool = False
+    max_recursion: int | None = None
 
 
 @dataclass(frozen=True)
@@ -168,6 +206,8 @@ class FlexbodyPlacement:
     game_exact: bool = False
     node_local: bool = False
     node_local_rotation: bool = False
+    from_node_origin: bool = False
+    transformed: bool = False
 
 
 def _is_skin_part(body: dict) -> bool:
@@ -215,6 +255,9 @@ class PartInfo:
     wheel_sections: tuple = ()
     components: dict = field(default_factory=dict)
     variables: dict = field(default_factory=dict)
+    variable_rows: tuple = ()
+    slot_type_list: bool = False
+    left_options: dict = field(default_factory=dict)
     glow_off: dict = field(default_factory=dict)
 
 
@@ -231,6 +274,10 @@ def _glow_off(body: dict) -> dict:
 
 def _rows(value):
     return [r for r in value if isinstance(r, list) and r] if isinstance(value, list) else []
+
+
+class RowOptions(dict):
+    pass
 
 
 def _section_rows(value):
@@ -258,62 +305,92 @@ def _section_rows(value):
                     inline = cell
                 continue
             cells.append(cell)
-        options = {**local, **inline} if (local or inline) else {}
+        options = RowOptions({**local, **inline}) if (local or inline) else None
         out.append(cells + [options] if options else cells)
     return out
 
 
-def _slot_variables(row) -> dict:
-    for value in row:
-        if not isinstance(value, dict):
-            continue
-        variables = value.get("variables")
-        if isinstance(variables, dict):
-            return {key: item for key, item in variables.items() if isinstance(key, str)}
-    return {}
-
-
-def _slot_transform_options(row) -> dict:
-    options = {}
-    for value in row:
-        if not isinstance(value, dict):
-            continue
-        for key, item in value.items():
-            if key == "ignoreNodeOffset" or (
-                isinstance(key, str)
-                and re.fullmatch(r"node(?:Rotate|Offset|Move)\d{0,2}", key)
-            ):
-                options[key] = item
+def _left_options(value) -> dict:
+    options: dict = {}
+    for row in value[1:] if isinstance(value, list) else ():
+        if isinstance(row, dict):
+            options.update(row)
     return options
 
 
+def _slot_variables(row) -> dict:
+    variables = _row_options(row).get("variables")
+    if not isinstance(variables, dict):
+        return {}
+    return {key: item for key, item in variables.items() if isinstance(key, str)}
+
+
+_NODE_OPTION = re.compile(r"node(?:Rotate|Offset|Move)\d{0,2}")
+_PLACE_OPTIONS = frozenset(("ignoreNodeOffset", "disable", "pos", "rot", "scale"))
+
+
+def place_options(options: dict) -> dict:
+    return {
+        key: item for key, item in options.items()
+        if key in _PLACE_OPTIONS or (isinstance(key, str) and _NODE_OPTION.fullmatch(key))
+    }
+
+
+def _slot_transform_options(row) -> dict:
+    return place_options(_row_options(row))
+
+
+def _max_recursion(row) -> int | None:
+    value = _row_options(row).get("maxRecursion")
+    return value if isinstance(value, int) and not isinstance(value, bool) else None
+
+
 def _slots(body: dict) -> list[SlotInfo]:
+    def types(cell) -> tuple:
+        if isinstance(cell, str):
+            cell = (cell,)
+        return tuple(t for t in cell if isinstance(t, str) and t) if isinstance(cell, (list, tuple)) else ()
+
     out: list[SlotInfo] = []
-    for row in _rows(body.get("slots2")):
-        if not isinstance(row[0], str) or row[0] == "name":
+    table = body.get("slots")
+    rows = _section_rows(body.get("slots2")) if table is None else []
+    by_name = bool(rows) and rows[0][0] == "type"
+    for row in rows[1:]:
+        if not isinstance(row[0], str) or not row[0]:
             continue
-        default = row[3] if len(row) > 3 and isinstance(row[3], str) else ""
-        allow = row[1] if len(row) > 1 else ()
-        if isinstance(allow, str):
-            allow = (allow,)
-        allow = tuple(a for a in allow if isinstance(a, str) and a) if isinstance(allow, (list, tuple)) else ()
         out.append(SlotInfo(
-            row[0], default, allow, _slot_variables(row), _slot_transform_options(row),
+            row[0], row[3] if len(row) > 3 and isinstance(row[3], str) else "",
+            types(row[1]) if len(row) > 1 else (), _slot_variables(row), _slot_transform_options(row),
+            types(row[2]) if len(row) > 2 else (), by_name, _max_recursion(row),
         ))
-    for row in _rows(body.get("slots")):
-        if not isinstance(row[0], str) or row[0] == "type":
+    if rows:
+        return out
+    if isinstance(table, list) and table:
+        first = table[0][0] if isinstance(table[0], list) and table[0] else None
+        if first != "type":
+            table = [["type", "default", "description"], *table]
+    for row in _section_rows(table)[1:]:
+        if not isinstance(row[0], str) or not row[0]:
             continue
         default = row[1] if len(row) > 1 and isinstance(row[1], str) else ""
         out.append(SlotInfo(
             row[0], default, variables=_slot_variables(row),
-            transform_options=_slot_transform_options(row),
+            transform_options=_slot_transform_options(row), by_name=True,
+            max_recursion=_max_recursion(row),
         ))
     return out
 
 
+def _flexbody_rows(body: dict) -> list:
+    rows = _section_rows(body.get("flexbodies"))
+    if rows and rows[0][0] != "mesh":
+        rows[0] = ["mesh", "[group]:", "nonFlexMaterials"]
+    return rows
+
+
 def _meshes(body: dict) -> tuple:
     names: list[str] = []
-    for row in _section_rows(body.get("flexbodies")):
+    for row in _flexbody_rows(body):
         if isinstance(row[0], str) and row[0] != "mesh" and row[0]:
             names.append(row[0])
     prop_rows = _section_rows(body.get("props"))
@@ -328,17 +405,6 @@ def _meshes(body: dict) -> tuple:
         if len(row) > col and isinstance(row[col], str) and row[col]:
             names.append(row[col])
     return tuple(dict.fromkeys(names))
-
-
-def _component_value(path: str, components: dict) -> bool | int | float | str | None:
-    value = components
-    for name in path.split("."):
-        if not isinstance(value, dict) or name not in value:
-            raise ValueError(f"unknown JBeam component '$components.{path}'")
-        value = value[name]
-    if value is not None and not isinstance(value, (bool, int, float, str)):
-        raise ValueError(f"JBeam component '$components.{path}' is not a scalar")
-    return value
 
 
 def _variable_values(body: dict) -> dict:
@@ -366,176 +432,21 @@ def _variable_values(body: dict) -> dict:
     return values
 
 
-def _eval_numeric(node) -> int | float | str | bool | None:
-    if isinstance(node, ast.Expression):
-        return _eval_numeric(node.body)
-    if isinstance(node, ast.Constant) and isinstance(node.value, (int, float, str, bool, type(None))):
-        return node.value
-    if isinstance(node, ast.BinOp):
-        left, right = _eval_numeric(node.left), _eval_numeric(node.right)
-        if (isinstance(left, bool) or not isinstance(left, (int, float))
-                or isinstance(right, bool) or not isinstance(right, (int, float))):
-            raise ValueError("arithmetic in JBeam expressions requires numeric values")
-        if isinstance(node.op, ast.Add):
-            return left + right
-        if isinstance(node.op, ast.Sub):
-            return left - right
-        if isinstance(node.op, ast.Mult):
-            return left * right
-        if isinstance(node.op, ast.Div):
-            return left / right
-        if isinstance(node.op, ast.Pow):
-            return left**right
-    if isinstance(node, ast.BoolOp):
-        if isinstance(node.op, ast.And):
-            result = None
-            for value in node.values:
-                result = _eval_numeric(value)
-                if not result:
-                    return result
-            return result
-        if isinstance(node.op, ast.Or):
-            for value in node.values:
-                result = _eval_numeric(value)
-                if result:
-                    return result
-            return result
-    if isinstance(node, ast.Compare) and len(node.ops) == len(node.comparators) == 1:
-        left, right = _eval_numeric(node.left), _eval_numeric(node.comparators[0])
-        operator = node.ops[0]
-        if isinstance(operator, ast.Eq):
-            return left == right
-        if isinstance(operator, ast.NotEq):
-            return left != right
-        if isinstance(operator, ast.Lt):
-            return left < right
-        if isinstance(operator, ast.LtE):
-            return left <= right
-        if isinstance(operator, ast.Gt):
-            return left > right
-        if isinstance(operator, ast.GtE):
-            return left >= right
-    if isinstance(node, ast.UnaryOp):
-        value = _eval_numeric(node.operand)
-        if isinstance(node.op, ast.UAdd):
-            if isinstance(value, bool) or not isinstance(value, (int, float)):
-                raise ValueError("unary plus in JBeam expressions requires a numeric value")
-            return value
-        if isinstance(node.op, ast.USub):
-            if isinstance(value, bool) or not isinstance(value, (int, float)):
-                raise ValueError("unary minus in JBeam expressions requires a numeric value")
-            return -value
-        if isinstance(node.op, ast.Not):
-            return not value
-    if isinstance(node, ast.Call) and isinstance(node.func, ast.Name):
-        if node.func.id == "case" and len(node.args) >= 2 and not node.keywords:
-            selector = _eval_numeric(node.args[0])
-            choices = [_eval_numeric(arg) for arg in node.args[1:]]
-            if isinstance(selector, bool):
-                index = 0 if selector else 1
-            elif isinstance(selector, (int, float)):
-                index = math.floor(selector) - 1
-            else:
-                index = len(choices) - 1
-            selected = choices[index] if 0 <= index < len(choices) else None
-            return choices[-1] if selected is None or selected is False else selected
-        if node.func.id == "random" and not node.args and not node.keywords:
-            return 0.0
-        if node.func.id == "round" and len(node.args) in (1, 2) and not node.keywords:
-            value = _eval_numeric(node.args[0])
-            if isinstance(value, bool) or not isinstance(value, (int, float)):
-                raise ValueError("round() in a JBeam expression requires a numeric value")
-            digits = 0
-            if len(node.args) == 2:
-                digits_value = _eval_numeric(node.args[1])
-                if isinstance(digits_value, bool) or not isinstance(digits_value, int):
-                    raise ValueError("round() precision in a JBeam expression must be an integer")
-                digits = digits_value
-            return round(value, digits)
-    raise ValueError("unsupported operation in JBeam numeric expression")
+_VARIABLE_COLUMNS = ("name", "type", "unit", "category", "default", "min", "max", "title", "description")
 
 
-def _normalize_expression(expression: str) -> str:
-    expression = expression.replace("~=", "!=")
-    expression = re.sub(r"\bnil\b", "None", expression)
-    expression = re.sub(r"\btrue\b", "True", expression)
-    return re.sub(r"\bfalse\b", "False", expression)
-
-
-def _component_expression(expression: str, components: dict, allow_missing: bool) -> str:
-    component_pattern = re.compile(r"\$components(?:\.[A-Za-z_]\w*)+")
-
-    def replace_component(match):
-        try:
-            value = _component_value(match.group()[len("$components."):], components)
-        except ValueError as error:
-            if allow_missing and str(error).startswith("unknown JBeam component"):
-                value = None
-            else:
-                raise
-        return repr(value)
-
-    return _normalize_expression(component_pattern.sub(replace_component, expression))
-
-
-def _eval_concat(node):
-    if isinstance(node, ast.Expression):
-        return _eval_concat(node.body)
-    if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):
-        left, right = _eval_concat(node.left), _eval_concat(node.right)
-        if isinstance(left, str) or isinstance(right, str):
-            return str(left) + str(right)
-        if isinstance(left, (int, float)) and isinstance(right, (int, float)):
-            return left + right
-    if isinstance(node, ast.Constant) and isinstance(node.value, (int, float, str)):
-        return node.value
-    return _eval_numeric(node)
-
-
-def _expression_value(
-    expression: str,
-    components: dict,
-    variables: dict | None = None,
-    allow_missing: bool = False,
-    resolving: frozenset[str] = frozenset(),
-):
-    expression = _component_expression(expression, components, allow_missing)
-    variables = variables or {}
-    variable_pattern = re.compile(r"\$(?!components\b)[A-Za-z_]\w*")
-
-    def replace_variable(match):
-        variable = match.group()
-        if variable not in variables:
-            if allow_missing:
-                return "None"
-            raise ValueError(f"unknown JBeam variable {variable!r}")
-        if variable in resolving:
-            raise ValueError(f"cyclic JBeam variable reference {variable!r}")
-        value = variables[variable]
-        if isinstance(value, str) and value.startswith("$="):
-            value = _expression_value(
-                value[2:].strip(), components, variables, allow_missing,
-                resolving | {variable},
-            )
-        elif isinstance(value, str) and re.fullmatch(r"\$[A-Za-z_]\w*", value):
-            value = _expression_value(
-                value, components, variables, allow_missing, resolving | {variable})
-        return repr(value)
-
-    expression = variable_pattern.sub(replace_variable, expression)
-    if "$" in expression:
-        raise ValueError("unsupported variable in JBeam expression")
-    if ".." in expression:
-        return _eval_concat(ast.parse(re.sub(r"\.\.", "+", expression), mode="eval"))
-    return _eval_numeric(ast.parse(expression, mode="eval"))
+def _variable_rows(value) -> tuple:
+    rows = _section_rows(value)
+    if len(rows) < 2:
+        return ()
+    columns = [name if isinstance(name, str) else "" for name in rows[0]]
+    if "name" not in columns or "default" not in columns:
+        columns = _VARIABLE_COLUMNS
+    return tuple({**_row_options(row), **dict(zip(columns, row))} for row in rows[1:])
 
 
 def _row_options(row) -> dict:
-    options = {}
-    for value in row[1:]:
-        if isinstance(value, dict):
-            options.update(value)
-    return options
+    return row[-1] if row and isinstance(row[-1], RowOptions) else {}
 
 
 def _row_is_disabled(
@@ -543,25 +454,24 @@ def _row_is_disabled(
     components: dict,
     errors: list[str],
     variables: dict | None = None,
+    inherited_options: dict | None = None,
 ) -> bool:
-    options = _row_options(row)
-    disabled = options.get("disable", False)
+    disabled = _row_options(row).get("disable", (inherited_options or {}).get("disable"))
     if isinstance(disabled, str) and disabled.startswith("$="):
         try:
-            disabled = _expression_value(
-                disabled[2:].strip(), components, variables, True)
-        except (TypeError, ValueError, SyntaxError, ZeroDivisionError) as error:
+            disabled = evaluate(disabled, components, variables)
+        except EXPRESSION_ERRORS as error:
             errors.append(f"{row[0]}: could not evaluate disable condition ({error})")
             return False
-    return bool(disabled)
+    return resolve(disabled, components, variables) is True
 
 
 def _resolve_mesh_name(mesh, components: dict, errors: list[str], variables: dict | None = None):
-    if not isinstance(mesh, str) or not mesh.startswith("$="):
+    if not isinstance(mesh, str) or not mesh.startswith("$"):
         return mesh
     try:
-        resolved = _expression_value(mesh[2:].strip(), components, variables, True)
-    except (TypeError, ValueError, SyntaxError, ZeroDivisionError) as error:
+        resolved = (evaluate if mesh.startswith("$=") else resolve)(mesh, components, variables)
+    except EXPRESSION_ERRORS as error:
         errors.append(f"{mesh}: could not resolve mesh name ({error})")
         return ""
     if not isinstance(resolved, str) or not resolved:
@@ -574,6 +484,8 @@ def active_flexbody_rows(
     rows,
     components: dict | None = None,
     variables: dict | None = None,
+    inherited_options: dict | None = None,
+    node_groups=None,
 ) -> tuple[tuple, tuple[str, ...]]:
     components = components or {}
     variables = variables or {}
@@ -583,7 +495,10 @@ def active_flexbody_rows(
         if not isinstance(row[0], str) or row[0] == "mesh":
             active.append(row)
             continue
-        if _row_is_disabled(row, components, errors, variables):
+        if _row_is_disabled(row, components, errors, variables, inherited_options):
+            continue
+        if node_groups is not None and node_groups.isdisjoint(
+                group_names(row[1] if len(row) > 1 else (), components, variables)):
             continue
         mesh = _resolve_mesh_name(row[0], components, errors, variables)
         if not mesh:
@@ -594,10 +509,15 @@ def active_flexbody_rows(
     return tuple(active), tuple(errors)
 
 
+_PROP_COLUMNS = ("func", "mesh", "idref", "idx", "idy", "baserotation", "rotation", "translation",
+                 "min", "max", "offset", "multiplier")
+
+
 def active_prop_rows(
     rows,
     components: dict | None = None,
     variables: dict | None = None,
+    inherited_options: dict | None = None,
 ) -> tuple[tuple[dict, ...], tuple[str, ...]]:
     components = components or {}
     variables = variables or {}
@@ -610,25 +530,26 @@ def active_prop_rows(
                 for index, name in enumerate(row)
                 if isinstance(name, str)
             }
+            for index, name in enumerate(_PROP_COLUMNS[:len(row)]):
+                if name not in columns:
+                    columns[name] = index
             break
     active = []
     errors = []
     for row in rows:
         mesh_index = columns.get("mesh", 1)
         if (row[0] == "func" or len(row) <= mesh_index
-                or _row_is_disabled(row, components, errors, variables)):
+                or _row_is_disabled(row, components, errors, variables, inherited_options)):
             continue
         mesh = _resolve_mesh_name(row[mesh_index], components, errors, variables)
         if not isinstance(mesh, str) or not mesh:
             continue
-        prop = {
+        prop = {str(key).casefold(): value for key, value in _row_options(row).items()}
+        prop.update({
             key: row[index]
             for key, index in columns.items()
-            if index < len(row) and key != "func"
-        }
-        prop.update({
-            str(key).casefold(): value
-            for key, value in _row_options(row).items()
+            if index < len(row) and not isinstance(row[index], dict)
+            or index < len(row) and key in ("baserotation", "rotation", "translation")
         })
         prop["mesh"] = mesh
         active.append(prop)
@@ -661,9 +582,7 @@ def resolve_prop_rows(
     resolved = []
 
     def node_id(value):
-        if isinstance(value, str) and value.startswith("$"):
-            expression = value[2:].strip() if value.startswith("$=") else value
-            value = _expression_value(expression, components, variables, True)
+        value = resolve(value, components, variables)
         if isinstance(value, bool) or not isinstance(value, (str, int, float)):
             raise ValueError("node reference is not a string or number")
         if isinstance(value, float) and value.is_integer():
@@ -673,7 +592,7 @@ def resolve_prop_rows(
     vector_fields = (
         "translation", "rotation", "translationoffset", "basetranslation",
         "baserotation", "basetranslationglobal", "baserotationglobal",
-        "translationglobal",
+        "translationglobal", "basetranslationglobalelastic", "basetranslationglobalrigid",
     )
     for prop in props:
         try:
@@ -691,6 +610,7 @@ def resolve_prop_rows(
                 raise ValueError(f"unresolved prop node frame {ref_id}/{x_id}/{y_id}")
             output = {
                 "mesh": prop["mesh"],
+                "func": prop.get("func"),
                 "refPos": ref,
                 "xPos": xp,
                 "yPos": yp,
@@ -704,10 +624,19 @@ def resolve_prop_rows(
                 "translationglobal": "translationGlobal",
             }
             for key in vector_fields:
-                if key in prop:
+                vector = resolve(prop.get(key), components, variables)
+                if isinstance(vector, (dict, list, tuple)):
                     output[output_keys.get(key, key)] = _vector3(
-                        prop[key], (0.0, 0.0, 0.0), components, variables
+                        vector, (0.0, 0.0, 0.0), components, variables
                     )
+            for key in ("min", "max", "offset", "multiplier"):
+                if prop.get(key) is not None:
+                    output[key] = _numeric_value(prop[key], components, variables)
+            if resolve(prop.get("translationusemeters"), components, variables) is True:
+                output["translationUseMeters"] = True
+            for key in ("basetranslationglobalelastic", "basetranslationglobalrigid"):
+                if key in output:
+                    output["baseTranslationGlobal"] = output.pop(key)
             if "baseTranslationGlobal" in output:
                 options = dict(inherited_options or {})
                 for key, value in prop.items():
@@ -721,39 +650,18 @@ def resolve_prop_rows(
                     components, variables,
                 )
             resolved.append(output)
-        except (TypeError, ValueError, SyntaxError, ZeroDivisionError) as error:
+        except EXPRESSION_ERRORS as error:
             errors.append(f"{prop.get('mesh', 'prop')}: skipped invalid prop placement ({error})")
     return tuple(resolved), tuple(errors)
 
 
-def _numeric_value(value, components: dict, variables: dict | None = None,
-                   resolving: frozenset[str] = frozenset()) -> float:
-    variables = variables or {}
-
-    def variable_value(name: str) -> float:
-        if name not in variables:
-            raise ValueError(f"unknown JBeam variable {name!r}")
-        if name in resolving:
-            raise ValueError(f"cyclic JBeam variable reference {name!r}")
-        return _numeric_value(variables[name], components, variables, resolving | {name})
-
-    if isinstance(value, str):
-        if value.startswith("$="):
-            result = _expression_value(
-                value[2:].strip(), components, variables, allow_missing=True,
-                resolving=resolving,
-            )
-        elif value.startswith("$"):
-            result = variable_value(value)
-        else:
-            result = float(value)
-    else:
-        result = float(value)
-    if isinstance(result, bool):
-        result = float(result)
-    elif not isinstance(result, (int, float)):
-        raise ValueError("JBeam expression did not produce a number")
-    result = float(result)
+def _numeric_value(value, components: dict, variables: dict | None = None) -> float:
+    if isinstance(value, str) and value.startswith("$="):
+        value = evaluate(value, components, variables)
+    value = resolve(value, components, variables)
+    if value is None:
+        raise ValueError("a JBeam value is missing")
+    result = float(value)
     if not math.isfinite(result):
         raise ValueError("coordinates must be finite")
     return result
@@ -765,6 +673,7 @@ def _vector3(
     components: dict,
     variables: dict | None = None,
 ) -> tuple[float, float, float]:
+    value = resolve(value, components, variables)
     if value is None:
         return default
     if isinstance(value, dict):
@@ -816,7 +725,7 @@ def _quat_rotate(
         qx * uv[1] - qy * uv[0],
     )
     return tuple(
-        value + 2.0 * (qw * cross + double_cross)
+        value + 2.0 * (double_cross - qw * cross)
         for value, cross, double_cross in zip(vector, uv, uuv)
     )
 
@@ -852,14 +761,18 @@ def _apply_jbeam_node_transforms(
     ignore_node_offset = bool(options.get("ignoreNodeOffset"))
 
     for key, value in options.items():
-        if not isinstance(key, str) or not isinstance(value, dict):
+        match = isinstance(key, str) and re.fullmatch(r"node(Rotate|Offset|Move)(\d{0,2})", key)
+        if not match:
             continue
-        match = re.fullmatch(r"node(Rotate|Offset|Move)(\d{0,2})", key)
-        if match is None or not all(axis in value for axis in ("x", "y", "z")):
+        value = resolve(value, components, variables)
+        if not isinstance(value, dict) or not all(axis in value for axis in ("x", "y", "z")):
             continue
         kind, index_text = match.groups()
         index = int(index_text) if index_text else 0
-        vector = _vector3(value, (0.0, 0.0, 0.0), components, variables)
+        try:
+            vector = _vector3(value, (0.0, 0.0, 0.0), components, variables)
+        except EXPRESSION_ERRORS:
+            continue
         if kind == "Rotate":
             node_rotations[index] = _quat_from_euler(*(
                 math.radians(-coordinate) for coordinate in vector
@@ -921,6 +834,7 @@ def jbeam_node_positions(
     components: dict | None = None,
     variables: dict | None = None,
     inherited_options: dict | None = None,
+    groups: dict | None = None,
 ) -> dict[str, tuple[float, float, float]]:
     if not rows:
         return {}
@@ -941,8 +855,10 @@ def jbeam_node_positions(
     for row in rows[1:]:
         if not isinstance(row, list) or len(row) <= max((id_index, *axis_indices)):
             continue
-        node_id = row[id_index]
+        node_id = resolve(row[id_index], components, variables)
         if not isinstance(node_id, str) or not node_id or node_id == "id":
+            continue
+        if _row_is_disabled(row, components or {}, [], variables, inherited_options):
             continue
         try:
             position = tuple(
@@ -955,10 +871,37 @@ def jbeam_node_positions(
                 position, (0.0, 0.0, 0.0), options,
                 components or {}, variables,
             )
-        except (TypeError, ValueError, SyntaxError, ZeroDivisionError):
+        except EXPRESSION_ERRORS:
             continue
         positions[node_id] = position
+        if groups is not None:
+            groups[node_id] = group_names(options.get("group"), components, variables)
     return positions
+
+
+def group_names(groups, components: dict | None = None, variables: dict | None = None) -> list:
+    if isinstance(groups, str):
+        groups = (groups,)
+    if not isinstance(groups, (list, tuple)):
+        return []
+    names = (resolve(group, components, variables) for group in groups)
+    return [name for name in names if isinstance(name, str)]
+
+
+def wheel_node_groups(rows, components: dict | None = None, variables: dict | None = None) -> set:
+    if not rows or not isinstance(rows[0], list):
+        return set()
+    columns = {index: name for index, name in enumerate(rows[0]) if isinstance(name, str)}
+    found: set = set()
+    for row in rows[1:]:
+        if _row_is_disabled(row, components or {}, [], variables):
+            continue
+        cells = {**_row_options(row), **{name: row[index] for index, name in columns.items()
+                                         if index < len(row)}}
+        for name, value in cells.items():
+            if str(name).casefold().strip("[]:").endswith("group"):
+                found.update(group_names(value, components, variables))
+    return found
 
 
 def wheel_group_positions(
@@ -997,7 +940,7 @@ def wheel_group_positions(
             return default
         try:
             return _numeric_value(value, components, variables)
-        except (TypeError, ValueError, SyntaxError, ZeroDivisionError):
+        except EXPRESSION_ERRORS:
             return default
 
     positions = {}
@@ -1062,33 +1005,7 @@ def wheel_anchor_group(
 
 
 def flexbody_group_names(groups, variables: dict | None = None) -> tuple[str, ...]:
-    variables = variables or {}
-    if isinstance(groups, str):
-        groups = (groups,)
-    if not isinstance(groups, (list, tuple)):
-        return ()
-
-    resolved_groups = []
-    for group in groups:
-        if not isinstance(group, str):
-            continue
-        value = group
-        seen: set[str] = set()
-        while isinstance(value, str):
-            expression = value[2:].strip() if value.startswith("$=") else value
-            match = re.fullmatch(r"\$[A-Za-z_]\w*", expression)
-            if match is None:
-                value = expression if value.startswith("$=") else value
-                break
-            variable = match.group()
-            if variable in seen or variable not in variables:
-                value = ""
-                break
-            seen.add(variable)
-            value = variables[variable]
-        if isinstance(value, str) and value:
-            resolved_groups.append(value)
-    return tuple(resolved_groups)
+    return tuple(name for name in group_names(groups, None, variables) if name)
 
 
 def flexbody_placements(
@@ -1102,12 +1019,13 @@ def flexbody_placements(
     errors: list[str] = []
     components = components or {}
     group_positions = group_positions or {}
+    as_authored: set[str] = set()
     for row in _rows(list(rows) if isinstance(rows, tuple) else rows):
         mesh = row[0]
         if not isinstance(mesh, str) or mesh in ("mesh", "func") or not mesh:
             continue
-        options = dict(inherited_options or {})
-        options.update(_row_options(row))
+        options = {key: value for key, value in {**(inherited_options or {}), **_row_options(row)}.items()
+                   if value != ""}
         keys = {str(key).casefold(): key for key in options}
         groups = row[1] if len(row) > 1 else ()
         resolved_groups = flexbody_group_names(groups, variables)
@@ -1136,6 +1054,7 @@ def flexbody_placements(
             and not has_authored_transform
             and not has_node_transform
         ):
+            as_authored.add(mesh)
             continue
         rotation_key = keys.get("rot", keys.get("rotation"))
         try:
@@ -1157,7 +1076,7 @@ def flexbody_placements(
             position, rotation = _apply_jbeam_node_transforms(
                 position, rotation, options, components, variables,
             )
-        except (TypeError, ValueError) as e:
+        except EXPRESSION_ERRORS as e:
             if anchor is None:
                 errors.append(f"{mesh}: ignored invalid flexbody placement ({e})")
                 continue
@@ -1180,7 +1099,7 @@ def flexbody_placements(
                 position, rotation = _apply_jbeam_node_transforms(
                     position, rotation, options, components, variables,
                 )
-            except (TypeError, ValueError) as fallback_error:
+            except EXPRESSION_ERRORS as fallback_error:
                 errors.append(
                     f"{mesh}: ignored invalid flexbody placement ({e}); "
                     f"wheel-group fallback failed ({fallback_error})"
@@ -1198,8 +1117,12 @@ def flexbody_placements(
             node_transform_only=has_node_transform and not has_authored_transform,
             wheel_anchored=anchor is not None,
             anchor_groups=anchor_groups,
+            transformed=True,
         )
         placements.setdefault(mesh, []).append(placement)
+    if GAME_FORMULA:
+        for mesh in as_authored & placements.keys():
+            placements[mesh].insert(0, FlexbodyPlacement())
     return {
         name: tuple(dict.fromkeys(items))
         for name, items in placements.items()
@@ -1231,7 +1154,7 @@ def parts_from_data(vpath: str, data) -> list[PartInfo]:
                                  if isinstance(body.get(k), str) and body.get(k)),
             plate_format=body.get("licenseplateFormat") if isinstance(body.get("licenseplateFormat"), str) else "",
             slots=_slots(body), meshes=_meshes(body),
-            flexbody_rows=tuple(_section_rows(body.get("flexbodies"))),
+            flexbody_rows=tuple(_flexbody_rows(body)),
             prop_rows=tuple(_section_rows(body.get("props"))),
             node_rows=tuple(_section_rows(body.get("nodes"))),
             pressure_wheel_rows=tuple(_section_rows(body.get("pressureWheels"))),
@@ -1243,6 +1166,12 @@ def parts_from_data(vpath: str, data) -> list[PartInfo]:
             ),
             components=body.get("components") if isinstance(body.get("components"), dict) else {},
             variables=_variable_values(body),
+            variable_rows=_variable_rows(body.get("variables")),
+            slot_type_list=isinstance(body.get("slotType"), (list, tuple)),
+            left_options={
+                section: options for section in ("flexbodies", "props", "nodes")
+                if (options := _left_options(body.get(section)))
+            },
             glow_off=_glow_off(body),
         ))
     return out
@@ -1256,9 +1185,20 @@ class VehicleIndex:
     part_variables: dict[str, dict] = field(default_factory=dict)
     part_transform_options: dict[str, dict] = field(default_factory=dict)
     part_slot_chains: dict[str, tuple[str, ...]] = field(default_factory=dict)
+    components: dict = field(default_factory=dict)
     instance_originals: dict = field(default_factory=dict)
+    seen_files: set = field(default_factory=set)
+    own_files: frozenset = frozenset()
+    added: int = 0
+
+    def size(self) -> int:
+        return self.added + sum(1 for part in self.instance_originals.values() if part is None)
 
     def main_part(self) -> str:
+        if isinstance(self.parts, _OwnParts):
+            name = self.parts.only_main_part()
+            if name:
+                return name
         for p in self.parts.values():
             if p.slot_type == "main":
                 return p.name
@@ -1267,45 +1207,495 @@ class VehicleIndex:
 
 _FILE_CACHE: dict[tuple, list[PartInfo]] = {}
 
+_DEFINES = re.compile(rb'"(?=[\s,]*+(?::[\s,]*+[{/]|/))')
 
-def _load_file(vfs, vpath: str, index: VehicleIndex, only_names=None):
-    stamp = vfs.stamp(vpath)
-    cached = _FILE_CACHE.get(stamp)
-    if cached is None:
+
+class _Texts:
+
+    def __init__(self, files: list):
+        self._bytes = b"".join(files)
+        self._ends = np.cumsum(np.fromiter(map(len, files), np.int64, len(files)))
+        letters = np.frombuffer(self._bytes, np.uint8)
+        marks = np.flatnonzero(letters == 34)
+        marks = marks.astype(np.int32 if len(letters) < 1 << 31 else np.int64)
+        self._starts = marks[:-1] + 1
+        sizes = np.minimum(np.diff(marks) - 1, 255).astype(np.uint16)
+        self._kinds = sizes << 8 | letters[marks[1:] - 1]
+
+    def __getitem__(self, number: int) -> bytes:
+        return self._bytes[self._ends[number - 1] if number else 0:self._ends[number]]
+
+    def mentioning(self, names, defining: bool = False) -> set:
+        if any(b'"' in name for name in names):
+            texts = [b'"' + name + b'"' for name in names]
+            return {i for i in range(len(self._ends)) if any(text in self[i] for text in texts)}
+        wanted = {name: min(len(name), 255) for name in names if name}
+        letters = np.frombuffer(self._bytes, np.uint8)
+        kinds = np.zeros(1 << 16, bool)
+        kinds[[size << 8 | name[-1] for name, size in wanted.items()]] = True
+        found = np.flatnonzero(kinds[self._kinds])
+        starts, sizes = self._starts[found], self._kinds[found] >> 8
+        kinds[:] = False
+        kinds[[size << 8 | name[size >> 1] for name, size in wanted.items()]] = True
+        found = np.flatnonzero(kinds[sizes << 8 | letters[starts + (sizes >> 1)]])
+        starts = starts[found]
+        numbers = np.searchsorted(self._ends, starts, side="right")
+        out = set()
+        for number, start in zip(numbers.tolist(), starts.tolist()):
+            if number in out:
+                continue
+            end = self._bytes.find(b'"', start)
+            if (self._bytes[start:end] in wanted and end < self._ends[number]
+                    and (not defining or _DEFINES.match(self._bytes, end))):
+                out.add(number)
+        return out
+
+
+_TEXTS: dict[tuple, tuple] = {}
+_TEXTS_LOCK = threading.Lock()
+
+
+_BUNDLES: dict[str, dict] = {}
+_DIRTY: set = set()
+_BUNDLE_LOCK = threading.RLock()
+
+
+def _defined(raw: bytes) -> set:
+    names = set()
+    for close in _DEFINES.finditer(raw):
+        end = close.start()
+        begin = raw.rfind(b'"', 0, end) + 1
+        if begin:
+            names.add(raw[begin:end])
+    return names
+
+
+class _Definitions:
+
+    def __init__(self, files: list, raws: list):
+        self.stamps = {stamp for (_vpath, stamp), raw in zip(files, raws) if raw is not None}
+        self._names: dict[bytes, list] = {}
+        for (_vpath, stamp), raw in zip(files, raws):
+            for name in _defined(raw or b""):
+                self._names.setdefault(name, []).append(stamp)
+
+    def defining(self, names) -> set:
+        return {stamp for name in names for stamp in self._names.get(name.encode("utf-8"), ())}
+
+
+_COMMON = _Definitions([], [])
+
+
+def _quoted(raw: bytes) -> bytes:
+    names = _defined(raw)
+    return b"".join(b'"' + text + (b'":{' if text in names else b'"')
+                    for text in sorted(set(raw.split(b'"')[1:-1])))
+
+
+def _bundle_path(root: str) -> str:
+    from . import disk_cache
+    sig = disk_cache.code_signature(sys.modules[__name__])
+    return disk_cache.path_for("jbeam", disk_cache.key_for("jbeam", 3, os.path.normcase(root), sig), ".bin")
+
+
+def _read_bundle(path: str) -> dict:
+    with open(path, "rb") as f:
+        blob = f.read()
+    cut = blob.index(b"\n")
+    header = json.loads(blob[:cut])
+    base = cut + 1
+    bundle = {}
+    for low, (version, texts, offset, length) in header.items():
+        data = blob[base + offset: base + offset + length] if length >= 0 else None
+        if data is not None and len(data) != length:
+            raise ValueError("truncated")
+        bundle[low] = [version, texts, data]
+    return bundle
+
+
+def _bundle(root: str) -> dict:
+    with _BUNDLE_LOCK:
+        bundle = _BUNDLES.get(root)
+        if bundle is None:
+            bundle = {}
+            try:
+                path = _bundle_path(root)
+                if os.path.isfile(path):
+                    bundle = _read_bundle(path)
+                    from . import disk_cache
+                    disk_cache.touch(path)
+            except Exception as e:
+                print(f"[DEBUG] jbeam cache unreadable, reading the files again: {type(e).__name__}: {e}")
+                bundle = {}
+            _BUNDLES[root] = bundle
+        return bundle
+
+
+def _entry(root: str, low: str, version: list):
+    entry = _bundle(root).get(low)
+    if version and isinstance(entry, list) and len(entry) == 3 and entry[0] == version:
+        return entry
+    return None
+
+
+def _decoded(blob):
+    if blob is None:
+        return None
+    try:
+        return json.loads(blob)
+    except ValueError:
+        return None
+
+
+def _store(root: str, low: str, version: list, texts, data) -> None:
+    from . import disk_cache
+    if not version or not disk_cache.enabled():
+        return
+    try:
+        blob = json.dumps(data, separators=(",", ":")).encode("ascii") if data is not None else None
+    except (TypeError, ValueError):
+        blob = None
+    with _BUNDLE_LOCK:
+        old = _entry(root, low, version)
+        if blob is None and old is not None:
+            blob = old[2]
+        _bundle(root)[low] = [version, texts, blob]
+        _DIRTY.add(root)
+
+
+def _flush_soon() -> None:
+    if _DIRTY:
+        from . import disk_cache
+        disk_cache.later("jbeam", flush_disk_cache)
+
+
+def flush_disk_cache() -> None:
+    from . import disk_cache
+    if not disk_cache.enabled():
+        return
+    with _BUNDLE_LOCK:
+        todo = [(root, list(_BUNDLES.get(root, {}).items())) for root in _DIRTY]
+        _DIRTY.clear()
+    jobs = []
+    for root, entries in todo:
+        header, parts, offset = {}, [], 0
+        for low, entry in entries:
+            version, texts, data = entry
+            if not isinstance(texts, str):
+                raw = texts if isinstance(texts, bytes) else texts[0][texts[1]]
+                texts = entry[1] = _quoted(raw).decode("latin-1")
+            length = len(data) if data is not None else -1
+            header[low] = [version, texts, offset, length]
+            if data is not None:
+                parts.append(data)
+                offset += length
+        jobs.append((_bundle_path(root), json.dumps(header, separators=(",", ":")).encode("ascii"), parts))
+    for path, head, parts in jobs:
+        def write(f, head=head, parts=parts):
+            f.write(head)
+            f.write(b"\n")
+            for part in parts:
+                f.write(part)
         try:
+            disk_cache.write_atomic(path, write)
+        except Exception as e:
+            print(f"[DEBUG] jbeam cache: not stored: {type(e).__name__}: {e}")
+
+
+def _version(vfs, vpath: str) -> list:
+    get_version = getattr(vfs, "version", None)
+    return get_version(vpath) if get_version is not None else []
+
+
+def _stamped(vfs, vpaths: list) -> list:
+    stamps = getattr(vfs, "stamps", None)
+    return list(zip(vpaths, stamps(vpaths) if stamps else map(vfs.stamp, vpaths)))
+
+
+def _make_searchable(vfs, files: list) -> None:
+    from . import disk_cache
+    with _TEXTS_LOCK:
+        known, unknown = [], []
+        for vpath, stamp in files:
+            if stamp in _TEXTS:
+                continue
+            entry = _entry(stamp[0], stamp[2], _version(vfs, vpath)) if _bundle(stamp[0]) else None
+            if entry is not None and isinstance(entry[1], str):
+                known.append((vpath, stamp, entry[1]))
+            else:
+                unknown.append((vpath, stamp))
+        if known:
+            texts = _Texts([text.encode("latin-1") for _vpath, _stamp, text in known])
+            for number, (_vpath, stamp, _text) in enumerate(known):
+                _TEXTS[stamp] = (texts, number, False)
+        if unknown:
+            read_many = getattr(vfs, "read_many", None)
+            names = [vpath for vpath, _stamp in unknown]
+            raws = read_many(names) if read_many else [vfs.read(vpath) for vpath in names]
+            texts = _Texts([raw or b"" for raw in raws])
+            keep = disk_cache.enabled()
+            for number, ((vpath, stamp), raw) in enumerate(zip(unknown, raws)):
+                _TEXTS[stamp] = (texts, number, True) if raw is not None else None
+                if keep and raw is not None:
+                    _store(stamp[0], stamp[2], _version(vfs, vpath), (texts, number), None)
+
+
+def _mentioning(files: list, only_names, defining: bool) -> set:
+    names = [name.encode("utf-8") for name in only_names]
+    out: set = set()
+    groups: dict = {}
+    for _vpath, stamp in files:
+        place = _TEXTS[stamp]
+        if place is None:
+            out.add(stamp)
+        else:
+            groups.setdefault(id(place[0]), (place[0], {}))[1][place[1]] = stamp
+    for texts, stamps in groups.values():
+        out.update(stamps[number] for number in texts.mentioning(names, defining) if number in stamps)
+    return out
+
+
+def _file_data(vfs, vpath: str, stamp: tuple, raw: bytes | None = None):
+    root, low, version = stamp[0], stamp[2], _version(vfs, vpath)
+    entry = _entry(root, low, version)
+    data = _decoded(entry[2]) if entry is not None else None
+    if data is None:
+        texts, number, whole = _TEXTS.get(stamp) or (None, 0, False)
+        if raw is None and whole:
+            raw = texts[number]
+        if raw is None or not getattr(vfs, "intact", lambda *_: True)(vpath, raw):
             raw = vfs.read(vpath)
-            if only_names is not None and not any(b'"' + n.encode("utf-8") + b'"' in raw for n in only_names):
-                return
-            data = parse_loose_json(decode_bytes(raw))
-            cached = parts_from_data(vpath, data)
-        except (ValueError, OSError, KeyError) as e:
+        data = parse_loose_json(decode_bytes(raw))
+        _store(root, low, version, raw, data)
+    return data
+
+
+def _is_unread(vfs, vpath: str, stamp: tuple) -> bool:
+    if stamp in _FILE_CACHE or _TEXTS.get(stamp):
+        return False
+    entry = _entry(stamp[0], stamp[2], _version(vfs, vpath))
+    return entry is None or entry[2] is None
+
+
+def _file_parts(vfs, vpath: str, stamp: tuple, index: VehicleIndex, raw: bytes | None = None) -> list:
+    parts = _FILE_CACHE.get(stamp)
+    if parts is None:
+        try:
+            parts = parts_from_data(vpath, _file_data(vfs, vpath, stamp, raw))
+        except (ValueError, OSError, KeyError, RuntimeError, zipfile.BadZipFile) as e:
             index.errors.append(f"{vpath}: {e}")
-            cached = []
-        _FILE_CACHE[stamp] = cached
+            parts = []
+        _FILE_CACHE[stamp] = parts
     index.files += 1
-    for p in cached:
-        index.parts[p.name] = p
+    return parts
+
+
+def _load_files(vfs, vpaths: list, index: VehicleIndex, only_names, defining: bool = False) -> None:
+    files = unknown = _stamped(vfs, vpaths)
+    mentioned: set = set()
+    if defining and not any('"' in name for name in only_names):
+        mentioned = _COMMON.defining(only_names)
+        unknown = [file for file in files if file[1] not in _COMMON.stamps]
+    if unknown:
+        _make_searchable(vfs, unknown)
+        mentioned |= _mentioning(unknown, only_names, defining)
+    files = [file for file in files if file[1] in mentioned]
+    ahead = [vpath for vpath, stamp in files if _is_unread(vfs, vpath, stamp)]
+    if ahead and hasattr(vfs, "read_ahead"):
+        vfs.read_ahead(ahead)
+    for vpath, stamp in files:
+        index.seen_files.add(vpath.lower())
+        for part in _file_parts(vfs, vpath, stamp, index):
+            known = index.parts.get(part.name)
+            if known is None:
+                index.added += 1
+            elif known.file.lower() in index.own_files:
+                continue
+            index.parts[part.name] = part
+    if ahead and hasattr(vfs, "forget_ahead"):
+        vfs.forget_ahead(ahead)
+
+
+_PART_BODY = re.compile(rb":[\s,]*+[{/]")
+_IN_FRONT = b" \t\r\n\f\v,"
+_PLACES: dict[tuple, tuple] = {}
+
+
+def _part_places(raws: list) -> tuple:
+    names: dict = {}
+    unclear = []
+    for number, raw in enumerate(raws):
+        clear = raw is not None
+        for found in _PART_BODY.finditer(raw or b""):
+            end = found.start()
+            if raw[end - 1:end] != b'"':
+                end = len(raw[:end].rstrip(_IN_FRONT))
+                if raw[end - 1:end] != b'"':
+                    clear = False
+                    continue
+            name = raw[raw.rfind(b'"', 0, end - 1) + 1:end - 1]
+            if b"\\" in name:
+                clear = False
+            names.setdefault(name.decode("utf-8", errors="replace"), []).append(number)
+        if not clear:
+            unclear.append(number)
+    return names, unclear
+
+
+class _OwnParts(dict):
+
+    def __init__(self, vfs, files: list, index: VehicleIndex):
+        super().__init__()
+        self._vfs, self._index = vfs, index
+        self._files = files
+        self._raws: list = []
+        self._absent: set = set()
+        key = tuple(stamp for _vpath, stamp in files)
+        places = _PLACES.get(key)
+        if places is None:
+            self._raws = self._read_all()
+            places = _part_places(self._raws)
+            while len(_PLACES) >= 8:
+                _PLACES.pop(next(iter(_PLACES)), None)
+            _PLACES[key] = places
+        self._names, self._unclear = places
+
+    def _read_all(self) -> list:
+        names = [vpath for vpath, _stamp in self._files]
+        read_many = getattr(self._vfs, "read_many", None)
+        return read_many(names) if read_many else [self._vfs.read(vpath) for vpath in names]
+
+    def _parts_in(self, number: int) -> list:
+        vpath, stamp = self._files[number]
+        return _file_parts(self._vfs, vpath, stamp, self._index,
+                           self._raws[number] if self._raws else None)
+
+    def _complete(self) -> None:
+        if self._files is None:
+            return
+        put_in = dict(super().items())
+        if not self._raws and any(stamp not in _FILE_CACHE for _vpath, stamp in self._files):
+            self._raws = self._read_all()
+        parts = [part for number in range(len(self._files)) for part in self._parts_in(number)]
+        self._files, self._raws = None, []
+        super().clear()
+        for part in parts:
+            self[part.name] = part
+        self.update(put_in)
+
+    def only_main_part(self) -> str:
+        if self._files is None:
+            return ""
+        raws = self._raws or self._read_all()
+        names = {part.name for number, raw in enumerate(raws)
+                 if number in self._unclear or b'"main"' in (raw or b"")
+                 for part in self._parts_in(number)
+                 if part.slot_type == "main" and self.get(part.name).slot_type == "main"}
+        return names.pop() if len(names) == 1 else ""
+
+    def get(self, name, default=None):
+        part = super().get(name)
+        if part is None and self._files is not None and name not in self._absent:
+            for number in sorted({*self._names.get(name, ()), *self._unclear}, reverse=True):
+                part = next((p for p in self._parts_in(number) if p.name == name), None)
+                if part is not None:
+                    self[name] = part
+                    break
+            else:
+                self._absent.add(name)
+        return default if part is None else part
+
+    def __getitem__(self, name):
+        part = self.get(name)
+        if part is None:
+            raise KeyError(name)
+        return part
+
+    def __contains__(self, name) -> bool:
+        return self.get(name) is not None
+
+    def setdefault(self, name, default=None):
+        part = self.get(name)
+        if part is None:
+            part = self[name] = default
+        return part
+
+    def __iter__(self):
+        self._complete()
+        return super().__iter__()
+
+    def __len__(self) -> int:
+        self._complete()
+        return super().__len__()
+
+    def keys(self):
+        self._complete()
+        return super().keys()
+
+    def values(self):
+        self._complete()
+        return super().values()
+
+    def items(self):
+        self._complete()
+        return super().items()
 
 
 def build_part_index(vfs, carid: str, only_names=None) -> VehicleIndex:
     index = VehicleIndex()
-    seen: set[str] = set()
+    seen: dict[str, str] = {}
     for prefix in (f"vehicles/{carid}/", f"vehicles/common/{carid}/"):
         for vpath in vfs.files(prefix, ".jbeam"):
-            if vpath.lower() not in seen:
-                seen.add(vpath.lower())
-                _load_file(vfs, vpath, index, only_names)
+            seen.setdefault(vpath.lower(), vpath)
+    if only_names is not None:
+        _load_files(vfs, list(seen.values()), index, only_names)
+    else:
+        index.seen_files.update(seen)
+        index.own_files = frozenset(seen)
+        index.parts = _OwnParts(vfs, _stamped(vfs, list(seen.values())), index)
+    _flush_soon()
     return index
 
 
+_SHARED_DIRS = ("vehicles/common/",)
+
+
+def _common_files(vfs) -> list:
+    return _stamped(vfs, [vpath for prefix in _SHARED_DIRS for vpath in vfs.files(prefix, ".jbeam")])
+
+
+def index_common(vfs) -> None:
+    global _COMMON
+    files = _common_files(vfs)
+    _COMMON = _Definitions(files, vfs.read_many([vpath for vpath, _stamp in files]))
+
+
+def common_is_indexed() -> bool:
+    return bool(_COMMON.stamps)
+
+
+def read_common_ahead(vfs) -> None:
+    _make_searchable(vfs, _common_files(vfs))
+
+
 def add_common_parts(
-    vfs, index: VehicleIndex, shared_dirs=("vehicles/common/",), only_names=None
+    vfs, index: VehicleIndex, only_names, shared_dirs=_SHARED_DIRS, defining: bool = False
 ) -> None:
-    known = {p.file.lower() for p in index.parts.values()}
     for prefix in shared_dirs:
-        for vpath in vfs.files(prefix, ".jbeam"):
-            if vpath.lower() not in known:
-                _load_file(vfs, vpath, index, only_names)
+        _load_files(vfs, [vpath for vpath in vfs.files(prefix, ".jbeam")
+                          if vpath.lower() not in index.seen_files], index, only_names, defining)
+    _flush_soon()
+
+
+def part_fits(slot: SlotInfo, part: PartInfo) -> bool:
+    if slot.by_name:
+        if part.slot_type_list:
+            return slot.name not in part.slot_types
+        return part.slot_type == slot.name
+    types = part.slot_types
+    if not any(t in slot.allow_types for t in types):
+        return False
+    return not (part.slot_type_list and any(t in slot.deny_types for t in types))
 
 
 def slot_accepts(slot: SlotInfo, part: PartInfo) -> bool:

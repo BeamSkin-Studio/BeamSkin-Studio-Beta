@@ -1,16 +1,17 @@
 from __future__ import annotations
 
 import math
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, field
 from typing import Callable, Iterable, Optional
 
 import numpy as np
 
 from .jbeam_reader import FlexbodyPlacement
 
-ORIENT_PROPS = True
-
 _EPS = 1e-6
+
+_PROP_AXES = np.array([[1.0, 0.0, 0.0], [0.0, 0.0, 1.0], [0.0, -1.0, 0.0]])
+_PARKED = {"parkingbrake": 1.0}
 
 
 @dataclass
@@ -93,72 +94,63 @@ def _degrees(value):
     return tuple(math.degrees(v) for v in value)
 
 
-def prop_placement(row: dict, radians: bool = False) -> Optional[FlexbodyPlacement]:
-    ref = _vec(row.get("refPos"))
-    if ref is None:
-        return None
-    prop_translation = _vec(row.get("translation"), (0.0, 0.0, 0.0))
-    prop_rotation = _vec(row.get("rotation"), (0.0, 0.0, 0.0))
-    translation_global = _vec(row.get("translationGlobal"))
-    translation_offset = _vec(row.get("translationOffset"), (0.0, 0.0, 0.0))
-    base_translation = _vec(row.get("baseTranslation"), (0.0, 0.0, 0.0))
-    base_rotation = _vec(row.get("baseRotation"), (0.0, 0.0, 0.0))
-    global_translation = _vec(row.get("baseTranslationGlobal"), (0.0, 0.0, 0.0))
-    global_rotation = _vec(row.get("baseRotationGlobal"), (0.0, 0.0, 0.0))
-    if radians:
-        prop_rotation = _degrees(prop_rotation)
-        base_rotation = _degrees(base_rotation)
-        global_rotation = _degrees(global_rotation)
-    prop_rotation_matrix = _ordered_rotation(prop_rotation, "xzy", (-1.0, -1.0, -1.0))
-    base_rotation_matrix = _ordered_rotation(base_rotation, "xzy", (-1.0, -1.0, 1.0))
-    if row.get("baseTranslationGlobal") is not None:
-        return _global_prop_placement(row, global_rotation, translation_global)
-    global_rotation_matrix = _ordered_rotation(global_rotation, "yzx")
-    xp, yp = _vec(row.get("xPos")), _vec(row.get("yPos"))
-    frame = node_frame(ref, xp, yp) if xp is not None and yp is not None else None
-    if ORIENT_PROPS and frame is None:
-        return None
+def _rest_share(row: dict) -> float:
+    low, high, offset, multiplier = (
+        default if row.get(key) is None else float(row[key])
+        for key, default in (("min", 0.0), ("max", 100.0), ("offset", 0.0), ("multiplier", 1.0)))
+    value = _PARKED.get(str(row.get("func")).casefold(), 0.0)
+    return min(max(value * multiplier, low), high) + offset
 
-    translation = np.asarray(ref, dtype=float) + np.asarray(global_translation, dtype=float)
-    if frame is not None:
-        local_translation = (
-            np.asarray(translation_global, dtype=float)
-            if translation_global is not None
-            else frame @ np.asarray(prop_translation, dtype=float)
-        )
-        translation += local_translation
-        translation += frame @ prop_rotation_matrix @ np.asarray(base_translation, dtype=float)
-        translation += frame @ prop_rotation_matrix @ np.asarray(translation_offset, dtype=float)
-        rotation = (
-            global_rotation_matrix
-            @ frame
-            @ prop_rotation_matrix
-            @ base_rotation_matrix
-        )
+
+def prop_placement(row: dict, radians: bool = False) -> Optional[FlexbodyPlacement]:
+    ref, xp, yp = (_vec(row.get(key)) for key in ("refPos", "xPos", "yPos"))
+    if ref is None or xp is None or yp is None:
+        return None
+    frame = node_frame(ref, xp, yp)
+    if frame is None:
+        return None
+    share = _rest_share(row)
+
+    def angles(key):
+        value = _vec(row.get(key), (0.0, 0.0, 0.0))
+        return _degrees(value) if radians else value
+
+    turned = np.asarray(angles("rotation"), dtype=float) * share
+    turn = _ordered_rotation(turned, "yzx")
+    if _vec(row.get("baseRotationGlobal")) is not None:
+        rotation = _ordered_rotation(angles("baseRotationGlobal"), "xzy", (-1.0, -1.0, -1.0)) @ turn
     else:
-        translation += np.asarray(translation_global or prop_translation, dtype=float)
-        translation += np.asarray(base_translation, dtype=float)
-        translation += np.asarray(translation_offset, dtype=float)
-        rotation = global_rotation_matrix @ prop_rotation_matrix @ base_rotation_matrix
+        rotation = (frame @ _PROP_AXES
+                    @ _ordered_rotation(angles("baseRotation"), "yzx", (1.0, -1.0, 1.0)) @ turn)
+
+    ref, xp, yp = (np.asarray(v, dtype=float) for v in (ref, xp, yp))
+    x, y, z = xp - ref, yp - ref, -frame[:, 2]
+    along = np.column_stack([x, y, z])
+    unit = np.column_stack([x / np.linalg.norm(x), y / np.linalg.norm(y), z])
+    from_node = False
+    base = _vec(row.get("baseTranslationGlobal"))
+    if base is not None:
+        position = np.asarray(base, dtype=float)
+    elif _vec(row.get("baseTranslation")) is not None:
+        position = ref + unit @ np.asarray(_vec(row.get("baseTranslation")), dtype=float)
+    else:
+        position, from_node = np.zeros(3), True
+    moved = _vec(row.get("translationGlobal"))
+    if moved is not None:
+        position = position + share * np.asarray(moved, dtype=float)
+    else:
+        moved = np.asarray(_vec(row.get("translation"), (0.0, 0.0, 0.0)), dtype=float)
+        position = position + share * ((unit if row.get("translationUseMeters") else along) @ moved)
+    position = position + unit @ np.asarray(
+        _vec(row.get("translationOffset"), (0.0, 0.0, 0.0)), dtype=float)
     return FlexbodyPlacement(
-        tuple(float(v) for v in translation),
+        tuple(float(v) for v in position),
         euler_from_matrix(rotation),
         (1.0, 1.0, 1.0),
-    )
-
-
-def _global_prop_placement(row, global_rotation, translation_global) -> FlexbodyPlacement:
-    has_rotation = row.get("baseRotationGlobal") is not None
-    global_rotation_matrix = _ordered_rotation(global_rotation, "xzy", (-1.0, -1.0, -1.0))
-    translation = np.asarray(_vec(row.get("baseTranslationGlobal")), dtype=float)
-    if translation_global is not None:
-        translation = translation + np.asarray(translation_global, dtype=float)
-    return FlexbodyPlacement(
-        tuple(float(v) for v in translation),
-        euler_from_matrix(global_rotation_matrix) if has_rotation else (0.0, 0.0, 0.0),
-        (1.0, 1.0, 1.0),
+        is_prop=True,
         node_local=True,
-        node_local_rotation=has_rotation,
+        node_local_rotation=True,
+        from_node_origin=from_node,
     )
 
 
@@ -179,6 +171,8 @@ def live_prop_placement(columns) -> Optional[FlexbodyPlacement]:
         tuple(float(v) for v in scale),
         is_prop=True,
         game_exact=True,
+        node_local=True,
+        node_local_rotation=True,
     )
 
 
@@ -193,10 +187,12 @@ def parse_export(payload: dict) -> Optional[GamePlacements]:
         if not isinstance(row, dict) or not isinstance(row.get("mesh"), str):
             continue
         out.flex_rows += 1
+        position = _vec(row.get("pos"), (0.0, 0.0, 0.0))
+        rotation = _vec(row.get("rot"), (0.0, 0.0, 0.0))
+        scale = _vec(row.get("scale"))
         placement = FlexbodyPlacement(
-            _vec(row.get("pos"), (0.0, 0.0, 0.0)),
-            _vec(row.get("rot"), (0.0, 0.0, 0.0)),
-            _vec(row.get("scale"), (1.0, 1.0, 1.0)),
+            position, rotation, scale or (1.0, 1.0, 1.0),
+            transformed=scale is not None or any(position) or any(rotation),
         )
         out.flex.setdefault(row["mesh"], []).append(placement)
     for row in prop_rows if isinstance(prop_rows, list) else []:
@@ -204,9 +200,6 @@ def parse_export(payload: dict) -> Optional[GamePlacements]:
             continue
         out.prop_rows += 1
         placement = live_prop_placement(row.get("liveMatrix")) if row.get("liveMatrix") else None
-        if placement is not None and row.get("baseTranslationGlobal") is not None:
-            placement = replace(placement, node_local=True,
-                                node_local_rotation=row.get("baseRotationGlobal") is not None)
         if placement is None:
             placement = prop_placement(row, radians)
         if placement is None:
@@ -221,7 +214,8 @@ def parse_export(payload: dict) -> Optional[GamePlacements]:
 
 def is_identity(placement: FlexbodyPlacement) -> bool:
     return (
-        all(abs(v) < _EPS for v in placement.position)
+        not placement.is_prop and not placement.transformed
+        and all(abs(v) < _EPS for v in placement.position)
         and all(abs(v) < _EPS for v in placement.rotation)
         and all(abs(v - 1.0) < _EPS for v in placement.scale)
     )
@@ -253,6 +247,9 @@ def merge(
         if all(is_identity(p) for p in placements):
             if node.casefold() not in anchored_cf:
                 out.pop(node, None)
+            continue
+        if (len(out.get(node, ())) == len(placements)
+                and all(p.is_prop and not p.game_exact for p in placements)):
             continue
         out[node] = tuple(placements)
         moved.add(node)

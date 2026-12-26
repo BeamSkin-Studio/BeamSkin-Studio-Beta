@@ -1,81 +1,30 @@
 from __future__ import annotations
 
-import re
+import functools
 from collections.abc import Iterable
 
 
-_BLENDER_SUFFIX = re.compile(r"(?:[._]\d{3,})+$")
-_SEPARATORS = re.compile(r"[^a-z0-9]+")
-_PREFIXES = ("object_", "mesh_", "node_", "obj_")
-_SUFFIXES = ("_geometry", "_mesh")
-_DISTINCT_SUFFIXES = frozenset({
-    "broken", "collision", "glass", "helper", "interior", "int", "lod",
-    "rim", "seat", "shadow", "tire", "tyre", "wheel",
-})
+class MeshNames:
+
+    def __init__(self, wanted: Iterable[str]):
+        names = dict.fromkeys(name for name in wanted if isinstance(name, str) and name)
+        self._names = [(name, name.casefold()) for name in names]
+
+    def find(self, available: Iterable[str]) -> dict[str, str]:
+        first_of: dict[str, str] = {}
+        for node in available:
+            if isinstance(node, str) and node:
+                first_of.setdefault(node.casefold(), node)
+        return {name: first_of[folded] for name, folded in self._names if folded in first_of}
 
 
-def _tokens(name: str) -> tuple[str, ...]:
-    value = name.strip().casefold()
-    value = _BLENDER_SUFFIX.sub("", value)
-    for prefix in _PREFIXES:
-        if value.startswith(prefix):
-            value = value[len(prefix):]
-            break
-    for suffix in _SUFFIXES:
-        if value.endswith(suffix):
-            value = value[:-len(suffix)]
-            break
-    return tuple(token for token in _SEPARATORS.split(value) if token)
+@functools.lru_cache(maxsize=16)
+def _mesh_names(wanted: tuple) -> MeshNames:
+    return MeshNames(wanted)
 
 
-def _is_unambiguous_name_match(wanted: str, candidate: str) -> bool:
-    wanted_tokens = _tokens(wanted)
-    candidate_tokens = _tokens(candidate)
-    if not wanted_tokens or not candidate_tokens:
-        return False
-    if wanted_tokens == candidate_tokens:
-        return True
-
-    shorter, longer = (
-        (wanted_tokens, candidate_tokens)
-        if len(wanted_tokens) < len(candidate_tokens)
-        else (candidate_tokens, wanted_tokens)
-    )
-    if len("".join(shorter)) < 12:
-        return False
-    if longer[:len(shorter)] != shorter and longer[-len(shorter):] != shorter:
-        return False
-    return not (set(longer) - set(shorter)) & _DISTINCT_SUFFIXES
-
-
-def match_mesh_names(
-    wanted: Iterable[str],
-    available: Iterable[str],
-    exact_only: Iterable[str] = (),
-) -> dict[str, str]:
-    nodes = tuple(dict.fromkeys(name for name in available if isinstance(name, str) and name))
-    exact_only = {n.casefold() for n in exact_only}
-    result: dict[str, str] = {}
-    for name in dict.fromkeys(name for name in wanted if isinstance(name, str) and name):
-        exact = [node for node in nodes if node.casefold() == name.casefold()]
-        if exact:
-            result[name] = exact[0]
-            continue
-        if name.casefold() in exact_only:
-            continue
-
-        candidates = [
-            node for node in nodes
-            if _is_unambiguous_name_match(name, node)
-        ]
-        if len(candidates) == 1:
-            result[name] = candidates[0]
-    return result
-
-
-def exact_names(wanted: Iterable[str], available: Iterable[str]) -> set[str]:
-    have = {n.casefold() for n in available if isinstance(n, str)}
-    return {n.casefold() for n in wanted if isinstance(n, str) and n.casefold() in have}
+def match_mesh_names(wanted: Iterable[str], available: Iterable[str]) -> dict[str, str]:
+    return _mesh_names(tuple(name for name in wanted if isinstance(name, str) and name)).find(available)
 
 
 def format_assembly_summary(

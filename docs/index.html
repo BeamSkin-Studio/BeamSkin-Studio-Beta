@@ -2,753 +2,986 @@
 <html lang="en">
 <head>
 <meta charset="UTF-8">
-<meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>BeamSkin Studio</title>
-<link rel="preconnect" href="https://fonts.googleapis.com">
-<link href="https://fonts.googleapis.com/css2?family=Barlow+Condensed:ital,wght@0,300;0,400;0,600;0,700;0,800;0,900;1,700&family=Barlow:wght@300;400;500;600&family=JetBrains+Mono:wght@400;500;700&display=swap" rel="stylesheet">
-<link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.4.0/css/all.min.css">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>BeamSkin Studio: make skin mods for BeamNG.drive</title>
+<meta name="description" content="Free desktop app for making BeamNG.drive skin mods. Add your texture, see it on the vehicle in 3D and export a mod that's ready to drive. No file editing.">
+<meta name="theme-color" content="#0e0e11">
+<link rel="canonical" href="https://beamskin-studio.github.io/BeamSkin-Studio-Beta/">
+<meta property="og:type" content="website">
+<meta property="og:title" content="BeamSkin Studio: make skin mods for BeamNG.drive">
+<meta property="og:description" content="Add your texture, see it on the vehicle in 3D and export a mod that's ready to drive. Free for Windows and Linux.">
+<meta property="og:url" content="https://beamskin-studio.github.io/BeamSkin-Studio-Beta/">
+<meta property="og:image" content="https://beamskin-studio.github.io/BeamSkin-Studio-Beta/assets/og.jpg">
+<meta property="og:image:width" content="1200">
+<meta property="og:image:height" content="630">
+<meta name="twitter:card" content="summary_large_image">
+<link rel="icon" type="image/png" href="assets/favicon.png">
+<link rel="preload" as="image" href="assets/hero.webp" type="image/webp" fetchpriority="high">
+<link rel="preload" as="font" type="font/woff2" href="assets/fonts/barlow-condensed-800.woff2" crossorigin>
+<script>document.documentElement.classList.add('js')</script>
+<noscript><style>[hidden]{display:block!important}.tabs,.find,.turn,fieldset,#more{display:none!important}</style></noscript>
 <style>
-*, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
+@font-face{font-family:"Barlow";font-weight:400;font-display:swap;src:url(assets/fonts/barlow-400.woff2) format("woff2")}
+@font-face{font-family:"Barlow";font-weight:600;font-display:swap;src:url(assets/fonts/barlow-600.woff2) format("woff2")}
+@font-face{font-family:"Barlow Condensed";font-weight:700;font-display:swap;src:url(assets/fonts/barlow-condensed-700.woff2) format("woff2")}
+@font-face{font-family:"Barlow Condensed";font-weight:800;font-display:swap;src:url(assets/fonts/barlow-condensed-800.woff2) format("woff2")}
 
-:root {
-  --bg:        #0a0a0a;
-  --bg-1:      #141414;
-  --bg-2:      #121212;
-  --bg-3:      #1e1e1e;
-  --accent:    #ff6600;
-  --accent-lo: rgba(255,102,0,.08);
-  --accent-md: rgba(255,102,0,.18);
-  --accent-hi: rgba(255,102,0,.55);
-  --amber:     #ffa726;
-  --amber-lo:  rgba(255,167,38,.08);
-  --amber-md:  rgba(255,167,38,.2);
-  --text:      #f5f5f5;
-  --text-2:    #999999;
-  --text-3:    #555555;
-  --border:    #2a2a2a;
-  --border-2:  #3d3d3d;
-  --font-head: 'Barlow Condensed', sans-serif;
-  --font-body: 'Barlow', sans-serif;
-  --font-mono: 'JetBrains Mono', monospace;
+:root{
+  --ink:#0e0e11; --floor:#17171c; --panel:#212128; --line:#34333d;
+  --paper:#f1efe9; --mute:#b1aebb; --orange:#ff6600; --orange-lit:#ff8533;
+  --head:"Barlow Condensed","Arial Narrow",sans-serif;
+  --body:"Barlow","Segoe UI",system-ui,sans-serif;
+  --mono:ui-monospace,"Cascadia Mono",Consolas,"DejaVu Sans Mono",monospace;
+  --gut:clamp(18px,4vw,56px); --gap:clamp(72px,10vw,136px); --nav:64px;
 }
+*,*::before,*::after{box-sizing:border-box}
+body,h1,h2,h3,p,ul,ol,dl,dd,figure{margin:0}
+ul,ol{padding:0;list-style:none}
+html{scroll-behavior:smooth;scroll-padding-top:calc(var(--nav) + 20px);color-scheme:dark;background:var(--ink)}
+body{font:400 1.0625rem/1.6 var(--body);color:var(--paper);background:var(--ink);-webkit-font-smoothing:antialiased;overflow-wrap:break-word}
+img{display:block;max-width:100%;height:auto}
+a{color:var(--orange-lit);text-underline-offset:.18em;text-decoration-thickness:1px}
+a:hover{color:var(--paper)}
+button,input{font:inherit;color:inherit}
+button{cursor:pointer}
+:focus-visible{outline:3px solid var(--orange-lit);outline-offset:3px;border-radius:4px}
+code{font:.88em var(--mono);background:var(--panel);padding:.12em .4em;border-radius:4px}
+h1,h2,h3{font-family:var(--head);font-weight:800;line-height:1;text-wrap:balance}
+h2{font-size:clamp(2.1rem,4.4vw,3.6rem)}
+h3{font-size:1.45rem;font-weight:700;line-height:1.15}
+.wrap{width:min(1240px,100% - 2*var(--gut));margin-inline:auto}
+p,li,dd{text-wrap:pretty}
+.lead{color:var(--mute);max-width:62ch;margin-top:18px}
+.mute{color:var(--mute)}
+.ico{width:1.05em;height:1.05em;fill:currentColor;flex:none}
+.sr{position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%);white-space:nowrap}
+.skip{position:absolute;left:12px;top:-60px;z-index:99;background:var(--orange);color:var(--ink);padding:10px 16px;border-radius:6px;font-weight:600}
+.skip:focus{top:10px;color:var(--ink)}
 
-html { scroll-behavior: smooth; }
+.btn{display:inline-flex;align-items:center;justify-content:center;gap:.6em;min-height:48px;padding:.6em 1.25em;border:0;border-radius:6px;font-weight:600;line-height:1.2;text-decoration:none;background:var(--panel);color:var(--paper);transition:background-color .15s}
+.btn:hover{background:var(--line);color:var(--paper)}
+.btn.go{background:var(--orange);color:var(--ink)}
+.btn.go:hover{background:var(--orange-lit);color:var(--ink)}
+.btn.sm{min-height:44px;padding:.45em .95em;font-size:.95rem}
 
-body {
-  background: var(--bg);
-  color: var(--text);
-  font-family: var(--font-body);
-  font-size: 15px;
-  line-height: 1.6;
-  min-height: 100vh;
-  overflow-x: hidden;
+/* top bar */
+.bar{position:sticky;top:0;z-index:50;background:var(--ink);border-bottom:1px solid var(--line)}
+.bar .wrap{display:flex;align-items:center;gap:clamp(14px,2.4vw,32px);min-height:var(--nav)}
+.bar .logo img{height:38px;width:auto}
+.bar nav{display:flex;gap:clamp(12px,2vw,26px);margin-right:auto}
+.bar nav a{color:var(--mute);text-decoration:none;font-weight:600;font-size:1rem;padding:12px 0;border-bottom:2px solid transparent}
+.bar nav a:hover{color:var(--paper)}
+.bar nav a[aria-current]{color:var(--paper);border-color:var(--orange)}
+.bar .soc{display:flex;gap:4px}
+.bar .soc a{color:var(--mute);display:grid;place-items:center;width:44px;height:44px;font-size:1.2rem}
+.bar .soc a:hover{color:var(--paper)}
+
+/* views */
+.js .view:not(.on){display:none}
+.view>section{margin-top:var(--gap)}
+.view>section:first-child{margin-top:0}
+main{padding-bottom:var(--gap)}
+.page{padding-top:clamp(40px,6vw,80px)}
+
+/* hero */
+.hero{position:relative;isolation:isolate;overflow:hidden;background:var(--ink)}
+.stage{position:absolute;inset:0 0 0 max(0px,(100vw - 1440px)*.27);-webkit-mask-image:linear-gradient(90deg,transparent,#000 16%);mask-image:linear-gradient(90deg,transparent,#000 16%);touch-action:pan-y;cursor:grab;user-select:none;-webkit-user-select:none}
+.stage:active{cursor:grabbing}
+.stage img,.stage canvas{position:absolute;inset:0;width:100%;height:100%;object-fit:cover;object-position:62% 62%}
+.stage canvas{opacity:0}
+.stage.live canvas{opacity:1}
+.hero .wrap{position:relative;display:flex;flex-direction:column;justify-content:center;height:clamp(560px,max(40vw,76svh),min(51vw,1040px));pointer-events:none}
+.hero .wrap>*{pointer-events:auto;align-self:flex-start}
+.hero::after{content:"";position:absolute;inset:0;z-index:0;pointer-events:none;background:linear-gradient(90deg,rgba(14,14,17,.9) 0,rgba(14,14,17,.62) 30%,rgba(14,14,17,0) 48%)}
+.hero .wrap{z-index:1}
+.hero h1{font-size:clamp(2.7rem,5vw,5rem);max-width:5.9em}
+.page h1{font-size:clamp(2.4rem,5vw,4.2rem)}
+.hero p{max-width:min(43ch,32vw);margin-top:20px;font-size:1.15rem}
+.cta{display:flex;flex-wrap:wrap;gap:12px;margin-top:30px}
+.cta .btn{font-size:1.08rem;min-height:54px}
+.hero .btn:not(.go){background:var(--paper);color:var(--ink)}
+.hero .btn:not(.go):hover{background:#fff}
+.hero .fine{font-size:.98rem;margin-top:16px;color:var(--mute)}
+.turn{position:absolute;right:0;bottom:26px;display:flex;align-items:center;gap:14px;background:var(--ink);padding:10px 16px;border-radius:6px;font-size:.98rem}
+.hero .wrap>.turn{align-self:auto}
+input[type=range]{appearance:none;-webkit-appearance:none;background:none;height:28px;margin:0;cursor:pointer}
+input[type=range]::-webkit-slider-runnable-track{height:4px;border-radius:2px;background:var(--line)}
+input[type=range]::-moz-range-track{height:4px;border-radius:2px;background:var(--line)}
+input[type=range]::-webkit-slider-thumb{-webkit-appearance:none;width:20px;height:20px;margin-top:-8px;border-radius:50%;background:var(--orange);border:0}
+input[type=range]::-moz-range-thumb{width:20px;height:20px;border-radius:50%;background:var(--orange);border:0}
+.turn input{width:clamp(120px,14vw,190px)}
+
+/* how it works */
+.how .art{margin-top:clamp(24px,3vw,38px)}
+.cmp{--p:50%;position:relative;aspect-ratio:2;background:var(--floor);border-radius:8px;overflow:hidden}
+.cmp img{position:absolute;inset:0;width:100%;height:100%}
+.cmp .top{clip-path:inset(0 0 0 var(--p))}
+.cmp::after{content:"";position:absolute;top:0;bottom:0;left:var(--p);width:3px;margin-left:-1.5px;background:var(--orange);pointer-events:none}
+.cmp input{position:absolute;inset:0;width:100%;height:100%;opacity:0;cursor:ew-resize;touch-action:pan-y}
+.cmp:has(input:focus-visible){outline:3px solid var(--orange-lit);outline-offset:3px}
+.cmp span{position:absolute;bottom:12px;padding:4px 10px;background:var(--ink);border-radius:4px;font-size:.95rem;pointer-events:none}
+.cmp span:first-of-type{left:12px}.cmp span:last-of-type{right:12px}
+figcaption{color:var(--mute);font-size:.98rem;margin-top:12px}
+.steps{counter-reset:s;margin-top:34px;display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:26px clamp(20px,2.6vw,38px)}
+.steps li{counter-increment:s;display:grid;grid-template-columns:auto 1fr;grid-template-rows:auto 1fr;column-gap:12px}
+.steps li::before{content:counter(s);font:800 2.1rem/1 var(--head);color:var(--orange)}
+.steps p{grid-column:1/-1;color:var(--mute);margin-top:4px}
+
+/* 3D preview */
+.scene{position:relative;background:var(--floor)}
+.scene>img{width:100%;height:clamp(420px,50vw,900px);object-fit:cover;object-position:50% 62%}
+.under{display:grid;grid-template-columns:minmax(0,1.1fr) minmax(0,1fr);gap:clamp(28px,5vw,80px);margin-top:clamp(28px,4vw,52px)}
+.facts{display:grid;gap:0}
+.facts div{display:grid;grid-template-columns:8.5rem 1fr;gap:16px;padding:13px 0;border-top:1px solid var(--line)}
+.facts div:last-child{border-bottom:1px solid var(--line)}
+.facts dt{font-weight:600}
+.facts dd{color:var(--mute)}
+
+/* colors */
+.split{display:grid;grid-template-columns:minmax(0,1.55fr) minmax(0,1fr);gap:clamp(28px,4vw,64px);align-items:center}
+.split img{border-radius:8px;background:var(--floor)}
+fieldset{border:0;padding:0;margin:28px 0 0}
+legend{padding:0;font-weight:600;margin-bottom:12px}
+.sets{display:flex;flex-wrap:wrap;gap:12px}
+.sets label{position:relative;width:60px;height:60px;border-radius:8px;overflow:hidden;cursor:pointer;box-shadow:0 0 0 1px var(--line)}
+.sets input{position:absolute;inset:0;opacity:0;margin:0;cursor:pointer}
+.sets label:has(:checked){box-shadow:0 0 0 3px var(--ink),0 0 0 6px var(--orange)}
+.sets label:has(:focus-visible){box-shadow:0 0 0 3px var(--ink),0 0 0 6px var(--paper)}
+
+/* layers */
+.three{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:clamp(22px,3vw,44px);margin-top:34px}
+.three p,.glow p{color:var(--mute);margin-top:8px}
+.glow{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1.9fr);gap:clamp(24px,4vw,60px);align-items:center;margin-top:clamp(44px,6vw,76px)}
+.maker{margin-top:34px}
+.maker>p{color:var(--mute);max-width:62ch;margin-top:8px}
+.maker>img{border-radius:8px;margin-top:28px;background:var(--floor)}
+.wide{border-radius:8px;width:100%;aspect-ratio:21/9;object-fit:cover;object-position:60% 45%;margin-top:34px;background:var(--floor)}
+
+/* vehicles */
+.find{display:flex;flex-wrap:wrap;align-items:center;gap:14px;margin:28px 0 22px}
+.find input{background:var(--floor);border:1px solid var(--line);border-radius:6px;min-height:48px;padding:0 16px;width:min(360px,100%)}
+.find input::placeholder{color:var(--mute);opacity:1}
+.cars{display:grid;grid-template-columns:repeat(auto-fill,minmax(150px,1fr));gap:20px 16px}
+.cars img{aspect-ratio:16/9;width:100%;object-fit:cover;border-radius:6px;background:var(--panel)}
+.cars b{display:block;font-weight:600;line-height:1.25;margin-top:8px;font-size:1rem}
+.cars small{display:block;color:var(--mute);font-size:.92rem;line-height:1.35}
+.cars li[hidden]{display:none}
+
+/* app tour */
+.tabs{display:flex;flex-wrap:wrap;gap:8px;margin:28px 0 18px}
+.tabs button{background:var(--floor);border:0;border-radius:6px;min-height:46px;padding:0 18px;font-weight:600;color:var(--mute)}
+.tabs button:hover{color:var(--paper);background:var(--panel)}
+.tabs [aria-selected=true]{background:var(--orange);color:var(--ink)}
+.tabs [aria-selected=true]:hover{background:var(--orange);color:var(--ink)}
+.shot{display:block;width:100%;padding:0;border:1px solid var(--line);border-radius:8px;overflow:hidden;background:var(--floor);cursor:zoom-in}
+.shot img{width:100%}
+.tour p{color:var(--mute);margin-top:16px;max-width:68ch}
+dialog.zoom{border:0;padding:0;background:none;max-width:none;max-height:none;width:100vw;height:100vh;height:100dvh}
+dialog.zoom[open]{display:grid;place-items:center}
+dialog.zoom::backdrop{background:rgba(8,8,10,.94)}
+dialog.zoom img{max-width:96vw;max-height:92vh;border-radius:6px}
+dialog.zoom button{position:fixed;top:14px;right:14px}
+
+.also{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:30px clamp(26px,4vw,60px);margin-top:34px}
+.also dt{font:700 1.35rem/1.2 var(--head)}
+.also dd{color:var(--mute);margin-top:6px}
+
+.note{border-top:1px solid var(--line);border-bottom:1px solid var(--line);padding:clamp(26px,4vw,44px) 0;display:grid;grid-template-columns:minmax(0,1fr) minmax(0,2fr);gap:20px clamp(26px,5vw,80px)}
+.note p+p{margin-top:12px}
+.note p{color:var(--mute);max-width:66ch}
+
+.vids{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:22px;margin-top:30px}
+.vid{position:relative;display:block;width:100%;aspect-ratio:16/9;padding:0;border:0;border-radius:8px;overflow:hidden;background:var(--floor)}
+.vid img,.vid iframe{width:100%;height:100%;object-fit:cover;border:0;display:block}
+.vid i{position:absolute;left:14px;bottom:14px;width:52px;height:40px;border-radius:6px;background:var(--orange);display:grid;place-items:center}
+.vid i::before{content:"";border-left:14px solid var(--ink);border-block:9px solid transparent;margin-left:3px}
+.vid:hover i{background:var(--orange-lit)}
+.vids h3{margin-top:12px;font-size:1.3rem}
+.vids p{color:var(--mute);font-size:1rem}
+
+/* closing band in the colours of the demo car */
+.band{color:var(--ink);background:var(--orange);overflow:hidden}
+.band .wrap{display:flex;align-items:center;justify-content:space-between;gap:280px;min-height:300px;padding-block:44px}
+.band .wrap>div{position:relative}
+.band h2{max-width:10em}
+.band .btn{background:var(--ink);color:var(--paper);margin-top:24px}
+.band .btn:hover{background:var(--panel)}
+.people{display:grid;gap:12px;font-weight:600;flex:none;isolation:isolate}
+/* the stripes hang on the links: always the same distance to the left of them */
+.people::before{content:"";position:absolute;z-index:-1;inset:-300px -100vw -300px -212px;transform:skewX(-23deg);background:linear-gradient(90deg,var(--paper) 0 24px,var(--orange) 24px 42px,var(--ink) 42px 92px,var(--orange) 92px 108px,var(--paper) 108px)}
+.people a{display:flex;align-items:center;gap:12px;color:var(--ink);text-decoration:none;min-height:44px}
+.people a:hover{text-decoration:underline}
+
+/* install, releases, help */
+.pick{display:flex;gap:8px;margin:32px 0 30px}
+.pick button{display:flex;align-items:center;gap:10px}
+.ways{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:clamp(24px,3.4vw,48px)}
+.way{background:var(--floor);border-radius:8px;padding:clamp(22px,3vw,38px)}
+.way>p{color:var(--mute);margin-top:8px}
+.way .btn{margin-top:20px}
+.way .size{color:var(--mute);font-size:.98rem;margin-left:12px;white-space:nowrap}
+.do{counter-reset:d;display:grid;grid-template-columns:minmax(0,1fr);gap:14px;margin-top:26px}
+.do li{counter-increment:d;position:relative;padding-left:2rem}
+.do li::before{content:counter(d);position:absolute;left:0;font-weight:600;color:var(--orange-lit)}
+.sub{margin-top:clamp(48px,6vw,80px)}
+.sub>h2{font-size:clamp(1.9rem,3.2vw,2.6rem)}
+.cmd{position:relative;margin-top:12px}
+pre{margin:0;background:var(--floor);border-radius:6px;padding:16px 92px 16px 18px;font:.94rem/1.65 var(--mono);white-space:pre-wrap;overflow-wrap:anywhere}
+.way pre{background:var(--ink)}
+.cmd button{position:absolute;top:8px;right:8px;background:var(--panel);border:0;border-radius:5px;min-height:36px;padding:0 12px;font-size:.92rem;font-weight:600}
+.cmd button:hover{background:var(--line)}
+details{border-top:1px solid var(--line)}
+details:last-child{border-bottom:1px solid var(--line)}
+summary{cursor:pointer;padding:17px 34px 17px 0;font-weight:600;font-size:1.1rem;position:relative;list-style:none}
+summary::-webkit-details-marker{display:none}
+summary::after{content:"";position:absolute;right:8px;top:50%;width:9px;height:9px;border:solid var(--orange-lit);border-width:0 2px 2px 0;transform:translateY(-70%) rotate(45deg)}
+details[open]>summary::after{transform:translateY(-30%) rotate(225deg)}
+summary:hover{color:var(--orange-lit)}
+.ans{padding:0 0 24px;color:var(--mute);max-width:72ch}
+.ans>*+*{margin-top:12px}
+.ans ol,.ans ul{padding-left:1.3em;display:grid;gap:6px}
+.ans ol{list-style:decimal}.ans ul{list-style:disc}
+.ans strong{color:var(--paper);font-weight:600}
+.qa{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,2.3fr);gap:18px clamp(26px,5vw,80px);margin-top:clamp(44px,5vw,70px)}
+.qa h2{font-size:clamp(1.7rem,2.6vw,2.2rem)}
+
+.rel{border-top:1px solid var(--line);padding:26px 0}
+.rel:last-child{border-bottom:1px solid var(--line)}
+.rel header{display:flex;flex-wrap:wrap;align-items:center;gap:10px 18px}
+.rel h2{font-size:1.7rem}
+.rel.new h2{font-size:clamp(2.2rem,4vw,3.2rem)}
+.rel .when{color:var(--mute);margin-right:auto}
+.rel details{border:0;margin-top:6px}
+.rel summary{padding:12px 30px 12px 0;font-size:1rem;display:inline-block;color:var(--mute)}
+.notes{display:grid;gap:10px;max-width:78ch;padding-top:6px}
+.notes h3{margin-top:18px;color:var(--orange-lit)}
+.notes h4{margin:8px 0 0;font-size:1.05rem;font-weight:600}
+.notes ul{list-style:disc;padding-left:1.25em;color:var(--mute);display:grid;gap:5px}
+.notes p{color:var(--mute)}
+.wait{color:var(--mute);padding:30px 0}
+
+footer{border-top:1px solid var(--line);padding:34px 0 48px;color:var(--mute);font-size:.98rem}
+footer .wrap{display:flex;flex-wrap:wrap;gap:16px 30px;justify-content:space-between}
+footer p{max-width:62ch}
+footer a{color:var(--mute)}
+footer nav{display:flex;flex-wrap:wrap;gap:8px 22px}
+
+@media (max-width:1100px){
+  .hero{display:flex;flex-direction:column;padding-bottom:78px}
+  .hero::after{display:none}
+  .hero .wrap{height:auto;padding:clamp(38px,6vw,64px) 0 26px;position:static}
+  .hero p{max-width:52ch}
+  .hero h1{max-width:none}
+  .stage{position:relative;order:2;aspect-ratio:16/9;inset:auto;-webkit-mask-image:none;mask-image:none}
+  .stage img,.stage canvas{object-position:70% 60%}
+  .turn{right:var(--gut);left:var(--gut);bottom:16px;justify-content:space-between;z-index:2}
+  .turn input{flex:1}
 }
-
-body::after {
-  content: '';
-  position: fixed;
-  top: -200px;
-  left: 50%;
-  transform: translateX(-50%);
-  width: 900px;
-  height: 400px;
-  background: radial-gradient(ellipse, rgba(255,102,0,.08) 0%, transparent 70%);
-  pointer-events: none;
-  z-index: 0;
+@media (max-width:980px){
+  .bar .soc{display:none}
+  .steps{grid-template-columns:repeat(2,minmax(0,1fr))}
+  .also{grid-template-columns:repeat(2,minmax(0,1fr))}
+  .split,.under,.glow,.ways,.qa,.note{grid-template-columns:minmax(0,1fr)}
 }
-
-/* LIGHTBOX */
-.lightbox {
-  display: none;
-  position: fixed;
-  inset: 0;
-  z-index: 9999;
-  background: rgba(0,0,0,.93);
-  align-items: center;
-  justify-content: center;
-  cursor: zoom-out;
-  animation: lbFadeIn .18s ease;
+@media (max-width:760px){
+  :root{--nav:104px}
+  body{font-size:1.03rem}
+  .bar .wrap{flex-wrap:wrap;gap:0 14px;justify-content:space-between;padding-top:8px}
+  .bar .logo img{height:34px}
+  .bar nav{order:3;width:100%;margin:0;justify-content:space-between;gap:10px}
+  .bar nav a{padding:10px 0;font-size:.98rem}
+  .stage{aspect-ratio:5/4}
+  .stage img,.stage canvas{object-position:78% 60%}
+  .hero h1{max-width:5.9em}
+  .cta .btn{width:100%}
+  .vids,.also,.three,.steps{grid-template-columns:minmax(0,1fr)}
+  .facts div{grid-template-columns:7rem 1fr}
+  .cars{grid-template-columns:repeat(2,minmax(0,1fr))}
+  .js .cars:not(.all) li:nth-child(n+13){display:none}
+  .wide{aspect-ratio:4/3;object-position:72% 40%}
+  .way .size{display:block;margin:10px 0 0}
 }
-@keyframes lbFadeIn { from{opacity:0} to{opacity:1} }
-.lightbox.open { display: flex; }
-.lightbox-inner { position:relative;display:flex;align-items:center;justify-content:center;max-width:94vw;max-height:94vh; }
-.lightbox-inner img { max-width:94vw;max-height:92vh;object-fit:contain;border-radius:8px;border:1px solid rgba(255,255,255,.08);cursor:default;user-select:none;display:block;animation:lbImgIn .2s ease; }
-@keyframes lbImgIn { from{transform:scale(.96);opacity:0} to{transform:scale(1);opacity:1} }
-.lightbox-close { position:fixed;top:18px;right:20px;background:rgba(255,255,255,.08);border:1px solid rgba(255,255,255,.15);color:#fff;font-size:.85rem;width:36px;height:36px;border-radius:50%;display:flex;align-items:center;justify-content:center;cursor:pointer;transition:background .2s,border-color .2s;z-index:10000; }
-.lightbox-close:hover { background:rgba(255,255,255,.18);border-color:rgba(255,255,255,.3); }
-
-/* NAVBAR */
-.navbar { position:sticky;top:0;z-index:900;backdrop-filter:blur(20px) saturate(1.4);-webkit-backdrop-filter:blur(20px);background:rgba(24,24,24,.92);border-bottom:1px solid var(--border);height:56px;display:flex;align-items:center;padding:0 24px;gap:0; }
-.nav-brand { display:flex;align-items:center;gap:10px;text-decoration:none;flex-shrink:0; }
-.nav-logo { height:28px;filter:drop-shadow(0 0 8px rgba(255,102,0,.5)); }
-.nav-wordmark { font-family:var(--font-head);font-weight:800;font-size:1.18rem;letter-spacing:.1em;color:var(--text);text-transform:uppercase; }
-.nav-wordmark span { color:var(--accent); }
-.nav-tabs { display:flex;align-items:center;gap:2px;margin-left:32px;flex:1; }
-.nav-tab { font-family:var(--font-head);font-weight:700;font-size:.78rem;letter-spacing:.12em;text-transform:uppercase;color:var(--text-2);padding:7px 14px;border-radius:6px;border:none;background:transparent;cursor:pointer;transition:color .2s,background .2s;position:relative; }
-.nav-tab::after { content:'';position:absolute;bottom:0;left:50%;right:50%;height:2px;background:var(--accent);border-radius:2px 2px 0 0;transition:left .25s,right .25s; }
-.nav-tab:hover { color:var(--text);background:var(--bg-2); }
-.nav-tab.active { color:var(--accent); }
-.nav-tab.active::after { left:12px;right:12px; }
-.nav-socials { display:flex;align-items:center;gap:6px;margin-left:auto; }
-.soc-btn { display:flex;align-items:center;gap:6px;padding:6px 12px;border-radius:7px;border:1px solid var(--border);background:var(--bg-2);color:var(--text-2);font-size:.7rem;font-weight:700;letter-spacing:.06em;text-decoration:none;font-family:var(--font-head);text-transform:uppercase;transition:border-color .2s,color .2s,background .2s,box-shadow .2s; }
-.soc-btn i { font-size:.8rem; }
-.soc-btn:hover { color:var(--text);border-color:var(--border-2);background:var(--bg-3); }
-.soc-btn.discord:hover { color:#7289da;border-color:rgba(114,137,218,.35);box-shadow:0 0 12px rgba(114,137,218,.12); }
-.soc-btn.patreon:hover { color:#f96854;border-color:rgba(249,104,84,.35);box-shadow:0 0 12px rgba(249,104,84,.12); }
-.soc-btn.linktree:hover { color:#39e09b;border-color:rgba(57,224,155,.35);box-shadow:0 0 12px rgba(57,224,155,.12); }
-
-/* WIP BANNER */
-.wip-banner { background:rgba(245,158,11,.05);border-bottom:1px solid rgba(245,158,11,.15);padding:9px 24px;display:flex;align-items:flex-start;gap:10px;font-size:.79rem;color:var(--text-2);flex-wrap:wrap;position:relative;z-index:1; }
-.wip-icon { color:var(--amber);flex-shrink:0;margin-top:2px; }
-.wip-content { flex:1;min-width:200px; }
-.wip-content strong { color:var(--amber); }
-.wip-pills { display:flex;flex-wrap:wrap;gap:5px;margin-top:6px; }
-.wip-pill { font-size:.67rem;font-weight:700;font-family:var(--font-head);letter-spacing:.07em;text-transform:uppercase;padding:2px 9px;border-radius:30px;border:1px solid rgba(245,158,11,.22);background:rgba(245,158,11,.05);color:var(--amber); }
-.wip-links { display:flex;align-items:center;gap:10px;flex-shrink:0;font-size:.74rem; }
-.wip-links a { color:var(--amber);text-decoration:none;font-weight:700;display:flex;align-items:center;gap:5px;transition:opacity .2s; }
-.wip-links a:hover { opacity:.7; }
-.wip-dismiss { background:none;border:none;color:var(--text-3);cursor:pointer;font-size:.8rem;padding:2px;flex-shrink:0;margin-top:1px;transition:color .2s; }
-.wip-dismiss:hover { color:var(--text-2); }
-
-/* LAYOUT */
-.page-wrap { max-width:1380px;margin:0 auto;padding:0 24px;position:relative;z-index:1; }
-.tab-panel { display:none;padding:36px 0 60px; }
-.tab-panel.active { display:block; }
-
-/* HERO */
-.hero { display:grid;grid-template-columns:1fr 1.05fr;gap:44px;align-items:start;padding-bottom:44px;border-bottom:1px solid var(--border); }
-.hero-badge { display:inline-flex;align-items:center;gap:7px;font-family:var(--font-head);font-weight:700;font-size:.7rem;letter-spacing:.15em;text-transform:uppercase;color:var(--accent);border:1px solid var(--accent-md);background:var(--accent-lo);padding:4px 12px;border-radius:30px;margin-bottom:18px; }
-.hero-badge .dot { width:6px;height:6px;border-radius:50%;background:var(--accent);animation:blink 2s infinite; }
-@keyframes blink { 0%,100%{opacity:1;box-shadow:0 0 0 0 rgba(255,102,0,.5)} 50%{opacity:.7;box-shadow:0 0 0 5px rgba(255,102,0,0)} }
-.hero-title { font-family:var(--font-head);font-weight:900;font-size:4.6rem;line-height:.93;letter-spacing:-.01em;text-transform:uppercase;color:var(--text);margin-bottom:6px; }
-.hero-title .ac { color:var(--accent); }
-.hero-title .dim { color:var(--text-2); }
-.hero-sub { font-size:.98rem;color:var(--text-2);line-height:1.7;margin-bottom:30px;max-width:420px; }
-.hero-actions { display:flex;gap:10px;flex-wrap:wrap;align-items:flex-start;margin-bottom:30px; }
-.dl-heading { font-family:var(--font-head);font-weight:700;font-size:.7rem;letter-spacing:.13em;text-transform:uppercase;color:var(--text-2);margin-bottom:10px; }
-.dl-btn { display:flex;flex-direction:column;align-items:center;justify-content:center;padding:13px 22px;border-radius:10px;border:none;cursor:pointer;font-family:var(--font-head);font-weight:800;letter-spacing:.07em;text-transform:uppercase;transition:transform .2s,filter .2s;min-width:175px;min-height:78px; }
-.dl-btn:hover { transform:translateY(-2px);filter:brightness(1.12); }
-.dl-btn:active { transform:none; }
-.dl-btn-win { background:var(--accent);color:#000;box-shadow:0 0 28px rgba(255,102,0,.32),0 4px 18px rgba(255,102,0,.22); }
-.dl-btn-linux { background:var(--amber);color:#000;box-shadow:0 0 28px rgba(245,158,11,.28),0 4px 18px rgba(245,158,11,.18); }
-.dl-btn-exe { background:var(--bg-3);color:var(--accent);border:1px solid var(--accent-md);box-shadow:0 0 16px rgba(255,102,0,.1);min-width:175px; }
-.dl-btn-exe .btn-label { color:var(--accent); }
-.dl-btn-exe .btn-ver { color:var(--text-2); }
-.dl-btn-exe.hidden { display:none; }
-.btn-label { display:flex;align-items:center;gap:8px;font-size:.86rem;color:#000; }
-.btn-ver { font-size:.78rem;font-weight:700;font-family:var(--font-body);letter-spacing:.02em;text-transform:none;margin-top:2px;color:#000; }
-.btn-count { font-size:.74rem;font-weight:600;font-family:var(--font-body);text-transform:none;color:#000; }
-.stats-row { display:grid;grid-template-columns:repeat(3,1fr);gap:10px; }
-.stat-card { background:var(--bg-1);border:1px solid var(--border);border-radius:10px;padding:13px 15px;display:flex;align-items:center;gap:11px;transition:border-color .2s; }
-.stat-card:hover { border-color:var(--accent-md); }
-.stat-icon { width:34px;height:34px;border-radius:9px;background:var(--accent-lo);border:1px solid var(--accent-md);display:flex;align-items:center;justify-content:center;color:var(--accent);font-size:.82rem;flex-shrink:0; }
-.stat-icon.amb { background:var(--amber-lo);border-color:var(--amber-md);color:var(--amber); }
-.stat-label { font-size:.64rem;font-family:var(--font-head);font-weight:700;letter-spacing:.1em;text-transform:uppercase;color:var(--text-3);margin-bottom:1px; }
-.stat-value { font-size:1.18rem;font-weight:700;font-family:var(--font-head);color:var(--text); }
-
-/* VIEWER */
-.viewer-frame { border-radius:12px;border:1px solid var(--border-2);overflow:hidden;background:#000;aspect-ratio:16/9;position:relative;box-shadow:0 0 40px rgba(255,102,0,.1),0 20px 60px rgba(0,0,0,.5);margin-bottom:10px; }
-#vVideo { position:absolute;inset:0;width:100%;height:100%;border:none;display:block; }
-#vImg { position:absolute;inset:0;width:100%;height:100%;object-fit:contain;display:none;cursor:zoom-in;transition:opacity .15s; }
-#vImg:hover { opacity:.88; }
-.viewer-zoom-hint { position:absolute;bottom:10px;right:10px;background:rgba(0,0,0,.65);border:1px solid rgba(255,255,255,.12);color:rgba(255,255,255,.7);font-family:var(--font-head);font-size:.62rem;font-weight:700;letter-spacing:.08em;text-transform:uppercase;padding:4px 9px;border-radius:5px;display:none;align-items:center;gap:5px;pointer-events:none;z-index:2; }
-.viewer-frame:hover .viewer-zoom-hint { display:flex; }
-.gallery-label { font-family:var(--font-head);font-weight:700;font-size:.66rem;letter-spacing:.14em;text-transform:uppercase;color:var(--text-3);margin-bottom:6px;display:flex;align-items:center;gap:6px; }
-.gallery-label i { color:var(--accent); }
-.g-row { display:grid;gap:7px;margin-bottom:10px; }
-.g-row-3 { grid-template-columns:repeat(3,1fr); }
-.g-row-4 { grid-template-columns:repeat(4,1fr); }
-.g-card { border-radius:7px;overflow:hidden;cursor:pointer;border:1px solid var(--border);position:relative;transition:border-color .2s,box-shadow .2s,transform .15s;aspect-ratio:16/9;background:var(--bg-1); }
-.g-card img { width:100%;height:100%;object-fit:cover;opacity:.4;transition:opacity .25s;display:block; }
-.g-card .g-label { position:absolute;bottom:0;left:0;right:0;background:linear-gradient(to top,rgba(0,0,0,.85),transparent);padding:8px 6px 5px;font-family:var(--font-head);font-size:.62rem;font-weight:700;letter-spacing:.1em;text-transform:uppercase;color:var(--accent);text-align:center; }
-.g-card:hover { border-color:var(--accent-hi);transform:scale(1.02); }
-.g-card:hover img,.g-card.active img { opacity:1; }
-.g-card.active { border-color:var(--accent);box-shadow:0 0 12px var(--accent-hi); }
-.gh-link { display:inline-flex;align-items:center;gap:6px;font-size:.74rem;font-weight:600;color:var(--text-3);text-decoration:none;transition:color .2s;margin-top:6px; }
-.gh-link:hover { color:var(--accent); }
-
-/* SECTION DIVIDER */
-.sec-div { display:flex;align-items:center;gap:14px;margin:40px 0 22px; }
-.sec-div-line { flex:1;height:1px;background:var(--border); }
-.sec-div-title { font-family:var(--font-head);font-weight:800;font-size:.7rem;letter-spacing:.18em;text-transform:uppercase;color:var(--text-3);white-space:nowrap;display:flex;align-items:center;gap:8px; }
-.sec-div-title i { color:var(--accent); }
-
-/* QUICK FEATURES */
-.qf-grid { display:grid;grid-template-columns:repeat(4,1fr);gap:10px; }
-.qf-card { background:var(--bg-1);border:1px solid var(--border);border-radius:10px;padding:16px;display:flex;gap:12px;align-items:flex-start;transition:border-color .2s,transform .2s; }
-.qf-card:hover { border-color:var(--accent-md);transform:translateY(-2px); }
-.qf-icon { width:32px;height:32px;border-radius:8px;background:var(--accent-lo);border:1px solid var(--accent-md);display:flex;align-items:center;justify-content:center;color:var(--accent);font-size:.78rem;flex-shrink:0; }
-.qf-title { font-family:var(--font-head);font-weight:700;font-size:.82rem;letter-spacing:.04em;color:var(--text);margin-bottom:3px;text-transform:uppercase; }
-.qf-desc { font-size:.74rem;color:var(--text-2);line-height:1.6; }
-
-/* COMMUNITY */
-.community-grid { display:grid;grid-template-columns:repeat(3,1fr);gap:12px; }
-.comm-card { border-radius:12px;padding:20px;display:flex;gap:14px;align-items:flex-start;text-decoration:none;transition:transform .2s,border-color .2s;border:1px solid transparent; }
-.comm-card:hover { transform:translateY(-3px); }
-.comm-icon { width:40px;height:40px;border-radius:10px;display:flex;align-items:center;justify-content:center;font-size:.95rem;flex-shrink:0; }
-.comm-title { font-family:var(--font-head);font-weight:800;font-size:.92rem;letter-spacing:.05em;text-transform:uppercase;margin-bottom:4px; }
-.comm-desc { font-size:.78rem;color:var(--text-2);line-height:1.6; }
-.comm-discord { background:rgba(114,137,218,.07);border-color:rgba(114,137,218,.2); }
-.comm-discord:hover { border-color:rgba(114,137,218,.45); }
-.comm-discord .comm-icon { background:rgba(114,137,218,.12);color:#7289da; }
-.comm-discord .comm-title { color:#7289da; }
-.comm-patreon { background:rgba(249,104,84,.05);border-color:rgba(249,104,84,.18); }
-.comm-patreon:hover { border-color:rgba(249,104,84,.42); }
-.comm-patreon .comm-icon { background:rgba(249,104,84,.1);color:#f96854; }
-.comm-patreon .comm-title { color:#f96854; }
-.comm-linktree { background:rgba(57,224,155,.04);border-color:rgba(57,224,155,.15); }
-.comm-linktree:hover { border-color:rgba(57,224,155,.38); }
-.comm-linktree .comm-icon { background:rgba(57,224,155,.08);color:#39e09b; }
-.comm-linktree .comm-title { color:#39e09b; }
-
-/* FEATURES TAB */
-.tab-heading { font-family:var(--font-head);font-weight:900;font-size:3.2rem;text-transform:uppercase;color:var(--text);line-height:1;margin-bottom:6px; }
-.tab-heading span { color:var(--accent); }
-.tab-sub { color:var(--text-2);font-size:.9rem;margin-bottom:28px; }
-.feat-grid { display:grid;grid-template-columns:repeat(3,1fr);gap:12px; }
-.feat-card { background:var(--bg-1);border:1px solid var(--border);border-radius:12px;padding:20px;position:relative;overflow:hidden;transition:border-color .25s,transform .25s; }
-.feat-card::before { content:'';position:absolute;top:0;left:0;right:0;height:2px;background:linear-gradient(to right,var(--accent),transparent);opacity:0;transition:opacity .25s; }
-.feat-card:hover { border-color:var(--accent-md);transform:translateY(-3px); }
-.feat-card:hover::before { opacity:1; }
-.feat-head { display:flex;align-items:flex-start;gap:12px;margin-bottom:10px; }
-.feat-icon { width:38px;height:38px;border-radius:10px;background:var(--accent-lo);border:1px solid var(--accent-md);display:flex;align-items:center;justify-content:center;color:var(--accent);font-size:.88rem;flex-shrink:0; }
-.feat-title { font-family:var(--font-head);font-weight:800;font-size:.9rem;letter-spacing:.05em;text-transform:uppercase;color:var(--text);margin-top:5px; }
-.feat-desc { font-size:.78rem;color:var(--text-2);line-height:1.65; }
-
-/* UPCOMING */
-.upc-hdr { display:flex;align-items:center;gap:12px;margin:40px 0 18px; }
-.upc-hdr-line { flex:1;height:1px;background:rgba(245,158,11,.15); }
-.upc-hdr-title { font-family:var(--font-head);font-weight:800;font-size:.7rem;letter-spacing:.2em;text-transform:uppercase;color:var(--amber);white-space:nowrap;display:flex;align-items:center;gap:7px; }
-.upc-grid { display:grid;grid-template-columns:repeat(3,1fr);gap:12px; }
-.upc-card { background:var(--amber-lo);border:1px solid var(--amber-md);border-radius:12px;padding:18px;position:relative;overflow:hidden;transition:transform .2s,border-color .2s; }
-.upc-card::before { content:'';position:absolute;top:0;left:0;right:0;height:2px;background:linear-gradient(to right,var(--amber),transparent); }
-.upc-card:hover { transform:translateY(-2px);border-color:rgba(245,158,11,.38); }
-.upc-badge { display:inline-flex;align-items:center;gap:5px;font-family:var(--font-head);font-size:.6rem;font-weight:700;letter-spacing:.1em;text-transform:uppercase;color:var(--amber);background:rgba(245,158,11,.1);border:1px solid rgba(245,158,11,.22);border-radius:20px;padding:2px 9px;margin-bottom:11px; }
-.upc-icon { width:32px;height:32px;border-radius:9px;background:rgba(245,158,11,.08);border:1px solid rgba(245,158,11,.2);display:flex;align-items:center;justify-content:center;color:var(--amber);font-size:.8rem;margin-bottom:10px; }
-.upc-title { font-family:var(--font-head);font-weight:800;font-size:.88rem;letter-spacing:.04em;text-transform:uppercase;color:var(--text);margin-bottom:5px; }
-.upc-desc { font-size:.76rem;color:var(--text-2);line-height:1.65; }
-
-/* INSTALL TAB */
-.sub-tabs { display:flex;gap:3px;background:var(--bg-1);border:1px solid var(--border);border-radius:10px;padding:4px;margin-bottom:22px;width:fit-content; }
-.sub-tab { font-family:var(--font-head);font-weight:700;font-size:.74rem;letter-spacing:.1em;text-transform:uppercase;color:var(--text-2);padding:8px 18px;border-radius:7px;border:none;background:transparent;cursor:pointer;display:flex;align-items:center;gap:7px;transition:color .2s,background .2s; }
-.sub-tab i { font-size:.78rem; }
-.sub-tab:hover { color:var(--text);background:var(--bg-2); }
-.sub-tab.active { background:var(--accent-lo);color:var(--accent);box-shadow:inset 0 0 0 1px var(--accent-md); }
-.sub-panel { display:none; }
-.sub-panel.active { display:block; }
-.os-toggle { display:flex;gap:8px;margin-bottom:20px; }
-.os-btn { display:flex;align-items:center;gap:8px;padding:8px 20px;border-radius:8px;border:1px solid var(--border);background:var(--bg-1);color:var(--text-2);font-family:var(--font-head);font-weight:700;font-size:.73rem;letter-spacing:.1em;text-transform:uppercase;cursor:pointer;transition:all .2s; }
-.os-btn:hover { color:var(--text);border-color:var(--border-2); }
-.os-btn.win-on { background:var(--accent-lo);color:var(--accent);border-color:var(--accent-md); }
-.os-btn.lin-on { background:var(--amber-lo);color:var(--amber);border-color:var(--amber-md); }
-.os-sect { display:none; }
-.os-sect.active { display:block; }
-.lin-warn { display:flex;gap:10px;align-items:flex-start;background:var(--amber-lo);border:1px solid var(--amber-md);border-left:3px solid var(--amber);border-radius:8px;padding:12px 14px;font-size:.79rem;color:var(--text-2);line-height:1.65;margin-bottom:16px; }
-.lin-warn strong { color:var(--amber); }
-.lin-warn a { color:var(--amber);font-weight:700;text-decoration:none; }
-.steps-grid { display:grid;gap:10px; }
-.sg5 { grid-template-columns:repeat(5,1fr); }
-.sg4 { grid-template-columns:repeat(4,1fr); }
-.sg3 { grid-template-columns:repeat(3,1fr); }
-.step-card { background:var(--bg-1);border:1px solid var(--border);border-radius:12px;padding:16px 15px;position:relative;overflow:hidden;transition:border-color .2s; }
-.step-card::before { content:'';position:absolute;top:0;left:0;right:0;height:2px;background:var(--accent);opacity:0;transition:opacity .2s; }
-.step-card.lin::before { background:var(--amber); }
-.step-card:hover::before { opacity:1; }
-.step-card:hover { border-color:rgba(255,102,0,.2); }
-.step-card.lin:hover { border-color:rgba(245,158,11,.2); }
-.step-num { font-family:var(--font-head);font-size:2.6rem;font-weight:900;color:rgba(255,102,0,.1);line-height:1;margin-bottom:8px; }
-.step-num.l { color:rgba(245,158,11,.12); }
-.step-icon { width:30px;height:30px;border-radius:8px;background:var(--accent-lo);border:1px solid var(--accent-md);display:flex;align-items:center;justify-content:center;color:var(--accent);font-size:.76rem;margin-bottom:9px; }
-.step-icon.l { background:var(--amber-lo);border-color:var(--amber-md);color:var(--amber); }
-.step-label { font-family:var(--font-head);font-weight:800;font-size:.8rem;letter-spacing:.06em;text-transform:uppercase;color:var(--text);margin-bottom:5px; }
-.step-desc { font-size:.74rem;color:var(--text-2);line-height:1.65; }
-.step-desc code { font-family:var(--font-mono);font-size:.68rem;background:var(--accent-lo);border:1px solid var(--accent-md);color:var(--accent);padding:1px 5px;border-radius:4px; }
-.step-desc code.l { background:var(--amber-lo);border-color:var(--amber-md);color:var(--amber); }
-.step-tip { margin-top:7px;font-size:.69rem;color:var(--text-3);font-style:italic;line-height:1.5; }
-.opt-badge { display:inline-flex;align-items:center;gap:4px;font-family:var(--font-head);font-size:.6rem;font-weight:700;letter-spacing:.08em;text-transform:uppercase;color:var(--text-3);border:1px solid var(--border-2);background:var(--bg-2);border-radius:20px;padding:1px 8px;margin-bottom:8px; }
-.pkgs-grid { display:grid;grid-template-columns:repeat(4,1fr);gap:10px; }
-.lin-info { margin-top:14px;padding:12px 16px;background:var(--amber-lo);border:1px solid var(--amber-md);border-left:3px solid var(--amber);border-radius:9px;font-size:.77rem;color:var(--text-2);line-height:1.7; }
-.lin-info strong { color:var(--amber); }
-.lin-info code { font-family:var(--font-mono);font-size:.7rem;background:var(--amber-lo);border:1px solid var(--amber-md);color:var(--amber);padding:1px 5px;border-radius:4px; }
-
-/* TROUBLESHOOTING */
-.trouble-list { display:flex;flex-direction:column;gap:6px; }
-.trouble-item { background:var(--bg-1);border:1px solid var(--border);border-radius:10px;overflow:hidden;transition:border-color .2s; }
-.trouble-item.open { border-color:var(--border-2); }
-.trouble-q { display:flex;align-items:center;gap:12px;padding:13px 16px;cursor:pointer;font-size:.82rem;font-weight:600;color:var(--text);transition:background .15s;user-select:none; }
-.trouble-q:hover { background:rgba(255,255,255,.02); }
-.tq-icon { width:28px;height:28px;border-radius:7px;display:flex;align-items:center;justify-content:center;font-size:.72rem;flex-shrink:0; }
-.tq-warn { background:rgba(245,158,11,.1);color:var(--amber);border:1px solid rgba(245,158,11,.2); }
-.tq-err  { background:rgba(220,50,50,.08);color:#e05555;border:1px solid rgba(220,50,50,.2); }
-.tq-info { background:rgba(100,180,255,.07);color:#6ab4ff;border:1px solid rgba(100,180,255,.18); }
-.tq-chev { margin-left:auto;color:var(--text-3);font-size:.65rem;transition:transform .25s; }
-.trouble-item.open .tq-chev { transform:rotate(180deg); }
-.trouble-ans { max-height:0;overflow:hidden;transition:max-height .3s ease; }
-.trouble-item.open .trouble-ans { max-height:500px; }
-.ta-inner { padding:0 16px 14px 56px;font-size:.78rem;color:var(--text-2);line-height:1.75; }
-.ta-inner strong { color:var(--text); }
-.ta-inner code { font-family:var(--font-mono);font-size:.7rem;background:var(--accent-lo);border:1px solid var(--accent-md);color:var(--accent);padding:1px 5px;border-radius:4px; }
-.ta-inner a { color:var(--accent);font-weight:700;text-decoration:none; }
-
-/* RELEASES TAB */
-.release-row { display:flex;align-items:center;gap:16px;padding:13px 18px;background:var(--bg-1);border:1px solid var(--border);border-radius:10px;margin-bottom:6px;position:relative;overflow:hidden;transition:border-color .2s; }
-.release-row::before { content:'';position:absolute;left:0;top:0;bottom:0;width:3px;background:var(--accent);opacity:0;transition:opacity .2s; }
-.release-row.lin-row::before { background:var(--amber); }
-.release-row:hover::before { opacity:1; }
-.release-row:hover { border-color:rgba(255,102,0,.2); }
-.release-row.is-latest { border-color:var(--accent-md); }
-.release-row.is-latest.lin-row { border-color:var(--amber-md); }
-.rel-tag { font-family:var(--font-mono);font-weight:500;font-size:.82rem;color:var(--text);min-width:120px;flex-shrink:0;display:flex;align-items:center;gap:8px; }
-.rel-latest-badge { display:inline-flex;align-items:center;gap:4px;font-size:.57rem;font-weight:800;font-family:var(--font-head);letter-spacing:.08em;text-transform:uppercase;color:var(--accent);background:var(--accent-lo);border:1px solid var(--accent-md);border-radius:20px;padding:2px 8px; }
-.rel-latest-badge.lin { color:var(--amber);background:var(--amber-lo);border-color:var(--amber-md); }
-.rel-date { font-size:.74rem;color:var(--text-3);min-width:100px;flex-shrink:0; }
-.rel-dl { flex:1;display:flex;align-items:center;gap:6px;font-size:.78rem;color:var(--text-2); }
-.rel-dl i { color:var(--accent);font-size:.68rem; }
-.rel-dl.lin i { color:var(--amber); }
-.rel-dl .dl-n { font-weight:700;color:var(--text); }
-.rel-dl-btn { flex-shrink:0;display:flex;align-items:center;gap:7px;padding:7px 16px;border-radius:8px;border:none;background:var(--accent-lo);color:var(--accent);font-family:var(--font-head);font-size:.72rem;font-weight:800;letter-spacing:.06em;text-transform:uppercase;cursor:pointer;transition:background .2s;text-decoration:none;box-shadow:inset 0 0 0 1px var(--accent-md); }
-.rel-dl-btn:hover { background:rgba(255,102,0,.2); }
-.rel-dl-btn.lin { background:var(--amber-lo);color:var(--amber);box-shadow:inset 0 0 0 1px var(--amber-md); }
-.rel-dl-btn.lin:hover { background:rgba(245,158,11,.2); }
-.rel-no-asset { font-size:.72rem;color:var(--text-3);font-style:italic;padding:7px 16px; }
-.rel-loading { text-align:center;padding:32px;color:var(--text-3);font-size:.85rem; }
-
-/* CHANGELOG TAB */
-.cl-wrap { max-width:740px; }
-.cl-top { display:flex;align-items:baseline;gap:14px;flex-wrap:wrap;margin-bottom:26px; }
-.cl-ver { font-family:var(--font-mono);font-size:.74rem;font-weight:700;color:var(--accent);background:var(--accent-lo);border:1px solid var(--accent-md);padding:3px 12px;border-radius:20px; }
-.cl-date-label { font-family:var(--font-head);font-size:.7rem;font-weight:600;letter-spacing:.1em;text-transform:uppercase;color:var(--text-3); }
-.cl-body { background:var(--bg-1);border:1px solid var(--border);border-left:3px solid var(--accent);border-radius:12px;padding:22px 24px; }
-.cl-title-el { font-family:var(--font-head);font-weight:800;font-size:1rem;letter-spacing:.05em;text-transform:uppercase;color:var(--text);margin:14px 0 4px; }
-.cl-title-el:first-child { margin-top:0; }
-.cl-sub { font-family:var(--font-head);font-weight:700;font-size:.8rem;letter-spacing:.08em;text-transform:uppercase;color:var(--accent);margin:9px 0 3px; }
-.cl-item-el { font-size:.81rem;color:var(--text-2);padding-left:14px;position:relative;line-height:1.65;margin:2px 0; }
-.cl-item-el::before { content:'·';position:absolute;left:4px;color:var(--accent); }
-.cl-note-el { font-size:.77rem;color:var(--text-3);font-style:italic;margin:5px 0; }
-.cl-sep { border:none;border-top:1px solid var(--border);margin:13px 0; }
-.cl-loading { color:var(--text-3);font-size:.84rem;padding:14px 0; }
-
-/* FOOTER */
-.footer { border-top:1px solid var(--border);padding:28px 24px;display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:16px;max-width:1380px;margin:0 auto;position:relative;z-index:1; }
-.footer-brand { display:flex;align-items:center;gap:10px; }
-.footer-logo { height:22px;opacity:.55; }
-.footer-name { font-family:var(--font-head);font-weight:700;font-size:.86rem;letter-spacing:.1em;color:var(--text-3);text-transform:uppercase; }
-.footer-socials { display:flex;align-items:center;gap:7px; }
-.footer-soc { display:flex;align-items:center;gap:6px;padding:5px 12px;border-radius:7px;border:1px solid var(--border);color:var(--text-3);text-decoration:none;font-size:.7rem;font-weight:700;font-family:var(--font-head);text-transform:uppercase;letter-spacing:.06em;transition:all .2s; }
-.footer-soc:hover { color:var(--text);border-color:var(--border-2); }
-.footer-soc.discord:hover { color:#7289da; }
-.footer-soc.patreon:hover { color:#f96854; }
-.footer-soc.linktree:hover { color:#39e09b; }
-.footer-credit { font-size:.74rem;color:var(--text-3); }
-.footer-credit a { color:var(--accent);text-decoration:none;font-weight:700; }
-.tag-wip { display:inline-flex;align-items:center;gap:4px;font-family:var(--font-head);font-size:.6rem;font-weight:700;letter-spacing:.1em;text-transform:uppercase;color:var(--amber);background:var(--amber-lo);border:1px solid var(--amber-md);border-radius:20px;padding:1px 8px; }
-
-/* MOBILE */
-.mobile-tab-bar { display:none; }
-@keyframes spin { to{transform:rotate(360deg)} }
-.fa-spin { animation:spin 1s linear infinite; }
-@media (max-width:1100px) { .qf-grid{grid-template-columns:repeat(2,1fr)} .feat-grid{grid-template-columns:repeat(2,1fr)} .sg5{grid-template-columns:repeat(3,1fr)} .pkgs-grid{grid-template-columns:repeat(2,1fr)} .upc-grid{grid-template-columns:repeat(2,1fr)} }
-@media (max-width:900px) {
-  .hero{grid-template-columns:1fr;gap:28px} .hero-title{font-size:3.4rem} .stats-row{grid-template-columns:repeat(3,1fr)} .nav-tabs{display:none}
-  .mobile-tab-bar{display:flex;overflow-x:auto;gap:2px;background:var(--bg-1);border-bottom:1px solid var(--border);padding:6px 16px;position:sticky;top:56px;z-index:800;}
-  .mobile-tab{flex-shrink:0;font-family:var(--font-head);font-size:.72rem;font-weight:700;letter-spacing:.1em;text-transform:uppercase;color:var(--text-2);padding:6px 12px;border-radius:6px;border:none;background:transparent;cursor:pointer;white-space:nowrap;transition:color .2s,background .2s;}
-  .mobile-tab.active{color:var(--accent);background:var(--accent-lo);} .soc-btn span{display:none} .soc-btn{padding:6px 9px}
+@media (max-width:960px){
+  .band .wrap{flex-direction:column;align-items:flex-start;gap:170px}
+  .people::before{inset:-126px -100vw -300px;transform:skewY(-6deg);background:linear-gradient(var(--paper) 0 10px,var(--orange) 10px 18px,var(--ink) 18px 40px,var(--orange) 40px 48px,var(--paper) 48px)}
 }
-@media (max-width:680px) {
-  .page-wrap{padding:0 14px} .hero-title{font-size:2.8rem} .hero-actions{flex-direction:column} .dl-btn{width:100%}
-  .stats-row{grid-template-columns:1fr 1fr} .sg5,.sg4,.sg3{grid-template-columns:repeat(2,1fr)} .pkgs-grid{grid-template-columns:1fr}
-  .qf-grid{grid-template-columns:1fr} .feat-grid{grid-template-columns:1fr} .upc-grid{grid-template-columns:1fr}
-  .community-grid{grid-template-columns:1fr} .g-row-3{grid-template-columns:repeat(2,1fr)} .g-row-4{grid-template-columns:repeat(2,1fr)}
-  .release-row{flex-wrap:wrap;gap:8px} .rel-tag{min-width:unset}
-}
-
+@media (max-width:360px){.bar nav{gap:6px}.bar nav a{font-size:.9rem}}
+@media (max-width:760px){pre{padding-right:18px}.cmd button{position:static;margin-top:6px}}
+@media (min-width:761px){#more{display:none}}
+@media (prefers-reduced-motion:reduce){html{scroll-behavior:auto}*{transition:none!important}}
 </style>
 </head>
 <body>
+<!-- Icons: Font Awesome Free 6.4.0 by @fontawesome, https://fontawesome.com, CC BY 4.0 -->
+<svg width="0" height="0" style="position:absolute" aria-hidden="true">
+<symbol id="i-windows" viewBox="0 0 448 512"><path d="M0 93.7l183.6-25.3v177.4H0V93.7zm0 324.6l183.6 25.3V268.4H0v149.9zm203.8 28L448 480V268.4H203.8v177.9zm0-380.6v180.1H448V32L203.8 65.7z"/></symbol>
+<symbol id="i-linux" viewBox="0 0 448 512"><path d="M220.8 123.3c1 .5 1.8 1.7 3 1.7 1.1 0 2.8-.4 2.9-1.5.2-1.4-1.9-2.3-3.2-2.9-1.7-.7-3.9-1-5.5-.1-.4.2-.8.7-.6 1.1.3 1.3 2.3 1.1 3.4 1.7zm-21.9 1.7c1.2 0 2-1.2 3-1.7 1.1-.6 3.1-.4 3.5-1.6.2-.4-.2-.9-.6-1.1-1.6-.9-3.8-.6-5.5.1-1.3.6-3.4 1.5-3.2 2.9.1 1 1.8 1.5 2.8 1.4zM420 403.8c-3.6-4-5.3-11.6-7.2-19.7-1.8-8.1-3.9-16.8-10.5-22.4-1.3-1.1-2.6-2.1-4-2.9-1.3-.8-2.7-1.5-4.1-2 9.2-27.3 5.6-54.5-3.7-79.1-11.4-30.1-31.3-56.4-46.5-74.4-17.1-21.5-33.7-41.9-33.4-72C311.1 85.4 315.7.1 234.8 0 132.4-.2 158 103.4 156.9 135.2c-1.7 23.4-6.4 41.8-22.5 64.7-18.9 22.5-45.5 58.8-58.1 96.7-6 17.9-8.8 36.1-6.2 53.3-6.5 5.8-11.4 14.7-16.6 20.2-4.2 4.3-10.3 5.9-17 8.3s-14 6-18.5 14.5c-2.1 3.9-2.8 8.1-2.8 12.4 0 3.9.6 7.9 1.2 11.8 1.2 8.1 2.5 15.7.8 20.8-5.2 14.4-5.9 24.4-2.2 31.7 3.8 7.3 11.4 10.5 20.1 12.3 17.3 3.6 40.8 2.7 59.3 12.5 19.8 10.4 39.9 14.1 55.9 10.4 11.6-2.6 21.1-9.6 25.9-20.2 12.5-.1 26.3-5.4 48.3-6.6 14.9-1.2 33.6 5.3 55.1 4.1.6 2.3 1.4 4.6 2.5 6.7v.1c8.3 16.7 23.8 24.3 40.3 23 16.6-1.3 34.1-11 48.3-27.9 13.6-16.4 36-23.2 50.9-32.2 7.4-4.5 13.4-10.1 13.9-18.3.4-8.2-4.4-17.3-15.5-29.7zM223.7 87.3c9.8-22.2 34.2-21.8 44-.4 6.5 14.2 3.6 30.9-4.3 40.4-1.6-.8-5.9-2.6-12.6-4.9 1.1-1.2 3.1-2.7 3.9-4.6 4.8-11.8-.2-27-9.1-27.3-7.3-.5-13.9 10.8-11.8 23-4.1-2-9.4-3.5-13-4.4-1-6.9-.3-14.6 2.9-21.8zM183 75.8c10.1 0 20.8 14.2 19.1 33.5-3.5 1-7.1 2.5-10.2 4.6 1.2-8.9-3.3-20.1-9.6-19.6-8.4.7-9.8 21.2-1.8 28.1 1 .8 1.9-.2-5.9 5.5-15.6-14.6-10.5-52.1 8.4-52.1zm-13.6 60.7c6.2-4.6 13.6-10 14.1-10.5 4.7-4.4 13.5-14.2 27.9-14.2 7.1 0 15.6 2.3 25.9 8.9 6.3 4.1 11.3 4.4 22.6 9.3 8.4 3.5 13.7 9.7 10.5 18.2-2.6 7.1-11 14.4-22.7 18.1-11.1 3.6-19.8 16-38.2 14.9-3.9-.2-7-1-9.6-2.1-8-3.5-12.2-10.4-20-15-8.6-4.8-13.2-10.4-14.7-15.3-1.4-4.9 0-9 4.2-12.3zm3.3 334c-2.7 35.1-43.9 34.4-75.3 18-29.9-15.8-68.6-6.5-76.5-21.9-2.4-4.7-2.4-12.7 2.6-26.4v-.2c2.4-7.6.6-16-.6-23.9-1.2-7.8-1.8-15 .9-20 3.5-6.7 8.5-9.1 14.8-11.3 10.3-3.7 11.8-3.4 19.6-9.9 5.5-5.7 9.5-12.9 14.3-18 5.1-5.5 10-8.1 17.7-6.9 8.1 1.2 15.1 6.8 21.9 16l19.6 35.6c9.5 19.9 43.1 48.4 41 68.9zm-1.4-25.9c-4.1-6.6-9.6-13.6-14.4-19.6 7.1 0 14.2-2.2 16.7-8.9 2.3-6.2 0-14.9-7.4-24.9-13.5-18.2-38.3-32.5-38.3-32.5-13.5-8.4-21.1-18.7-24.6-29.9s-3-23.3-.3-35.2c5.2-22.9 18.6-45.2 27.2-59.2 2.3-1.7.8 3.2-8.7 20.8-8.5 16.1-24.4 53.3-2.6 82.4.6-20.7 5.5-41.8 13.8-61.5 12-27.4 37.3-74.9 39.3-112.7 1.1.8 4.6 3.2 6.2 4.1 4.6 2.7 8.1 6.7 12.6 10.3 12.4 10 28.5 9.2 42.4 1.2 6.2-3.5 11.2-7.5 15.9-9 9.9-3.1 17.8-8.6 22.3-15 7.7 30.4 25.7 74.3 37.2 95.7 6.1 11.4 18.3 35.5 23.6 64.6 3.3-.1 7 .4 10.9 1.4 13.8-35.7-11.7-74.2-23.3-84.9-4.7-4.6-4.9-6.6-2.6-6.5 12.6 11.2 29.2 33.7 35.2 59 2.8 11.6 3.3 23.7.4 35.7 16.4 6.8 35.9 17.9 30.7 34.8-2.2-.1-3.2 0-4.2 0 3.2-10.1-3.9-17.6-22.8-26.1-19.6-8.6-36-8.6-38.3 12.5-12.1 4.2-18.3 14.7-21.4 27.3-2.8 11.2-3.6 24.7-4.4 39.9-.5 7.7-3.6 18-6.8 29-32.1 22.9-76.7 32.9-114.3 7.2zm257.4-11.5c-.9 16.8-41.2 19.9-63.2 46.5-13.2 15.7-29.4 24.4-43.6 25.5s-26.5-4.8-33.7-19.3c-4.7-11.1-2.4-23.1 1.1-36.3 3.7-14.2 9.2-28.8 9.9-40.6.8-15.2 1.7-28.5 4.2-38.7 2.6-10.3 6.6-17.2 13.7-21.1.3-.2.7-.3 1-.5.8 13.2 7.3 26.6 18.8 29.5 12.6 3.3 30.7-7.5 38.4-16.3 9-.3 15.7-.9 22.6 5.1 9.9 8.5 7.1 30.3 17.1 41.6 10.6 11.6 14 19.5 13.7 24.6zM173.3 148.7c2 1.9 4.7 4.5 8 7.1 6.6 5.2 15.8 10.6 27.3 10.6 11.6 0 22.5-5.9 31.8-10.8 4.9-2.6 10.9-7 14.8-10.4s5.9-6.3 3.1-6.6-2.6 2.6-6 5.1c-4.4 3.2-9.7 7.4-13.9 9.8-7.4 4.2-19.5 10.2-29.9 10.2s-18.7-4.8-24.9-9.7c-3.1-2.5-5.7-5-7.7-6.9-1.5-1.4-1.9-4.6-4.3-4.9-1.4-.1-1.8 3.7 1.7 6.5z"/></symbol>
+<symbol id="i-discord" viewBox="0 0 640 512"><path d="M524.531,69.836a1.5,1.5,0,0,0-.764-.7A485.065,485.065,0,0,0,404.081,32.03a1.816,1.816,0,0,0-1.923.91,337.461,337.461,0,0,0-14.9,30.6,447.848,447.848,0,0,0-134.426,0,309.541,309.541,0,0,0-15.135-30.6,1.89,1.89,0,0,0-1.924-.91A483.689,483.689,0,0,0,116.085,69.137a1.712,1.712,0,0,0-.788.676C39.068,183.651,18.186,294.69,28.43,404.354a2.016,2.016,0,0,0,.765,1.375A487.666,487.666,0,0,0,176.02,479.918a1.9,1.9,0,0,0,2.063-.676A348.2,348.2,0,0,0,208.12,430.4a1.86,1.86,0,0,0-1.019-2.588,321.173,321.173,0,0,1-45.868-21.853,1.885,1.885,0,0,1-.185-3.126c3.082-2.309,6.166-4.711,9.109-7.137a1.819,1.819,0,0,1,1.9-.256c96.229,43.917,200.41,43.917,295.5,0a1.812,1.812,0,0,1,1.924.233c2.944,2.426,6.027,4.851,9.132,7.16a1.884,1.884,0,0,1-.162,3.126,301.407,301.407,0,0,1-45.89,21.83,1.875,1.875,0,0,0-1,2.611,391.055,391.055,0,0,0,30.014,48.815,1.864,1.864,0,0,0,2.063.7A486.048,486.048,0,0,0,610.7,405.729a1.882,1.882,0,0,0,.765-1.352C623.729,277.594,590.933,167.465,524.531,69.836ZM222.491,337.58c-28.972,0-52.844-26.587-52.844-59.239S193.056,219.1,222.491,219.1c29.665,0,53.306,26.82,52.843,59.239C275.334,310.993,251.924,337.58,222.491,337.58Zm195.38,0c-28.971,0-52.843-26.587-52.843-59.239S388.437,219.1,417.871,219.1c29.667,0,53.307,26.82,52.844,59.239C470.715,310.993,447.538,337.58,417.871,337.58Z"/></symbol>
+<symbol id="i-patreon" viewBox="0 0 512 512"><path d="M512 194.8c0 101.3-82.4 183.8-183.8 183.8-101.7 0-184.4-82.4-184.4-183.8 0-101.6 82.7-184.3 184.4-184.3C429.6 10.5 512 93.2 512 194.8zM0 501.5h90v-491H0v491z"/></symbol>
+<symbol id="i-github" viewBox="0 0 496 512"><path d="M165.9 397.4c0 2-2.3 3.6-5.2 3.6-3.3.3-5.6-1.3-5.6-3.6 0-2 2.3-3.6 5.2-3.6 3-.3 5.6 1.3 5.6 3.6zm-31.1-4.5c-.7 2 1.3 4.3 4.3 4.9 2.6 1 5.6 0 6.2-2s-1.3-4.3-4.3-5.2c-2.6-.7-5.5.3-6.2 2.3zm44.2-1.7c-2.9.7-4.9 2.6-4.6 4.9.3 2 2.9 3.3 5.9 2.6 2.9-.7 4.9-2.6 4.6-4.6-.3-1.9-3-3.2-5.9-2.9zM244.8 8C106.1 8 0 113.3 0 252c0 110.9 69.8 205.8 169.5 239.2 12.8 2.3 17.3-5.6 17.3-12.1 0-6.2-.3-40.4-.3-61.4 0 0-70 15-84.7-29.8 0 0-11.4-29.1-27.8-36.6 0 0-22.9-15.7 1.6-15.4 0 0 24.9 2 38.6 25.8 21.9 38.6 58.6 27.5 72.9 20.9 2.3-16 8.8-27.1 16-33.7-55.9-6.2-112.3-14.3-112.3-110.5 0-27.5 7.6-41.3 23.6-58.9-2.6-6.5-11.1-33.3 2.6-67.9 20.9-6.5 69 27 69 27 20-5.6 41.5-8.5 62.8-8.5s42.8 2.9 62.8 8.5c0 0 48.1-33.6 69-27 13.7 34.7 5.2 61.4 2.6 67.9 16 17.7 25.8 31.5 25.8 58.9 0 96.5-58.9 104.2-114.8 110.5 9.2 7.9 17 22.9 17 46.4 0 33.7-.3 75.4-.3 83.6 0 6.5 4.6 14.4 17.3 12.1C428.2 457.8 496 362.9 496 252 496 113.3 383.5 8 244.8 8zM97.2 352.9c-1.3 1-1 3.3.7 5.2 1.6 1.6 3.9 2.3 5.2 1 1.3-1 1-3.3-.7-5.2-1.6-1.6-3.9-2.3-5.2-1zm-10.8-8.1c-.7 1.3.3 2.9 2.3 3.9 1.6 1 3.6.7 4.3-.7.7-1.3-.3-2.9-2.3-3.9-2-.6-3.6-.3-4.3.7zm32.4 35.6c-1.6 1.3-1 4.3 1.3 6.2 2.3 2.3 5.2 2.6 6.5 1 1.3-1.3.7-4.3-1.3-6.2-2.2-2.3-5.2-2.6-6.5-1zm-11.4-14.7c-1.6 1-1.6 3.6 0 5.9 1.6 2.3 4.3 3.3 5.6 2.3 1.6-1.3 1.6-3.9 0-6.2-1.4-2.3-4-3.3-5.6-2z"/></symbol>
+<symbol id="i-youtube" viewBox="0 0 576 512"><path d="M549.655 124.083c-6.281-23.65-24.787-42.276-48.284-48.597C458.781 64 288 64 288 64S117.22 64 74.629 75.486c-23.497 6.322-42.003 24.947-48.284 48.597-11.412 42.867-11.412 132.305-11.412 132.305s0 89.438 11.412 132.305c6.281 23.65 24.787 41.5 48.284 47.821C117.22 448 288 448 288 448s170.78 0 213.371-11.486c23.497-6.321 42.003-24.171 48.284-47.821 11.412-42.867 11.412-132.305 11.412-132.305s0-89.438-11.412-132.305zm-317.51 213.508V175.185l142.739 81.205-142.739 81.201z"/></symbol>
+</svg>
+<a class="skip" href="#main">Skip to content</a>
 
-<!-- NAVBAR -->
-<nav class="navbar">
-  <a class="nav-brand" href="#">
-    <img src="beamSkin_studio_logo.png" alt="" class="nav-logo">
-    <span class="nav-wordmark">BeamSkin <span>Studio</span></span>
-  </a>
-  <div class="nav-tabs">
-    <button class="nav-tab active" onclick="switchTab('home',this)">Home</button>
-    <button class="nav-tab" onclick="switchTab('features',this)">Features</button>
-    <button class="nav-tab" onclick="switchTab('install',this)">Install</button>
-    <button class="nav-tab" onclick="switchTab('releases',this)">Releases</button>
-    <button class="nav-tab" onclick="switchTab('changelog',this)">Changelog</button>
-  </div>
-  <div class="nav-socials">
-    <a href="https://discord.com/invite/mbr3YxZzrr" target="_blank" class="soc-btn discord"><i class="fab fa-discord"></i><span>Discord</span></a>
-    <a href="https://patreon.com/BURZT_YT" target="_blank" class="soc-btn patreon"><i class="fab fa-patreon"></i><span>Patreon</span></a>
-    <a href="https://linktr.ee/burzt_yt" target="_blank" class="soc-btn linktree"><i class="fas fa-seedling"></i><span>Linktree</span></a>
-    <a href="https://github.com/orgs/BeamSkin-Studio/repositories" target="_blank" class="soc-btn"><i class="fab fa-github"></i><span>GitHub</span></a>
-  </div>
-</nav>
-
-<!-- Mobile tab bar -->
-<div class="mobile-tab-bar">
-  <button class="mobile-tab active" onclick="switchTab('home',this,true)">Home</button>
-  <button class="mobile-tab" onclick="switchTab('features',this,true)">Features</button>
-  <button class="mobile-tab" onclick="switchTab('install',this,true)">Install</button>
-  <button class="mobile-tab" onclick="switchTab('releases',this,true)">Releases</button>
-  <button class="mobile-tab" onclick="switchTab('changelog',this,true)">Changelog</button>
-</div>
-
-<!-- WIP Banner -->
-<div class="wip-banner" id="wipBanner">
-  <i class="fas fa-triangle-exclamation wip-icon"></i>
-  <div class="wip-content">
-    <strong>Work in Progress —</strong> BeamSkin Studio is usable but actively developed. Known limitations:
-    <div class="wip-pills">
-      <span class="wip-pill">Rare crashes possible</span>
-      <span class="wip-pill">Game updates may break textures</span>
-      <span class="wip-pill">Limited mod support</span>
-      <span class="wip-pill">Linux build untested</span>
+<header class="bar">
+  <div class="wrap">
+    <a class="logo" href="#home" aria-label="BeamSkin Studio, home"><img src="assets/logo.webp" width="244" height="112" alt="BeamSkin Studio"></a>
+    <nav aria-label="Main">
+      <a href="#features">Features</a>
+      <a href="#vehicles">Vehicles</a>
+      <a href="#install" data-view="install">Install</a>
+      <a href="#releases" data-view="releases">Releases</a>
+      <a href="#help" data-view="help">Help</a>
+    </nav>
+    <div class="soc">
+      <a href="https://discord.com/invite/mbr3YxZzrr" aria-label="Discord server"><svg class="ico"><use href="#i-discord"/></svg></a>
+      <a href="https://github.com/orgs/BeamSkin-Studio/repositories" aria-label="GitHub repositories"><svg class="ico"><use href="#i-github"/></svg></a>
     </div>
+    <a class="btn go sm" href="#install">Download</a>
   </div>
-  <div class="wip-links">
-    <a href="https://github.com/BeamSkin-Studio/BeamSkin-Studio-Beta/issues" target="_blank"><i class="fab fa-github"></i> Windows Issues</a>
-    <a href="https://github.com/BeamSkin-Studio/BeamSkin-Studio-Linux-Beta/issues" target="_blank"><i class="fab fa-github"></i> Linux Issues</a>
-  </div>
-  <button class="wip-dismiss" onclick="document.getElementById('wipBanner').style.display='none'"><i class="fas fa-xmark"></i></button>
-</div>
+</header>
 
-<!-- MAIN -->
-<div class="page-wrap">
+<main id="main">
 
-  <!-- HOME -->
-  <div class="tab-panel active" id="panel-home">
-    <div class="hero">
+<!-- ═══════════ HOME ═══════════ -->
+<div class="view on" id="home">
+
+  <section class="hero">
+    <div class="stage" id="stage">
+      <img src="assets/hero.webp" width="1760" height="900" alt="An orange and white Hirochi Sunburst race car with a BeamSkin Studio livery, in the app's showroom" draggable="false" fetchpriority="high">
+      <canvas aria-hidden="true"></canvas>
+    </div>
+    <div class="wrap">
+      <h1>Skin mods for BeamNG.drive, without the file editing</h1>
+      <p>Add your texture, see it on the car in 3D and export a mod that's ready to drive. BeamSkin Studio writes the materials, JBeam files and folders for you.</p>
+      <div class="cta">
+        <a class="btn go" id="get" href="https://github.com/BeamSkin-Studio/BeamSkin-Studio-Beta/releases/latest/download/BeamSkin-Studio-Beta.exe"><svg class="ico" aria-hidden="true"><use href="#i-windows"/></svg><span>Download for Windows</span></a>
+        <a class="btn" href="#install">All downloads</a>
+      </div>
+      <p class="fine"><span id="ver">Free and open source</span><span id="count"></span></p>
+      <label class="turn" id="turn"><span>Turn the car</span><input type="range" min="0" max="47" value="0" step="1"></label>
+    </div>
+  </section>
+
+  <section class="wrap how">
+    <h2>From a flat texture to a car you can drive</h2>
+    <figure class="art">
+      <div class="cmp" id="cmp">
+        <img src="assets/template.webp" width="1600" height="800" loading="lazy" alt="UV template of the Hirochi Sunburst: outlines of the doors, bonnet, roof and bumpers laid out flat">
+        <img class="top" src="assets/texture.webp" width="1600" height="800" loading="lazy" alt="The same layout painted with the orange and white livery">
+        <span>UV template</span><span>Your skin</span>
+        <input type="range" min="0" max="100" value="50" aria-label="Compare the UV template with the painted skin">
+      </div>
+      <figcaption>The template came out of the UV Exporter. The skin painted on it is the one on the car above.</figcaption>
+    </figure>
+    <ol class="steps">
+      <li><h3>Get the template</h3><p>Find your vehicle in the Car List and save its UV map, or let the UV Exporter draw a clean template from the 3D model.</p></li>
+      <li><h3>Paint it</h3><p>Use the Live Skin Maker in the app and see the car change as you paint. Or work in Paint.NET, GIMP, Photoshop or Substance Painter and save a DDS file.</p></li>
+      <li><h3>Check it in 3D</h3><p>Add the texture to your project and open the 3D preview. It refreshes each time you save the file.</p></li>
+      <li><h3>Generate the mod</h3><p>Export a ZIP or a plain folder, straight into your mods folder if you like. In the game, choose your skin in the Paint Design slot.</p></li>
+    </ol>
+  </section>
+
+  <section id="features">
+    <div class="scene"><img src="assets/garage.webp" width="1920" height="960" loading="lazy" alt="The same car in the preview's garage lighting, parked in the garage from the game"></div>
+    <div class="wrap under">
       <div>
-        <div class="hero-badge"><span class="dot"></span> Skin modding tool for BeamNG.drive</div>
-        <h1 class="hero-title">CRAFT<br><span class="ac">YOUR</span><br>BEAMNG<br><span class="dim">SKINS</span></h1>
-        <p class="hero-sub">A desktop application that makes creating, managing, and packaging custom vehicle skins for BeamNG.drive simple — no manual file editing required.</p>
-        <div class="dl-heading">Download:</div>
-        <div class="hero-actions">
-          <button class="dl-btn dl-btn-win" id="winBtn">
-            <span class="btn-label"><i class="fab fa-windows"></i> Windows <span style="font-size:.62rem;font-weight:600;opacity:.75;">.zip</span></span>
-            <span id="winVer" class="btn-ver">Checking…</span>
-            <span id="winCount" class="btn-count"><i class="fas fa-download" style="font-size:.6rem;"></i> Loading…</span>
-          </button>
-          <button class="dl-btn dl-btn-exe hidden" id="exeBtn">
-            <span class="btn-label"><i class="fas fa-cube"></i> EXE <span style="font-size:.62rem;font-weight:600;opacity:.75;">.exe</span></span>
-            <span id="exeVer" class="btn-ver"></span>
-          </button>
-          <button class="dl-btn dl-btn-linux" id="linBtn">
-            <span class="btn-label"><i class="fab fa-linux"></i> Linux</span>
-            <span id="linVer" class="btn-ver">Checking…</span>
-            <span id="linCount" class="btn-count"><i class="fas fa-download" style="font-size:.6rem;"></i> Loading…</span>
-          </button>
-        </div>
-        <div class="stats-row">
-          <div class="stat-card"><div class="stat-icon"><i class="fas fa-download"></i></div><div><div class="stat-label">Total Downloads</div><div class="stat-value" id="statTotal">—</div></div></div>
-          <div class="stat-card"><div class="stat-icon"><i class="fab fa-windows"></i></div><div><div class="stat-label">Windows</div><div class="stat-value" id="statWin">—</div></div></div>
-          <div class="stat-card"><div class="stat-icon amb"><i class="fab fa-linux"></i></div><div><div class="stat-label">Linux</div><div class="stat-value" id="statLin">—</div></div></div>
-        </div>
-        <a href="https://github.com/orgs/BeamSkin-Studio/repositories" target="_blank" class="gh-link"><i class="fab fa-github"></i> View all repositories on GitHub</a>
+        <h2>See the skin before you start the game</h2>
+        <p class="lead">The 3D preview uses BeamNG's own materials, lighting and tone mapping, so what you see is close to what you get in the game. Pick any configuration of the vehicle, whether it comes with the game, from a mod or from your own saves. It's built from exactly those parts, and most vehicles open in under a second.</p>
       </div>
+      <dl class="facts">
+        <div><dt>Lighting</dt><dd>Showroom, Garage or Neutral studio, with automatic or manual exposure</dd></div>
+        <div><dt>Snapshot</dt><dd>The current view as a picture, up to 4K</dd></div>
+        <div><dt>Photo set</dt><dd>9 pictures from all around the vehicle in one click</dd></div>
+        <div><dt>360° turn</dt><dd>A full turn as a GIF or a full-color WebP, ready to share</dd></div>
+      </dl>
+    </div>
+  </section>
+
+  <section class="wrap split">
+    <img id="paint" src="assets/paint-orange.webp" width="1280" height="720" loading="lazy" alt="A colorable skin shown in orange, white and black. The logo and number keep their own colors.">
+    <div>
+      <h2>Let players pick the colors</h2>
+      <p class="lead">A colorable skin follows the game's paint menu. You supply your artwork and a palette map that marks up to three paint areas. Logos and numbers stay exactly as you drew them.</p>
+      <fieldset>
+        <legend>Try other paint colors on this skin</legend>
+        <div class="sets" id="sets"></div>
+      </fieldset>
+    </div>
+  </section>
+
+  <section class="wrap">
+    <h2>More than paint</h2>
+    <p class="lead">Put extra layers on top of the skin, each with its own material. BeamNG allows four material layers per skin and the vehicle already uses some of them, so the app shows how many you have left.</p>
+    <img class="wide" src="assets/window.webp" width="1600" height="800" loading="lazy" alt="A black and orange windshield banner that reads BeamSkin Studio">
+    <div class="three">
+      <div><h3>Window artwork</h3><p>Windshield banners, tinted rear windows, or different artwork for each window. The inside can have its own.</p></div>
+      <div><h3>Reflective markings</h3><p>Areas that throw headlights straight back, like road signs do. Made for police cars, ambulances and work trucks.</p></div>
+      <div><h3>Paint finish</h3><p>Start from Car Paint, Glossy Decals, Neon Satin or Matte, or set metallic, roughness and clear coat yourself. Small detail maps add a repeating pattern.</p></div>
+    </div>
+  </section>
+
+  <section class="wrap" id="new">
+    <h2>New: the Live Skin Maker and glowing skins</h2>
+    <div class="maker">
+      <h3>Paint your skin right in the app</h3>
+      <p>The Live Skin Maker is an image editor made for car skins. Whatever you draw shows up on the 3D car beside it straight away, and Save to mod puts the finished skin into your mods folder.</p>
+      <img src="assets/app-maker.webp" width="1800" height="1110" loading="lazy" alt="The Live Skin Maker: an orange and white livery laid out flat, the painted car next to it in 3D, and the layers below">
+      <div class="three">
+        <div><h3>A familiar layout</h3><p>Switch between a Photoshop, a GIMP and a Paint.NET workspace, each with its own tools, menus and shortcuts.</p></div>
+        <div><h3>Made for cars</h3><p>The UV template lies on top while you paint. Mirror mode paints the other side of the car along with it, even where the two sides are far apart in the texture.</p></div>
+        <div><h3>Everything on layers</h3><p>Masks, blend modes, adjustments, filters and effects such as outlines and shadows. Write your own filters as plugins if you miss one.</p></div>
+        <div><h3>Your files open with their layers</h3><p>Open and save Photoshop, GIMP and Paint.NET files: PSD, PSB, XCF and PDN.</p></div>
+        <div><h3>Bring your brushes</h3><p>Drop in brushes, patterns, gradients, shapes and layer styles made for Photoshop, GIMP or Paint.NET.</p></div>
+        <div><h3>Works with your editor</h3><p>Send one layer to Photoshop, GIMP or Paint.NET. Each time you save there, it's back in your skin.</p></div>
+      </div>
+    </div>
+    <div class="glow">
       <div>
-        <div class="viewer-frame" id="viewerFrame">
-          <iframe id="vVideo" src="https://www.youtube.com/embed/b9bhjc8zTok" allowfullscreen></iframe>
-          <img id="vImg" src="" alt="Screenshot" onclick="openLightbox()">
-          <div class="viewer-zoom-hint" id="zoomHint"><i class="fas fa-magnifying-glass-plus"></i> Click to enlarge</div>
-        </div>
-        <div class="gallery-label"><i class="fab fa-youtube"></i> Videos</div>
-        <div class="g-row g-row-3" style="margin-bottom:10px;">
-          <div class="g-card active" onclick="showVideo('b9bhjc8zTok',this)"><img src="https://img.youtube.com/vi/b9bhjc8zTok/0.jpg" alt=""><span class="g-label">Video 2</span></div>
-          <div class="g-card" onclick="showVideo('N1M8Tsnlodw',this)"><img src="https://img.youtube.com/vi/N1M8Tsnlodw/0.jpg" alt=""><span class="g-label">Preview</span></div>
-          <div class="g-card" onclick="showVideo('Ik4mn3TPTeQ',this)"><img src="https://img.youtube.com/vi/Ik4mn3TPTeQ/0.jpg" alt=""><span class="g-label">Video 3</span></div>
-        </div>
-        <div class="gallery-label"><i class="fas fa-images"></i> Screenshots</div>
-        <div class="g-row g-row-4">
-          <div class="g-card" onclick="showImage('image1.png',this)"><img src="image1.png" alt=""><span class="g-label">Project Tab</span></div>
-          <div class="g-card" onclick="showImage('image2.png',this)"><img src="image2.png" alt=""><span class="g-label">How To Use</span></div>
-          <div class="g-card" onclick="showImage('image3.png',this)"><img src="image3.png" alt=""><span class="g-label">Car List</span></div>
-          <div class="g-card" onclick="showImage('image4.png',this)"><img src="image4.png" alt=""><span class="g-label">UV Exporter</span></div>
-          <div class="g-card" onclick="showImage('image5.png',this)"><img src="image5.png" alt=""><span class="g-label">Add Vehicles</span></div>
-          <div class="g-card" onclick="showImage('image6.png',this)"><img src="image6.png" alt=""><span class="g-label">Settings</span></div>
-          <div class="g-card" onclick="showImage('image7.png',this)"><img src="image7.png" alt=""><span class="g-label">About</span></div>
-          <div class="g-card" onclick="showImage('image8.png',this)"><img src="image8.png" alt=""><span class="g-label">3D Preview</span></div>
-        </div>
+        <h3>Skins that glow</h3>
+        <p>Add an emissive map and its bright areas light up, on the whole skin or only on one layer. You set how strong the glow is, and it can take the car's paint color.</p>
+        <p>With the see-through option, everything that doesn't glow becomes clear.</p>
+      </div>
+      <div class="cmp">
+        <img src="assets/glow-solid.webp" width="1600" height="800" loading="lazy" alt="A black car with glowing orange lines along its panels, and a glowing logo and number">
+        <img class="top" src="assets/glow-clear.webp" width="1600" height="800" loading="lazy" alt="The same car with the see-through option: the engine and the inside show between the glowing lines">
+        <span>Solid</span><span>See-through</span>
+        <input type="range" min="0" max="100" value="50" aria-label="Compare the solid and the see-through version">
       </div>
     </div>
-    <div class="sec-div"><div class="sec-div-line"></div><div class="sec-div-title"><i class="fas fa-star"></i> What's Included</div><div class="sec-div-line"></div></div>
-    <div class="qf-grid">
-      <div class="qf-card"><div class="qf-icon"><i class="fas fa-rotate"></i></div><div><div class="qf-title">Auto Update Checker</div><div class="qf-desc">Checks GitHub for newer versions on every startup and notifies you instantly.</div></div></div>
-      <div class="qf-card"><div class="qf-icon"><i class="fas fa-palette"></i></div><div><div class="qf-title">Colorable Skins</div><div class="qf-desc">Select a base color PNG and palette map — BeamSkin handles the blending automatically.</div></div></div>
-      <div class="qf-card"><div class="qf-icon"><i class="fas fa-file-pen"></i></div><div><div class="qf-title">Material Editing</div><div class="qf-desc">Adjust metallic, clearcoat, and surface properties through a clean interface.</div></div></div>
-      <div class="qf-card"><div class="qf-icon"><i class="fas fa-language"></i></div><div><div class="qf-title">Multi-Language</div><div class="qf-desc">Switch UI language at any time from the settings — no restart required.</div></div></div>
-      <div class="qf-card"><div class="qf-icon"><i class="fas fa-puzzle-piece"></i></div><div><div class="qf-title">Mod Support</div><div class="qf-desc">Skin custom vehicles from supported mods — coverage expanding with each release.</div></div></div>
-      <div class="qf-card"><div class="qf-icon"><i class="fas fa-sliders"></i></div><div><div class="qf-title">Saved Configurations</div><div class="qf-desc">Bundle an in-game vehicle configuration into your mod, with optional preview image.</div></div></div>
-      <div class="qf-card"><div class="qf-icon"><i class="fas fa-floppy-disk"></i></div><div><div class="qf-title">Save / Load Projects</div><div class="qf-desc">Save your skin setup as a project file and reload it exactly where you left off.</div></div></div>
-      <div class="qf-card" style="cursor:pointer;" onclick="switchTab('features',document.querySelectorAll('.nav-tab')[1])"><div class="qf-icon"><i class="fas fa-arrow-right"></i></div><div><div class="qf-title">See All Features</div><div class="qf-desc">View the full list of current features.</div></div></div>
-    </div>
-    <div class="sec-div"><div class="sec-div-line"></div><div class="sec-div-title"><i class="fas fa-users"></i> Community</div><div class="sec-div-line"></div></div>
-    <div class="community-grid">
-      <a href="https://discord.com/invite/mbr3YxZzrr" target="_blank" class="comm-card comm-discord"><div class="comm-icon"><i class="fab fa-discord"></i></div><div><div class="comm-title">Discord Server</div><div class="comm-desc">Join the community, get support, share your skins, and stay up to date on development.</div></div></a>
-      <a href="https://patreon.com/BURZT_YT" target="_blank" class="comm-card comm-patreon"><div class="comm-icon"><i class="fab fa-patreon"></i></div><div><div class="comm-title">Support on Patreon</div><div class="comm-desc">Help support the development of BeamSkin Studio — every bit helps keep the project going.</div></div></a>
-      <a href="https://linktr.ee/burzt_yt" target="_blank" class="comm-card comm-linktree"><div class="comm-icon"><i class="fas fa-seedling"></i></div><div><div class="comm-title">Linktree</div><div class="comm-desc">All links in one place — YouTube, socials, and everything from @Burzt_YT.</div></div></a>
-    </div>
-  </div>
+  </section>
 
-  <!-- FEATURES -->
-  <div class="tab-panel" id="panel-features">
-    <h2 class="tab-heading">CURRENT <span>FEATURES</span></h2>
-    <p class="tab-sub">Everything available in the current release of BeamSkin Studio.</p>
-    <div class="feat-grid">
-      <div class="feat-card"><div class="feat-head"><div class="feat-icon"><i class="fas fa-rotate"></i></div><div class="feat-title">Automatic Update Checking</div></div><div class="feat-desc">On every startup BeamSkin Studio checks GitHub for a newer version and notifies you if one is available.</div></div>
-      <div class="feat-card"><div class="feat-head"><div class="feat-icon"><i class="fas fa-puzzle-piece"></i></div><div class="feat-title">Mod Support</div></div><div class="feat-desc">Basic mod support is included, allowing custom vehicle skins from supported mods — coverage is still expanding.</div></div>
-      <div class="feat-card"><div class="feat-head"><div class="feat-icon"><i class="fas fa-palette"></i></div><div class="feat-title">Colorable Skins</div></div><div class="feat-desc">When enabled, select a base color PNG and a color palette map — BeamSkin Studio takes care of the rest automatically.</div></div>
-      <div class="feat-card"><div class="feat-head"><div class="feat-icon"><i class="fas fa-file-pen"></i></div><div class="feat-title">Material File Editing</div></div><div class="feat-desc">Adjust material values such as metallic, clearcoat, and other surface properties through a simple interface.</div></div>
-      <div class="feat-card"><div class="feat-head"><div class="feat-icon"><i class="fas fa-sliders"></i></div><div class="feat-title">Saved Configurations</div></div><div class="feat-desc">Bundle a saved in-game vehicle configuration into your mod, optionally with a preview image.</div></div>
-      <div class="feat-card"><div class="feat-head"><div class="feat-icon"><i class="fas fa-language"></i></div><div class="feat-title">Multiple Languages</div></div><div class="feat-desc">The interface supports multiple languages — switch at any time from the settings panel without restarting.</div></div>
-      <div class="feat-card"><div class="feat-head"><div class="feat-icon"><i class="fas fa-floppy-disk"></i></div><div class="feat-title">Save / Load Projects</div></div><div class="feat-desc">Save your current skin setup as a project file and reload it later to pick up exactly where you left off.</div></div>
-      <div class="feat-card"><div class="feat-head"><div class="feat-icon"><i class="fas fa-desktop"></i></div><div class="feat-title">PySide6 Interface</div></div><div class="feat-desc">Built on Qt via PySide6, providing a modern, responsive interface with better cross-platform compatibility.</div></div>
-      <div class="feat-card"><div class="feat-head"><div class="feat-icon"><i class="fab fa-linux"></i></div><div class="feat-title">Linux Support</div></div><div class="feat-desc">A Linux build is available alongside the Windows version. <span class="tag-wip"><i class="fas fa-flask"></i> Untested</span></div></div>
-      <div class="feat-card"><div class="feat-head"><div class="feat-icon"><i class="fas fa-sun"></i></div><div class="feat-title">Reflective Map Support</div></div><div class="feat-desc">Add a reflectivity map to your skin, making specific areas reflective — perfect for police car decals, chrome accents, and other shiny surfaces.</div></div>
-      <div class="feat-card"><div class="feat-head"><div class="feat-icon"><i class="fas fa-truck-moving"></i></div><div class="feat-title">Body Variant Support</div></div><div class="feat-desc">Create skins for vehicle body variants including bus, cargo, box truck, and ambulance configurations.</div></div>
-      <div class="feat-card"><div class="feat-head"><div class="feat-icon"><i class="fas fa-folder-open"></i></div><div class="feat-title">Unpacked Mod Export</div></div><div class="feat-desc">Export your mod as a plain folder instead of a ZIP — useful for testing or editing the mod directly without extracting it first.</div></div>
-      <div class="feat-card"><div class="feat-head"><div class="feat-icon"><i class="fas fa-puzzle-piece"></i></div><div class="feat-title">Auto Add Mods</div></div><div class="feat-desc">BeamSkin Studio can automatically add your mods and find the correct files — no more manually hunting through mod folders for the right files.</div></div>
-      <div class="feat-card"><div class="feat-head"><div class="feat-icon"><i class="fas fa-folder-tree"></i></div><div class="feat-title">Smart Config Browsing</div></div><div class="feat-desc">When browsing for <code style="font-family:var(--font-mono);font-size:.68rem;background:var(--accent-lo);border:1px solid var(--accent-md);color:var(--accent);padding:1px 5px;border-radius:4px;">.pc</code> and <code style="font-family:var(--font-mono);font-size:.68rem;background:var(--accent-lo);border:1px solid var(--accent-md);color:var(--accent);padding:1px 5px;border-radius:4px;">.jpg</code> config files, the picker opens directly in that vehicle's config folder if it exists.</div></div>
+  <section class="wrap" id="vehicles">
+    <h2><span id="carcount">45</span> vehicles built in, plus the ones from your mods</h2>
+    <p class="lead">These are ready to pick in the app. For mods, Import from Mod scans a folder or ZIP for new vehicles, extra bodies and add-on parts and sets them up for you. Some mods are built in unusual ways and may not work yet.</p>
+    <div class="find">
+      <label class="sr" for="q">Search vehicles</label>
+      <input id="q" type="search" placeholder="Search vehicles, for example pickup" autocomplete="off">
+      <span class="mute" id="found" role="status"></span>
     </div>
-  </div>
+    <ul class="cars" id="cars"></ul>
+    <noscript><p class="mute">Turn on JavaScript to see the list of vehicles.</p></noscript>
+    <button class="btn" id="more" style="margin-top:22px;width:100%">Show all vehicles</button>
+  </section>
 
-  <!-- INSTALL -->
-  <div class="tab-panel" id="panel-install">
-    <h2 class="tab-heading">INSTALLATION <span>GUIDE</span></h2>
-    <p class="tab-sub">Get BeamSkin Studio running in minutes on Windows or Linux.</p>
-    <div class="sub-tabs">
-      <button class="sub-tab active" onclick="switchSub('inst',this)"><i class="fas fa-download"></i> Installation</button>
-      <button class="sub-tab" onclick="switchSub('manual',this)"><i class="fas fa-terminal"></i> Manual Install</button>
-      <button class="sub-tab" onclick="switchSub('trouble',this)"><i class="fas fa-wrench"></i> Troubleshooting</button>
+  <section class="wrap tour">
+    <h2>Inside the app</h2>
+    <div class="tabs" role="tablist" aria-label="Screenshots" id="tour">
+      <button role="tab" aria-selected="true" data-img="project" data-h="1245" data-alt="The Project tab with a vehicle, two skins and the skin form" data-text="One project is one mod. Add your vehicles, give each one as many skins as you like, and drop your files on the form. It tells you what's still missing before you generate.">Project</button>
+      <button role="tab" aria-selected="false" tabindex="-1" data-img="preview" data-h="1032" data-alt="The 3D Preview window with a list of configurations beside the car" data-text="Search and switch configurations, change the lighting, hide parts and save pictures, all from the side menu.">3D Preview</button>
+      <button role="tab" aria-selected="false" tabindex="-1" data-img="uv" data-h="1085" data-alt="The UV Exporter showing the flat wireframe of a car" data-text="Pick the exact configuration you want to paint. The parts that take the skin are selected for you. Set the size from 512 to 16384 pixels, the line color and whether to fill the panels, then export a PNG.">UV Exporter</button>
+      <button role="tab" aria-selected="false" tabindex="-1" data-img="carlist" data-h="1085" data-alt="The Car List with pictures of the vehicles" data-text="Every vehicle with a picture, its ID and its UV map, as a grid or a list. Search by name or ID. Vehicles you import from mods show up here too.">Car List</button>
     </div>
-    <div class="sub-panel active" id="sub-inst">
-      <div class="os-toggle">
-        <button class="os-btn win-on" id="instW" onclick="switchInstOS('windows')"><i class="fab fa-windows"></i> Windows</button>
-        <button class="os-btn" id="instL" onclick="switchInstOS('linux')"><i class="fab fa-linux"></i> Linux</button>
-      </div>
-      <div class="os-sect active" id="inst-windows">
-        <div class="steps-grid sg5">
-          <div class="step-card"><div class="step-num">01</div><div class="step-icon"><i class="fas fa-download"></i></div><div class="step-label">Download</div><div class="step-desc">Click the <strong>Windows Download</strong> button on the Home tab to grab the latest release ZIP from GitHub.</div></div>
-          <div class="step-card"><div class="step-num">02</div><div class="step-icon"><i class="fas fa-file-zipper"></i></div><div class="step-label">Extract ZIP</div><div class="step-desc">Right-click the downloaded ZIP and choose <strong>Extract All</strong>. Pick any folder.</div><div class="step-tip">💡 Avoid paths with spaces — <code>C:\Tools\BeamSkin</code> works great.</div></div>
-          <div class="step-card"><div class="step-num">03</div><div class="step-icon"><i class="fas fa-terminal"></i></div><div class="step-label">Run Install.bat</div><div class="step-desc">Open the extracted folder and double-click <code>Install.bat</code>. It installs all required dependencies automatically.</div><div class="step-tip">⚠️ If SmartScreen appears, click <strong>More info → Run anyway</strong>. False positive — common with Python apps.</div></div>
-          <div class="step-card"><div class="step-num">04</div><div class="step-icon"><i class="fas fa-circle-check"></i></div><div class="step-label">First Launch</div><div class="step-desc">Once installation finishes, BeamSkin Studio launches automatically for the first time.</div></div>
-          <div class="step-card"><div class="step-num">05</div><div class="step-icon"><i class="fas fa-rocket"></i></div><div class="step-label">Future Launches</div><div class="step-desc">Use <code>BeamSkin Studio.bat</code> from now on — it skips the installer for a faster startup.</div><div class="step-tip">💡 Create a desktop shortcut to this .bat file for quick access.</div></div>
-        </div>
-      </div>
-      <div class="os-sect" id="inst-linux">
-        <div class="lin-warn"><i class="fab fa-linux" style="color:var(--amber);font-size:.9rem;margin-top:2px;flex-shrink:0;"></i><div><strong>Linux — heads up:</strong> The Linux version is <strong>untested</strong> and may have issues. Report them on the <a href="https://github.com/BeamSkin-Studio/BeamSkin-Studio-Linux-Beta/issues" target="_blank">Linux GitHub Issues</a> page. Supports <strong>Ubuntu/Debian, Fedora/RHEL, Arch/Manjaro, and openSUSE</strong>.</div></div>
-        <div class="steps-grid sg4">
-          <div class="step-card lin"><div class="step-num l">01</div><div class="step-icon l"><i class="fas fa-download"></i></div><div class="step-label">Download</div><div class="step-desc">Click the <strong>Linux Download</strong> button on the Home tab.</div></div>
-          <div class="step-card lin"><div class="step-num l">02</div><div class="step-icon l"><i class="fas fa-file-zipper"></i></div><div class="step-label">Extract ZIP</div><div class="step-desc">Use your file manager or:<br><br><code class="l">unzip BeamSkin-Studio-Linux-*.zip</code></div></div>
-          <div class="step-card lin"><div class="step-num l">03</div><div class="step-icon l"><i class="fas fa-terminal"></i></div><div class="step-label">Run Installer</div><div class="step-desc">Open a terminal in the extracted folder:<br><br><code class="l">chmod +x install_linux.sh</code><br><code class="l">./install_linux.sh</code><br><br>Installs Python 3, pip, tkinter, and all required packages.</div><div class="step-tip">⚠️ May prompt for your <strong>sudo password</strong> — this is expected.</div></div>
-          <div class="step-card lin"><div class="step-num l">04</div><div class="step-icon l"><i class="fas fa-circle-check"></i></div><div class="step-label">First Launch</div><div class="step-desc">The installer will ask to launch immediately. Type <strong>y</strong> and Enter, or run anytime with:<br><br><code class="l">./beamskin_studio.sh</code></div></div>
-        </div>
-        <div class="upc-hdr" style="margin-top:24px;"><div class="upc-hdr-line"></div><div class="upc-hdr-title"><i class="fas fa-desktop"></i> Optional — Desktop Shortcut</div><div class="upc-hdr-line"></div></div>
-        <div class="steps-grid sg3">
-          <div class="step-card lin"><div class="opt-badge"><i class="fas fa-star-half-stroke"></i> Optional</div><div class="step-icon l"><i class="fas fa-file-code"></i></div><div class="step-label">Edit .desktop File</div><div class="step-desc">Open <code class="l">beamskin-studio.desktop</code> in a text editor. Replace both <code class="l">/path/to/BeamSkin-Studio</code> placeholders with your actual path.</div><div class="step-tip">💡 Run <code style="color:var(--amber);background:var(--amber-lo);border:1px solid var(--amber-md);font-family:var(--font-mono);font-size:.68rem;padding:1px 5px;border-radius:4px;">pwd</code> inside the folder to see it.</div></div>
-          <div class="step-card lin"><div class="opt-badge"><i class="fas fa-star-half-stroke"></i> Optional</div><div class="step-icon l"><i class="fas fa-copy"></i></div><div class="step-label">Install Shortcut</div><div class="step-desc">Copy it so it appears in your app launcher:<br><br><code class="l">cp beamskin-studio.desktop ~/.local/share/applications/</code></div></div>
-          <div class="step-card lin"><div class="opt-badge"><i class="fas fa-star-half-stroke"></i> Optional</div><div class="step-icon l"><i class="fas fa-rocket"></i></div><div class="step-label">Future Launches</div><div class="step-desc">Search for <strong>BeamSkin Studio</strong> in your launcher, or use:<br><br><code class="l">./beamskin_studio.sh</code></div></div>
-        </div>
-      </div>
+    <div role="tabpanel">
+      <button class="shot" id="shot" aria-label="Enlarge the screenshot"><img src="assets/app-project.webp" width="1800" height="1245" loading="lazy" alt="The Project tab with a vehicle, two skins and the skin form"></button>
+      <p id="shottext">One project is one mod. Add your vehicles, give each one as many skins as you like, and drop your files on the form. It tells you what's still missing before you generate.</p>
     </div>
-    <div class="sub-panel" id="sub-manual">
-      <div class="steps-grid sg3" style="margin-bottom:24px;">
-        <div class="step-card"><div class="step-num">01</div><div class="step-icon"><i class="fab fa-python"></i></div><div class="step-label">Install Python</div><div class="step-desc">Download <strong>Python 3.9+</strong> (3.12 recommended) from <a href="https://www.python.org/downloads/" target="_blank" style="color:var(--accent);font-weight:700;">python.org</a>.</div><div class="step-tip">⚠️ Check <strong>"Add Python to PATH"</strong> before clicking Install Now.</div></div>
-        <div class="step-card"><div class="step-num">02</div><div class="step-icon"><i class="fas fa-terminal"></i></div><div class="step-label">Open a Terminal</div><div class="step-desc">Open <strong>Command Prompt</strong> or <strong>PowerShell</strong> (Linux: your terminal). Navigate to the BeamSkin Studio folder with <code>cd</code>.</div><div class="step-tip">💡 In Windows Explorer, type <code>cmd</code> in the address bar inside the folder.</div></div>
-        <div class="step-card"><div class="step-num">03</div><div class="step-icon"><i class="fas fa-box"></i></div><div class="step-label">Install Dependencies</div><div class="step-desc">Run to install all required packages:<br><br><code>pip install -r requirements.txt</code></div><div class="step-tip">💡 If <code>pip</code> isn't found, try <code>python -m pip install -r requirements.txt</code>.</div></div>
-      </div>
-      <div class="upc-hdr"><div class="upc-hdr-line"></div><div class="upc-hdr-title"><i class="fas fa-cube"></i> What Gets Installed</div><div class="upc-hdr-line"></div></div>
-      <div class="pkgs-grid">
-        <div class="feat-card"><div class="feat-head"><div class="feat-icon"><i class="fas fa-window-maximize"></i></div><div><div class="feat-title">PySide6 <span style="font-weight:400;color:var(--text-2);font-size:.78rem;">≥ 6.5.0</span></div></div></div><div class="feat-desc">Qt-based GUI framework powering the entire interface.</div></div>
-        <div class="feat-card"><div class="feat-head"><div class="feat-icon"><i class="fas fa-image"></i></div><div><div class="feat-title">Pillow <span style="font-weight:400;color:var(--text-2);font-size:.78rem;">≥ 10.0.0</span></div></div></div><div class="feat-desc">Image processing library for skin texture manipulation and colorable skin generation.</div></div>
-        <div class="feat-card"><div class="feat-head"><div class="feat-icon"><i class="fas fa-globe"></i></div><div><div class="feat-title">requests <span style="font-weight:400;color:var(--text-2);font-size:.78rem;">≥ 2.31.0</span></div></div></div><div class="feat-desc">HTTP library for the update checker and online features.</div></div>
-        <div class="feat-card"><div class="feat-head"><div class="feat-icon"><i class="fab fa-windows"></i></div><div><div class="feat-title">pywin32 <span style="font-weight:400;color:var(--text-2);font-size:.78rem;">≥ 306</span></div></div></div><div class="feat-desc">Windows-only. Improves taskbar icon grouping and file dialog integration. Skipped on Linux.</div></div>
-      </div>
-      <div class="lin-info"><strong><i class="fab fa-linux"></i> Linux note —</strong> PySide6 bundles its own Qt libraries so no system Qt is needed. You may need <code>libGL</code> for rendering: &nbsp;<code>sudo apt install libgl1</code> (Debian/Ubuntu) &nbsp;·&nbsp; <code>sudo dnf install mesa-libGL</code> (Fedora) &nbsp;·&nbsp; <code>sudo pacman -S mesa</code> (Arch)</div>
-    </div>
-    <div class="sub-panel" id="sub-trouble">
-      <div class="trouble-list">
-        <div class="trouble-item" onclick="toggleT(this)"><div class="trouble-q"><div class="tq-icon tq-warn"><i class="fas fa-shield-halved"></i></div>Antivirus / Windows Defender warnings<i class="fas fa-chevron-down tq-chev"></i></div><div class="trouble-ans"><div class="ta-inner">Virus scanners including <strong>Windows Defender</strong>, <strong>Windows SmartScreen</strong>, and third-party antivirus may flag the app — this is a <strong>false positive</strong> common with Python applications.<br><br>• On SmartScreen: click <strong>More info → Run anyway</strong>.<br>• In your antivirus: add the BeamSkin Studio folder as an <strong>exception / exclusion</strong>.</div></div></div>
-        <div class="trouble-item" onclick="toggleT(this)"><div class="trouble-q"><div class="tq-icon tq-err"><i class="fas fa-circle-xmark"></i></div>ModuleNotFoundError on launch<i class="fas fa-chevron-down tq-chev"></i></div><div class="trouble-ans"><div class="ta-inner">A missing module means the installation didn't complete correctly.<br><br>• <strong>Windows:</strong> Re-run <code>Install.bat</code> and let it finish. Launch via <code>BeamSkin Studio.bat</code>, not <code>main.py</code>.<br>• <strong>Linux:</strong> Re-run <code>./install_linux.sh</code> and check for errors. Or install manually: <code>pip install --user &lt;package-name&gt;</code>.</div></div></div>
-        <div class="trouble-item" onclick="toggleT(this)"><div class="trouble-q"><div class="tq-icon tq-warn"><i class="fab fa-linux"></i></div>Linux: tkinter not found / GUI fails to open<i class="fas fa-chevron-down tq-chev"></i></div><div class="trouble-ans"><div class="ta-inner">tkinter must be installed separately on Linux:<br><br>• <strong>Ubuntu/Debian:</strong> <code>sudo apt install python3-tk</code><br>• <strong>Fedora/RHEL:</strong> <code>sudo dnf install python3-tkinter</code><br>• <strong>Arch/Manjaro:</strong> <code>sudo pacman -S tk</code><br>• <strong>openSUSE:</strong> <code>sudo zypper install python3-tk</code></div></div></div>
-        <div class="trouble-item" onclick="toggleT(this)"><div class="trouble-q"><div class="tq-icon tq-warn"><i class="fab fa-linux"></i></div>Linux: permission denied when running scripts<i class="fas fa-chevron-down tq-chev"></i></div><div class="trouble-ans"><div class="ta-inner">The shell scripts need execute permission before they can run:<br><br><code>chmod +x install_linux.sh beamskin_studio.sh</code><br><br>Then run them with <code>./install_linux.sh</code> or <code>./beamskin_studio.sh</code>.</div></div></div>
-        <div class="trouble-item" onclick="toggleT(this)"><div class="trouble-q"><div class="tq-icon tq-err"><i class="fas fa-rotate-left"></i></div>Everything keeps failing — fresh start<i class="fas fa-chevron-down tq-chev"></i></div><div class="trouble-ans"><div class="ta-inner">If repeated fixes don't help, do a clean reinstall:<br><br>1. <strong>Delete</strong> the downloaded ZIP and the extracted folder entirely.<br>2. Re-download a fresh copy from the Home tab.<br>3. Extract to a new location and run the installer again.</div></div></div>
-        <div class="trouble-item" onclick="toggleT(this)"><div class="trouble-q"><div class="tq-icon tq-info"><i class="fab fa-github"></i></div>Other errors or bugs<i class="fas fa-chevron-down tq-chev"></i></div><div class="trouble-ans"><div class="ta-inner">Please submit a report on GitHub — include any error messages or console output:<br><br><a href="https://github.com/BeamSkin-Studio/BeamSkin-Studio-Beta/issues" target="_blank"><i class="fab fa-github"></i> Windows Issues</a> &nbsp;·&nbsp; <a href="https://github.com/BeamSkin-Studio/BeamSkin-Studio-Linux-Beta/issues" target="_blank" style="color:var(--amber);"><i class="fab fa-github"></i> Linux Issues</a></div></div></div>
-      </div>
-    </div>
-  </div>
+  </section>
 
-  <!-- RELEASES -->
-  <div class="tab-panel" id="panel-releases">
-    <h2 class="tab-heading">ALL <span>RELEASES</span></h2>
-    <p class="tab-sub">Complete release history for Windows and Linux builds.</p>
-    <div class="os-toggle" style="margin-bottom:20px;">
-      <button class="os-btn win-on" id="relW" onclick="switchRelOS('windows')"><i class="fab fa-windows"></i> Windows</button>
-      <button class="os-btn" id="relL" onclick="switchRelOS('linux')"><i class="fab fa-linux"></i> Linux</button>
-    </div>
-    <div class="os-sect active" id="rel-windows"><div id="rlw"><div class="rel-loading"><i class="fas fa-circle-notch fa-spin"></i> Loading releases…</div></div></div>
-    <div class="os-sect" id="rel-linux"><div id="rll"><div class="rel-loading"><i class="fas fa-circle-notch fa-spin"></i> Loading releases…</div></div></div>
-  </div>
+  <section class="wrap">
+    <h2>Also included</h2>
+    <dl class="also">
+      <div><dt>Livery packs</dt><dd>Put several vehicles in one mod and share it as a single ZIP.</dd></div>
+      <div><dt>Ready-made configurations</dt><dd>Attach a saved .pc file and a picture, and your skin gets its own entry in the game's vehicle list.</dd></div>
+      <div><dt>Projects you can reopen</dt><dd>Save your work, change it later and generate the updated mod under the same name.</dd></div>
+      <div><dt>Add-on bodies</dt><dd>Skins for bodies that a mod adds to a car, like a wagon for the Bastion, cover the added panels too.</dd></div>
+      <div><dt>Help with your first mod</dt><dd>A new project shows the four steps to a finished mod and ticks them off as you go.</dd></div>
+      <div><dt>Discord status</dt><dd>Your profile shows which vehicle you're making a skin for, never the project's name. You can turn it off in Settings.</dd></div>
+      <div><dt>One-click updates</dt><dd>Read what's new, press Update &amp; Restart, and carry on. Your settings and vehicles are kept.</dd></div>
+      <div><dt>Help when something breaks</dt><dd>Report a problem puts everything needed to find the cause into one file, ready to paste into Discord or GitHub.</dd></div>
+      <div><dt>A guide in the app</dt><dd>Every step explained, from your first UV map to reflective layers, with a search box.</dd></div>
+      <div><dt>Quick to start</dt><dd>On a fast computer the app is ready in about a second.</dd></div>
+      <div><dt>Dark or light</dt><dd>Pick the look you like in Settings.</dd></div>
+      <div><dt>Your language</dt><dd>English, Spanish, Portuguese, Swedish and Chinese.</dd></div>
+    </dl>
+  </section>
 
-  <!-- CHANGELOG -->
-  <div class="tab-panel" id="panel-changelog">
-    <div class="cl-wrap">
-      <div class="cl-top"><h2 class="tab-heading">CHANGE<span>LOG</span></h2><span id="clVer" class="cl-ver">Loading…</span><span id="clDate" class="cl-date-label"></span></div>
-      <div class="cl-body" id="clBody"><div class="cl-loading"><i class="fas fa-circle-notch fa-spin"></i> Loading changelog…</div></div>
+  <section class="wrap note">
+    <h2>It's a beta</h2>
+    <div>
+      <p>BeamSkin Studio is usable and updated often, but expect a rare crash. A game update can change a vehicle's textures, and skins for it may look wrong until the app catches up.</p>
+      <p>The Linux version is untested, so reports from Linux users help a lot. Found a problem? <a href="#help">See the help page</a> for quick fixes and where to report it.</p>
     </div>
-  </div>
+  </section>
 
+  <section class="wrap">
+    <h2>Watch it in use</h2>
+    <p class="lead">These were recorded with earlier versions, so parts of the app look different today.</p>
+    <div class="vids">
+      <div><button class="vid" data-yt="N1M8Tsnlodw" aria-label="Play: Complete walkthrough"><img src="https://i.ytimg.com/vi/N1M8Tsnlodw/maxresdefault.jpg" width="1280" height="720" loading="lazy" alt=""><i></i></button><h3>Complete walkthrough</h3><p>12 minutes, February 2026</p></div>
+      <div><button class="vid" data-yt="Ik4mn3TPTeQ" aria-label="Play: Adding your own skin to BeamNG.drive"><img src="https://i.ytimg.com/vi/Ik4mn3TPTeQ/maxresdefault.jpg" width="1280" height="720" loading="lazy" alt=""><i></i></button><h3>Adding your own skin to BeamNG.drive</h3><p>5 minutes, January 2026</p></div>
+      <div><button class="vid" data-yt="b9bhjc8zTok" aria-label="Play: BeamSkin Studio is getting a major upgrade"><img src="https://i.ytimg.com/vi/b9bhjc8zTok/maxresdefault.jpg" width="1280" height="720" loading="lazy" alt=""><i></i></button><h3>BeamSkin Studio is getting a major upgrade</h3><p>4 minutes, April 2026</p></div>
+    </div>
+  </section>
 </div>
 
-<!-- FOOTER -->
-<footer class="footer">
-  <div class="footer-brand"><img src="beamSkin_studio_logo.png" alt="" class="footer-logo"><span class="footer-name">BeamSkin Studio</span></div>
-  <div class="footer-socials">
-    <a href="https://discord.com/invite/mbr3YxZzrr" target="_blank" class="footer-soc discord"><i class="fab fa-discord"></i> Discord</a>
-    <a href="https://patreon.com/BURZT_YT" target="_blank" class="footer-soc patreon"><i class="fab fa-patreon"></i> Patreon</a>
-    <a href="https://linktr.ee/burzt_yt" target="_blank" class="footer-soc linktree"><i class="fas fa-seedling"></i> Linktree</a>
-    <a href="https://github.com/orgs/BeamSkin-Studio/repositories" target="_blank" class="footer-soc"><i class="fab fa-github"></i> GitHub</a>
+<!-- ═══════════ INSTALL ═══════════ -->
+<div class="view" id="install">
+  <section class="wrap page">
+    <h1>Install BeamSkin Studio</h1>
+    <p class="lead">All you need is BeamNG.drive on the same computer. The app looks for your game the first time it starts, and you can paint your skins right in it or in your own image editor.</p>
+
+    <div class="tabs pick" role="tablist" aria-label="Operating system" id="os">
+      <button role="tab" aria-selected="true" aria-controls="os-win" data-os="win"><svg class="ico" aria-hidden="true"><use href="#i-windows"/></svg>Windows</button>
+      <button role="tab" aria-selected="false" tabindex="-1" aria-controls="os-lin" data-os="lin"><svg class="ico" aria-hidden="true"><use href="#i-linux"/></svg>Linux</button>
+    </div>
+
+    <div id="os-win" role="tabpanel">
+      <div class="ways">
+        <div class="way" id="way-exe">
+          <h3>One file, nothing to install</h3>
+          <p>The simplest way. Everything the app needs is inside the .exe.</p>
+          <a class="btn go" href="https://github.com/BeamSkin-Studio/BeamSkin-Studio-Beta/releases/latest/download/BeamSkin-Studio-Beta.exe">Download the .exe</a><span class="size" data-size="exe"></span>
+          <ol class="do">
+            <li>Save the .exe somewhere you'll find it again, for example <code>C:\Tools\BeamSkin</code>.</li>
+            <li>Double-click it. If Windows SmartScreen appears, choose <strong>More info</strong> and then <strong>Run anyway</strong>.</li>
+            <li>Choose your language. The app then looks for your game and mods folders, so usually you only have to press <strong>Continue</strong>.</li>
+          </ol>
+        </div>
+        <div class="way">
+          <h3>ZIP with installer</h3>
+          <p>A much smaller download that runs on Python. The installer gets Python and the packages if you don't have them.</p>
+          <a class="btn" href="https://github.com/BeamSkin-Studio/BeamSkin-Studio-Beta/releases/latest/download/BeamSkin-Studio-Beta.zip">Download the .zip</a><span class="size" data-size="zip"></span>
+          <ol class="do">
+            <li>Right-click the ZIP and choose <strong>Extract All</strong>. It won't run from inside the ZIP. A path without spaces works best.</li>
+            <li>Open the extracted folder and double-click <code>install.bat</code>. The app starts when it's done.</li>
+            <li>From then on, start it with <code>Beamskin_studio.bat</code>. A desktop shortcut to that file is handy.</li>
+          </ol>
+        </div>
+      </div>
+    </div>
+
+    <div id="os-lin" role="tabpanel" hidden>
+      <div class="ways">
+        <div class="way">
+          <h3>ZIP with installer</h3>
+          <p>For Ubuntu, Debian, Fedora, RHEL, Arch, Manjaro and openSUSE. This version is untested, so please <a href="https://github.com/BeamSkin-Studio/BeamSkin-Studio-Linux-Beta/issues">report what doesn't work</a>.</p>
+          <a class="btn go" href="https://github.com/BeamSkin-Studio/BeamSkin-Studio-Linux-Beta/releases/latest/download/BeamSkin-Studio-Linux-Beta.zip">Download for Linux</a><span class="size" data-size="lin"></span>
+          <ol class="do">
+            <li>Extract the ZIP and open a terminal in the extracted folder.</li>
+            <li>Run the installer. It may ask for your password to install system packages.
+              <div class="cmd"><pre>chmod +x install_linux.sh beamskin_studio.sh
+./install_linux.sh</pre></div></li>
+            <li>It offers to start the app when it's done. Later, start it with:
+              <div class="cmd"><pre>./beamskin_studio.sh</pre></div></li>
+          </ol>
+        </div>
+        <div class="way">
+          <h3>If the installer fails</h3>
+          <p>You can set it up by hand in its own Python environment. This also gets around the "externally-managed-environment" error on newer systems.</p>
+          <ol class="do">
+            <li>Install the system libraries for your distribution.
+              <p class="mute" style="margin-top:14px">Ubuntu, Debian, Mint</p><div class="cmd" style="margin-top:4px"><pre>sudo apt install python3-venv libgl1 libegl1 libopengl0 libxcb-cursor0 libxkbcommon-x11-0 libnss3 libxkbfile1</pre></div>
+              <p class="mute" style="margin-top:14px">Fedora</p><div class="cmd" style="margin-top:4px"><pre>sudo dnf install mesa-libGL mesa-libEGL libglvnd-opengl xcb-util-cursor libxkbcommon-x11 nss libxkbfile</pre></div>
+              <p class="mute" style="margin-top:14px">Arch, Manjaro</p><div class="cmd" style="margin-top:4px"><pre>sudo pacman -S mesa libglvnd xcb-util-cursor libxkbcommon-x11 nss libxkbfile</pre></div></li>
+            <li>In the extracted folder, create the environment and start the app.
+              <div class="cmd"><pre>python3 -m venv .venv
+.venv/bin/pip install -r requirements.txt
+.venv/bin/python main.py</pre></div></li>
+          </ol>
+        </div>
+      </div>
+    </div>
+
+    <div class="sub" id="manual">
+      <h2>Set up Python yourself on Windows</h2>
+      <p class="lead">Only needed if <code>install.bat</code> doesn't work on your computer.</p>
+      <ol class="do" style="max-width:72ch">
+        <li>Install Python 3.11, 3.12 or 3.13 from <a href="https://www.python.org/downloads/">python.org</a> and tick <strong>Add Python to PATH</strong>. Versions 3.9 and 3.10 work too, but without the game-accurate 3D preview.</li>
+        <li>Open the extracted folder, type <code>cmd</code> in the address bar and press Enter.</li>
+        <li>Install the packages and start the app.
+          <div class="cmd"><pre>python -m pip install -r requirements.txt
+python main.py</pre></div></li>
+      </ol>
+    </div>
+  </section>
+</div>
+
+<!-- ═══════════ RELEASES ═══════════ -->
+<div class="view" id="releases">
+  <section class="wrap page">
+    <h1>Releases</h1>
+    <p class="lead">Every version since 0.6.3, newest first. The app also tells you when there's a new one.</p>
+    <div id="rels" style="margin-top:36px" aria-live="polite"><p class="wait">Loading releases from GitHub…</p></div>
+    <noscript><p class="wait">See all releases <a href="https://github.com/BeamSkin-Studio/BeamSkin-Studio-Beta/releases">for Windows</a> and <a href="https://github.com/BeamSkin-Studio/BeamSkin-Studio-Linux-Beta/releases">for Linux</a> on GitHub.</p></noscript>
+  </section>
+</div>
+
+<!-- ═══════════ HELP ═══════════ -->
+<div class="view" id="help">
+  <section class="wrap page">
+    <h1>Help</h1>
+    <p class="lead">Quick answers to the most common questions. The How To Use tab in the app goes deeper.</p>
+
+    <div class="qa">
+      <h2>Making skins</h2>
+      <div>
+        <details><summary>Which file types do I need?</summary><div class="ans"><p>A normal skin is one <strong>DDS</strong> file. A colorable skin is two <strong>PNG</strong> files: the base color map and the palette map. The file names don't matter, because the app renames them in the mod.</p></div></details>
+        <details><summary>What size should the texture be?</summary><div class="ans"><p>Use the same shape as the UV template, either twice as wide as high (most vehicles) or square, for example 4096 × 2048 or 4096 × 4096. Go to 8192 only if you need the detail. Save it with mipmaps, as BC7 if your editor has it, otherwise BC3 or BC1.</p></div></details>
+        <details><summary>Where do I find my skin in the game?</summary><div class="ans"><p>Spawn the vehicle, open its configuration, go to <strong>Parts</strong> and choose your skin in the <strong>Paint Design</strong> slot. If you added a configuration to the skin, it's also in the vehicle list.</p></div></details>
+        <details><summary>My skin doesn't show up</summary><div class="ans"><ol><li>Check that the mod is enabled in the Mod Manager.</li><li>Restart BeamNG.drive if it was running when you generated the mod.</li><li>Check that you spawned the same vehicle you made the skin for.</li><li>In the app's Settings, check that the mods folder is the one your game uses.</li></ol></div></details>
+        <details><summary>The skin is in the wrong place on the car</summary><div class="ans"><p>Compare your texture with the UV template of the same vehicle. Every vehicle has its own layout. If the texture is right, try <strong>Use Secondary UV</strong> under Optional extras in the skin form.</p></div></details>
+        <details><summary>Will other players see my skin in multiplayer?</summary><div class="ans"><p>Only if the server provides the mod too. A mod that's only in your own mods folder is only visible to you.</p></div></details>
+        <details><summary>Import from Mod finds nothing</summary><div class="ans"><p>The mod needs a <code>vehicles</code> folder with skin files in it, and not every vehicle mod has them. Try the extracted folder instead of the ZIP. If that doesn't help, choose the files yourself under <strong>Add by hand</strong>. A mod that only adds configurations has nothing to import: the 3D preview lists those by itself.</p></div></details>
+      </div>
+    </div>
+
+    <div class="qa">
+      <h2>Running the app</h2>
+      <div>
+        <details><summary>Windows or my antivirus shows a warning</summary><div class="ans"><p>SmartScreen, Defender and other antivirus programs sometimes flag apps built with Python. It's a false alarm. In SmartScreen, choose <strong>More info</strong> and then <strong>Run anyway</strong>. In your antivirus, add the app or its folder as an exception. Only download BeamSkin Studio from this site or its GitHub page.</p></div></details>
+        <details><summary>ModuleNotFoundError when it starts</summary><div class="ans"><p>The installation didn't finish. Run <code>install.bat</code> again (<code>./install_linux.sh</code> on Linux) and let it complete, then start the app with <code>Beamskin_studio.bat</code> or <code>./beamskin_studio.sh</code>. On Windows you can also switch to the .exe, which needs no installation.</p></div></details>
+        <details><summary>The 3D preview is slow, blank or doesn't open</summary><div class="ans"><p>Choose another <strong>3D Preview Renderer</strong> in Settings. If no model is found, check the BeamNG.drive installation folder there too.</p></div></details>
+        <details><summary>Linux: permission denied</summary><div class="ans"><p>Make the scripts executable, then run them again:</p><div class="cmd"><pre>chmod +x install_linux.sh beamskin_studio.sh</pre></div></div></details>
+        <details><summary>Linux: the window doesn't open</summary><div class="ans"><p>A system library is probably missing. The commands for your distribution are under <a href="#install" data-os-link="lin">If the installer fails</a> on the install page.</p></div></details>
+        <details><summary>Nothing helps</summary><div class="ans"><p>Download a fresh copy and install it in a new folder. Your projects, settings and added vehicles are in the app's data folder, which Settings shows. Before you delete the old app folder, make sure the data folder isn't inside it. Versions from before the data folder was added kept everything there.</p></div></details>
+      </div>
+    </div>
+
+    <div class="qa" id="report">
+      <h2>Report a problem</h2>
+      <div class="ans" style="padding:0">
+        <p>In the app, choose <strong>Report a problem</strong> in Settings or on the About page and write what you did and what went wrong. You get one file with everything needed to find the cause, already copied, so you can paste it into Discord or GitHub with Ctrl+V. Nothing is sent until you do.</p>
+        <p>If the problem is in your skin or mod, tick the box that adds the finished mod. Files over 10 MB can only be shared on our Discord server with Discord Nitro.</p>
+        <p>The app doesn't start at all? Tell us which version you downloaded, which system you use and what you see on the screen.</p>
+        <div class="cta" style="margin-top:20px">
+          <a class="btn go" href="https://discord.com/invite/mbr3YxZzrr"><svg class="ico" aria-hidden="true"><use href="#i-discord"/></svg>Ask on Discord</a>
+          <a class="btn" href="https://github.com/BeamSkin-Studio/BeamSkin-Studio-Beta/issues">Windows issues</a>
+          <a class="btn" href="https://github.com/BeamSkin-Studio/BeamSkin-Studio-Linux-Beta/issues">Linux issues</a>
+        </div>
+      </div>
+    </div>
+  </section>
+</div>
+</main>
+
+<div class="band">
+  <div class="wrap">
+    <div>
+      <h2>Show your skins and get help on Discord</h2>
+      <a class="btn" href="https://discord.com/invite/mbr3YxZzrr"><svg class="ico" aria-hidden="true"><use href="#i-discord"/></svg>Join the server</a>
+    </div>
+    <div class="people">
+      <a href="https://patreon.com/BURZT_YT"><svg class="ico" aria-hidden="true"><use href="#i-patreon"/></svg>Support on Patreon</a>
+      <a href="https://www.youtube.com/@BURZT_YT"><svg class="ico" aria-hidden="true"><use href="#i-youtube"/></svg>Videos on YouTube</a>
+      <a href="https://github.com/orgs/BeamSkin-Studio/repositories"><svg class="ico" aria-hidden="true"><use href="#i-github"/></svg>Code on GitHub</a>
+    </div>
   </div>
-  <div class="footer-credit">Made by <a href="https://linktr.ee/burzt_yt" target="_blank">@Burzt_YT</a></div>
+</div>
+
+<footer>
+  <div class="wrap">
+    <p>Made by <a href="https://linktr.ee/burzt_yt">@Burzt_YT</a>. Open source under the AGPL-3.0 license. BeamSkin Studio is a community project and isn't made by BeamNG.</p>
+    <nav aria-label="Footer"><a href="#install">Install</a><a href="#releases">Releases</a><a href="#help">Help</a><a href="https://linktr.ee/burzt_yt">Linktree</a></nav>
+  </div>
 </footer>
 
-<!-- LIGHTBOX -->
-<div class="lightbox" id="lightbox" onclick="closeLightbox()">
-  <button class="lightbox-close" onclick="closeLightbox()" aria-label="Close fullscreen"><i class="fas fa-xmark"></i></button>
-  <div class="lightbox-inner" onclick="event.stopPropagation()"><img id="lightboxImg" src="" alt="Screenshot fullscreen"></div>
-</div>
+<dialog class="zoom" id="zoom" aria-label="Screenshot"><button class="btn sm" type="button">Close</button><img alt=""></dialog>
 
 <script>
-const WIN_REPO='BeamSkin-Studio/BeamSkin-Studio-Beta';
-const LINUX_REPO='BeamSkin-Studio/BeamSkin-Studio-Linux-Beta';
-let winUrl=`https://github.com/${WIN_REPO}/releases/latest`;
-let linuxUrl=`https://github.com/${LINUX_REPO}/releases/latest`;
-let exeUrl=null;
+/* ── Things you may want to change ───────────────────────────── */
+const WIN = 'BeamSkin-Studio/BeamSkin-Studio-Beta';
+const LINUX = 'BeamSkin-Studio/BeamSkin-Studio-Linux-Beta';
 
-function findAsset(assets,ext){return assets.find(a=>a.name.toLowerCase().endsWith(ext));}
+// Vehicles: [picture in assets/cars, name, extra bodies]. The heading counts them by itself.
+const CARS = [
+  ['autobello', 'Autobello Piccolina'],
+  ['midtruck', 'Autobello Stambecco', 'Ambulance'],
+  ['bastion', 'Bruckell Bastion'],
+  ['legran', 'Bruckell Legran'],
+  ['moonhawk', 'Bruckell Moonhawk'],
+  ['nine', 'Bruckell Nine'],
+  ['burnside', 'Burnside Special'],
+  ['vivace-ardente', 'Cherrier Ardente'],
+  ['vivace', 'Cherrier FCV'],
+  ['percheron', 'Cherrier Percheron', 'Box'],
+  ['bolide', 'Civetta Bolide'],
+  ['scintilla', 'Civetta Scintilla'],
+  ['dryvan', 'Dry Van Trailer'],
+  ['etk800', 'ETK 800 Series'],
+  ['etki', 'ETK I Series'],
+  ['etkc', 'ETK K Series'],
+  ['eu_trailers', 'FPU Box Trailer', '2-Axle Drawbar'],
+  ['atv', 'FPU Wydra'],
+  ['barstow', 'Gavril Barstow'],
+  ['bluebuck', 'Gavril Bluebuck'],
+  ['pickup', 'Gavril D Series', 'Ambulance, Box'],
+  ['fullsize', 'Gavril Grand Marshal'],
+  ['van', 'Gavril H Series', 'Ambulance, Box'],
+  ['md_series', 'Gavril MD-Series', 'Ambulance, Armored, Box, Bus'],
+  ['roamer', 'Gavril Roamer'],
+  ['us_semi', 'Gavril T Series', 'Cargo box'],
+  ['utv', 'Hirochi Aurata'],
+  ['dumptruck', 'Hirochi HT-55'],
+  ['sbr', 'Hirochi SBR4'],
+  ['starlander', 'Hirochi Starlander'],
+  ['sunburst2', 'Hirochi Sunburst'],
+  ['wl40', 'Hirochi WL-40'],
+  ['bx', 'Ibishu BX-Series'],
+  ['covet', 'Ibishu Covet'],
+  ['hopper', 'Ibishu Hopper'],
+  ['miramar', 'Ibishu Miramar'],
+  ['pigeon', 'Ibishu Pigeon'],
+  ['wigeon', 'Ibishu Wigeon'],
+  ['midsize', 'Newer Ibishu Pessima'],
+  ['pessima', 'Older Ibishu Pessima'],
+  ['lansdale', 'Soliad Lansdale'],
+  ['wendover', 'Soliad Wendover'],
+  ['racetruck', 'SP Dunekicker'],
+  ['rockbouncer', 'SP Rockbasher'],
+  ['citybus', 'Wentward DT40L'],
+];
 
-async function initData(){
-  try{
-    const [wR,lR]=await Promise.all([
-      fetch(`https://api.github.com/repos/${WIN_REPO}/releases`).then(r=>r.json()),
-      fetch(`https://api.github.com/repos/${LINUX_REPO}/releases`).then(r=>r.json())
-    ]);
-    let wT=0,lT=0,wL=0,lL=0;
-    wR.forEach((r,i)=>r.assets.forEach(a=>{wT+=a.download_count;if(i===0)wL+=a.download_count;}));
-    lR.forEach((r,i)=>r.assets.forEach(a=>{lT+=a.download_count;if(i===0)lL+=a.download_count;}));
-    if(wR.length){
-      const ver=wR[0].tag_name;
-      document.getElementById('winVer').textContent=ver;
-      const zipAsset=findAsset(wR[0].assets,'.zip')||wR[0].assets[0];
-      const exeAsset=findAsset(wR[0].assets,'.exe');
-      if(zipAsset)winUrl=zipAsset.browser_download_url;
-      if(exeAsset){
-        exeUrl=exeAsset.browser_download_url;
-        const exeBtn=document.getElementById('exeBtn');
-        exeBtn.classList.remove('hidden');
-        document.getElementById('exeVer').textContent=ver;
-      }
-    }
-    if(lR.length){document.getElementById('linVer').textContent=lR[0].tag_name;if(lR[0].assets.length)linuxUrl=lR[0].assets[0].browser_download_url;}
-    document.getElementById('winCount').innerHTML=`<i class="fas fa-download" style="font-size:.6rem;"></i> ${wL.toLocaleString()} (latest)`;
-    document.getElementById('linCount').innerHTML=`<i class="fas fa-download" style="font-size:.6rem;"></i> ${lL.toLocaleString()} (latest)`;
-    document.getElementById('statTotal').textContent=(wT+lT).toLocaleString();
-    document.getElementById('statWin').textContent=wT.toLocaleString();
-    document.getElementById('statLin').textContent=lT.toLocaleString();
-    buildRelList(wR,'rlw',false);
-    buildRelList(lR,'rll',true);
-  }catch(e){console.error(e);['winVer','linVer'].forEach(id=>document.getElementById(id).textContent='Unavailable');}
+// Paint sets of the colorable demo: [picture assets/paint-<name>.webp, paint 1, paint 2, paint 3]
+const PAINTS = [
+  ['orange', '#f1efe9', '#ff6600', '#121214'],
+  ['blue',   '#e9eef2', '#0b4fd6', '#0c1430'],
+  ['green',  '#ecebdc', '#1f9a4a', '#10201a'],
+  ['red',    '#f2efe8', '#c4101c', '#c9a227'],
+  ['violet', '#ffd23d', '#4a1f8f', '#121214'],
+];
+/* ────────────────────────────────────────────────────────────── */
+
+const $ = (s, r = document) => r.querySelector(s);
+const $$ = (s, r = document) => [...r.querySelectorAll(s)];
+const el = (tag, props = {}, ...kids) => { const e = Object.assign(document.createElement(tag), props); e.append(...kids); return e; };
+const isLinux = /linux|x11/i.test(navigator.userAgent) && !/android/i.test(navigator.userAgent);
+
+/* pages: #install, #releases and #help are their own page, every other # is a place on the home page */
+const VIEWS = ['install', 'releases', 'help'];
+const TITLE = document.title;
+function route(first) {
+  const id = location.hash.slice(1), view = VIEWS.includes(id) ? id : 'home', before = $('.view.on').id;
+  $$('.view').forEach(v => v.classList.toggle('on', v.id === view));
+  $$('.bar nav a').forEach(a => a.dataset.view === view ? a.setAttribute('aria-current', 'page') : a.removeAttribute('aria-current'));
+  document.title = view === 'home' ? TITLE : $(`.bar nav a[data-view=${view}]`).textContent + ' · BeamSkin Studio';
+  const spot = view === 'home' && id && id !== 'home' && document.getElementById(id);
+  if (spot && spot.closest('.view')) spot.scrollIntoView({ behavior: before === view && !first ? 'smooth' : 'instant' });
+  else if (id && !(id === 'main')) scrollTo({ top: 0, behavior: 'instant' });
+  if (view === 'releases') loadReleases();
+}
+addEventListener('hashchange', () => route(false));
+// clicking the link of the page you are already on goes back to the top
+$$('a[href^="#"]').forEach(a => a.addEventListener('click', () => { if (a.hash === location.hash) route(false); }));
+
+/* tabs: click, arrow keys */
+function tabs(list, show) {
+  const all = $$('[role=tab]', list);
+  const pick = (t, focus) => { all.forEach(x => { x.setAttribute('aria-selected', x === t); x.tabIndex = x === t ? 0 : -1; }); if (focus) t.focus(); show(t); };
+  all.forEach((t, i) => {
+    t.addEventListener('click', () => pick(t));
+    t.addEventListener('keydown', e => { const d = { ArrowRight: 1, ArrowLeft: -1 }[e.key]; if (d) { e.preventDefault(); pick(all[(i + d + all.length) % all.length], true); } });
+  });
+  return pick;
 }
 
-function fmtDate(iso){return new Date(iso).toLocaleDateString('en-GB',{day:'numeric',month:'short',year:'numeric'});}
+/* the car you can turn: 48 pictures made with the app's preview */
+(() => {
+  const N = 48, stage = $('#stage'), canvas = $('canvas', stage), poster = $('img', stage), range = $('#turn input');
+  const frames = Array(N); let started = false, frame = 0;
+  // every 8th picture first, so turning works early and gets smoother while the rest arrives
+  const order = [8, 4, 2, 1].flatMap(s => [...Array(N / s).keys()].map(i => i * s)).filter((v, i, a) => a.indexOf(v) === i);
+  function start() {
+    if (started) return; started = true;
+    let next = 0;
+    const more = () => {
+      if (next >= N) return;
+      const i = order[next++], im = new Image();
+      im.onload = () => { frames[i] = im; if (stage.classList.contains('live')) draw(); more(); };
+      im.onerror = more;
+      im.src = `assets/turn/${String(i).padStart(2, '0')}.webp`;
+    };
+    for (let k = 0; k < 6; k++) more();
+  }
+  function nearest(i) {
+    for (let d = 0; d <= N / 2; d++) { const a = frames[(i + d) % N] || frames[(i - d + N) % N]; if (a) return a; }
+  }
+  function draw() {
+    const im = nearest(frame); if (!im) return;
+    const r = canvas.getBoundingClientRect(), dpr = Math.min(devicePixelRatio || 1, 2);
+    const w = Math.round(r.width * dpr), h = Math.round(r.height * dpr);
+    if (canvas.width !== w || canvas.height !== h) { canvas.width = w; canvas.height = h; }
+    // same crop as the first picture: object-fit cover with its object-position
+    const [px, py] = getComputedStyle(poster).objectPosition.split(' ').map(v => parseFloat(v) / 100);
+    const s = Math.max(w / im.width, h / im.height), iw = im.width * s, ih = im.height * s, c = canvas.getContext('2d');
+    c.imageSmoothingQuality = 'high';
+    c.drawImage(im, (w - iw) * px, (h - ih) * py, iw, ih);
+    stage.classList.add('live');
+  }
+  function to(i) { frame = ((Math.round(i) % N) + N) % N; range.value = frame; range.setAttribute('aria-valuetext', Math.round(frame * 360 / N) + '°'); start(); draw(); }
+  range.addEventListener('input', () => to(+range.value));
+  range.addEventListener('pointerdown', start); range.addEventListener('focus', start);
+  let from = null;
+  stage.addEventListener('pointerdown', e => { if (e.button) return; from = { x: e.clientX, f: frame }; start(); stage.setPointerCapture(e.pointerId); });
+  stage.addEventListener('pointermove', e => { if (from) to(from.f - (e.clientX - from.x) / Math.max(9, innerWidth / 90)); });
+  ['pointerup', 'pointercancel'].forEach(t => stage.addEventListener(t, () => { from = null; }));
+  addEventListener('resize', () => { if (stage.classList.contains('live')) draw(); });
+  // load ahead on computers, only on touch elsewhere
+  addEventListener('load', () => { if (!navigator.connection?.saveData && matchMedia('(min-width:761px)').matches) setTimeout(start, 800); });
+})();
 
-function buildRelList(rels,id,lin){
-  const c=document.getElementById(id);
-  if(!rels.length){c.innerHTML='<div class="rel-loading">No releases found.</div>';return;}
-  c.innerHTML='';
-  rels.forEach((r,i)=>{
-    const isL=i===0;
-    const dlC=r.assets.reduce((s,a)=>s+a.download_count,0);
-    const zipAsset=!lin?(findAsset(r.assets,'.zip')||r.assets[0]):null;
-    const exeAsset=!lin?findAsset(r.assets,'.exe'):null;
-    const firstAsset=lin&&r.assets.length?r.assets[0]:null;
-    const primaryUrl=lin?(firstAsset?firstAsset.browser_download_url:null):(zipAsset?zipAsset.browser_download_url:null);
-    const row=document.createElement('div');
-    row.className='release-row'+(lin?' lin-row':'')+(isL?' is-latest':'');
-    const badge=isL?`<span class="rel-latest-badge ${lin?'lin':''}"><i class="fas fa-circle-check"></i> LATEST</span>`:'';
-    const primaryBtn=primaryUrl?`<a href="${primaryUrl}" class="rel-dl-btn ${lin?'lin':''}"><i class="fas fa-download"></i> ${lin?'Download':'.zip'}</a>`:`<span class="rel-no-asset">No asset</span>`;
-    const exeBtn=(!lin&&exeAsset)?`<a href="${exeAsset.browser_download_url}" class="rel-dl-btn" style="background:var(--bg-3);box-shadow:inset 0 0 0 1px var(--accent-md);"><i class="fas fa-cube"></i> .exe</a>`:'';
-    row.innerHTML=`<div class="rel-tag">${r.tag_name}${badge}</div><div class="rel-date"><i class="fas fa-calendar-alt" style="margin-right:5px;opacity:.3;"></i>${fmtDate(r.published_at)}</div><div class="rel-dl ${lin?'lin':''}"><i class="fas fa-download"></i><span class="dl-n">${dlC.toLocaleString()}</span> downloads</div>${primaryBtn}${exeBtn}`;
-    c.appendChild(row);
+/* template / skin slider */
+document.querySelectorAll('.cmp').forEach(c => $('input', c).addEventListener('input', e => c.style.setProperty('--p', e.target.value + '%')));
+
+/* paint sets */
+(() => {
+  const img = $('#paint'), box = $('#sets');
+  PAINTS.forEach(([name, a, b, c], i) => {
+    const input = el('input', { type: 'radio', name: 'paint', value: name, checked: !i });
+    input.setAttribute('aria-label', name[0].toUpperCase() + name.slice(1));
+    const label = el('label', { title: name[0].toUpperCase() + name.slice(1) }, input);
+    label.style.background = `linear-gradient(113deg,${b} 0 46%,${a} 46% 74%,${c} 74%)`;
+    label.addEventListener('pointerenter', () => { new Image().src = `assets/paint-${name}.webp`; });
+    input.addEventListener('change', () => { img.src = `assets/paint-${name}.webp`; img.alt = `The same colorable skin with ${name} paint. The logo and number keep their own colors.`; });
+    box.append(label);
+  });
+})();
+
+/* vehicles */
+(() => {
+  const list = $('#cars'), q = $('#q'), found = $('#found');
+  $('#carcount').textContent = CARS.length;
+  const rows = CARS.map(([pic, name, bodies]) => {
+    const li = el('li', {}, el('img', { src: `assets/cars/${pic}.webp`, width: 300, height: 169, loading: 'lazy', alt: '' }), el('b', { textContent: name }));
+    if (bodies) li.append(el('small', { textContent: '+ ' + bodies }));
+    list.append(li);
+    return [li, `${name} ${bodies || ''} ${pic}`.toLowerCase()];
+  });
+  q.addEventListener('input', () => {
+    const words = q.value.toLowerCase().split(/\s+/).filter(Boolean); let n = 0;
+    rows.forEach(([li, text]) => { const hit = words.every(w => text.includes(w)); li.hidden = !hit; n += hit; });
+    list.classList.toggle('all', !!words.length || list.dataset.all === '1');
+    $('#more').hidden = !!words.length || list.dataset.all === '1';
+    found.textContent = !words.length ? '' : n ? `${n} ${n === 1 ? 'vehicle' : 'vehicles'}` : 'Not built in. If it comes from a mod, try Import from Mod in the app.';
+  });
+  $('#more').addEventListener('click', e => { list.dataset.all = '1'; list.classList.add('all'); e.target.hidden = true; });
+})();
+
+/* screenshots */
+tabs($('#tour'), t => {
+  const img = $('#shot img');
+  img.height = t.dataset.h; img.src = `assets/app-${t.dataset.img}.webp`; img.alt = t.dataset.alt;
+  $('#shottext').textContent = t.dataset.text;
+});
+$('#shot').addEventListener('click', () => { const z = $('#zoom'), i = $('#shot img'); $('img', z).src = i.src; $('img', z).alt = i.alt; z.showModal(); });
+$('#zoom').addEventListener('click', e => { if (e.target.tagName !== 'IMG') e.currentTarget.close(); });
+
+/* videos load from YouTube only when you press play */
+$$('.vid').forEach(b => b.addEventListener('click', () => {
+  const f = el('iframe', { src: `https://www.youtube-nocookie.com/embed/${b.dataset.yt}?autoplay=1`, allow: 'autoplay; encrypted-media; picture-in-picture; fullscreen', title: b.getAttribute('aria-label').replace('Play: ', '') });
+  const d = el('div', { className: 'vid' }, f); b.replaceWith(d);
+}));
+
+/* install page */
+const pickOS = tabs($('#os'), t => { $('#os-win').hidden = t.dataset.os !== 'win'; $('#os-lin').hidden = t.dataset.os !== 'lin'; $('#manual').hidden = t.dataset.os !== 'win'; });
+$$('[data-os-link]').forEach(a => a.addEventListener('click', () => pickOS($(`#os [data-os=${a.dataset.osLink}]`))));
+$$('.cmd').forEach(c => {
+  const b = el('button', { type: 'button', textContent: 'Copy' });
+  b.addEventListener('click', async () => {
+    try { await navigator.clipboard.writeText($('pre', c).textContent); b.textContent = 'Copied'; }
+    catch { getSelection().selectAllChildren($('pre', c)); b.textContent = 'Selected'; }
+    setTimeout(() => { b.textContent = 'Copy'; }, 1600);
+  });
+  c.append(b);
+});
+if (isLinux) {
+  pickOS($('#os [data-os=lin]'));
+  const g = $('#get'); g.href = `https://github.com/${LINUX}/releases/latest/download/BeamSkin-Studio-Linux-Beta.zip`;
+  $('span', g).textContent = 'Download for Linux'; $('use', g).setAttribute('href', '#i-linux');
+}
+
+/* GitHub: versions, sizes, downloads. Kept for 10 minutes, because GitHub limits how often a visitor may ask. */
+async function cached(key, get) {
+  try { const c = JSON.parse(sessionStorage.getItem(key)); if (c && Date.now() - c.t < 6e5) return c.d; } catch {}
+  const d = await get();
+  try { sessionStorage.setItem(key, JSON.stringify({ t: Date.now(), d })); } catch {}
+  return d;
+}
+const clean = tag => tag.replace(/^v\.?/i, '');
+const nice = v => v.replace(/\.?beta$/i, ' Beta');
+const mb = n => `${Math.max(1, Math.round(n / 1048576))} MB`;
+const repo = name => cached('rel:' + name, async () => {
+  const r = await fetch(`https://api.github.com/repos/${name}/releases?per_page=100`);
+  if (!r.ok) throw new Error('GitHub answered ' + r.status);
+  return (await r.json()).map(x => ({ tag: x.tag_name, date: x.published_at, url: x.html_url,
+    files: x.assets.map(a => ({ name: a.name, url: a.browser_download_url, size: a.size, n: a.download_count })) }));
+});
+const github = Promise.allSettled([repo(WIN), repo(LINUX)]).then(([w, l]) => ({ win: w.value || [], lin: l.value || [] }));
+const ext = (rel, e) => rel && rel.files.find(f => f.name.toLowerCase().endsWith(e));
+
+github.then(({ win, lin }) => {
+  const mine = isLinux ? lin[0] : win[0];
+  const exe = ext(win[0], '.exe'), zip = ext(win[0], '.zip'), lz = lin[0] && lin[0].files[0];
+  for (const [k, f] of [['exe', exe], ['zip', zip], ['lin', lz]]) if (f) $(`[data-size=${k}]`).textContent = `${mb(f.size)}, version ${nice(clean((k === 'lin' ? lin : win)[0].tag))}`;
+  if (win[0] && !exe) { $('#way-exe').hidden = true; if (!isLinux && zip) $('#get').href = zip.url; }
+  if (mine) $('#ver').textContent = `Version ${nice(clean(mine.tag))}. Free and open source`;
+  /* downloads of the version shown, Windows and Linux together */
+  const same = mine ? [...win, ...lin].filter(r => clean(r.tag).toLowerCase() === clean(mine.tag).toLowerCase()) : [];
+  const count = same.reduce((s, r) => s + r.files.reduce((a, f) => a + f.n, 0), 0);
+  $('#count').textContent = count ? `. ${count.toLocaleString('en')} ${count === 1 ? 'download' : 'downloads'} of this version.` : '.';
+});
+
+/* release notes come from core/changelog.py, the same list the app shows */
+function parseNotes(py) {
+  const out = new Map(), from = py.indexOf('CHANGELOGS = [');
+  if (from < 0) return out;
+  for (const block of py.slice(from).split(/\{\s*(?="version")/).slice(1)) {
+    const v = (block.match(/"version":\s*"([^"]+)"/) || [])[1]; if (!v) continue;
+    const list = [], re = /\b(title|subtitle|item|note|separator)\(\s*(?:("(?:[^"\\]|\\.)*"))?\s*\)/g; let m;
+    while ((m = re.exec(block))) { let text = ''; if (m[2]) { try { text = JSON.parse(m[2]); } catch { text = m[2].slice(1, -1); } } list.push([m[1], text]); }
+    out.set(v, { date: (block.match(/"date":\s*"([^"]+)"/) || [])[1], list });
+  }
+  return out;
+}
+function inline(node, text) { text.split(/`([^`]+)`/).forEach((t, i) => t && node.append(i % 2 ? el('code', { textContent: t }) : t)); return node; }
+function renderNotes(list) {
+  const box = el('div', { className: 'notes' }); let ul = null;
+  for (const [type, raw] of list) {
+    const text = raw.replace(/^[\p{Extended_Pictographic}\u{FE0F}\u{200D}\s]+/u, '').replace(/[:\s]+$/, m => type === 'title' || type === 'subtitle' ? '' : m);
+    if (type !== 'item') ul = null;
+    if (type === 'title') box.append(el('h3', { textContent: text }));
+    else if (type === 'subtitle') box.append(el('h4', { textContent: text }));
+    else if (type === 'note') box.append(inline(el('p'), text));
+    else if (type === 'item') {
+      if (!ul) { ul = el('ul'); box.append(ul); }
+      raw.split('\n').map(s => s.replace(/^\s*[•-]\s*/, '').trim()).filter(Boolean).forEach(s => ul.append(inline(el('li'), s)));
+    }
+  }
+  return box;
+}
+let loaded = false;
+async function loadReleases() {
+  if (loaded) return; loaded = true;
+  const box = $('#rels');
+  const [{ win, lin }, notes] = await Promise.all([github, cached('notes', async () => {
+    const r = await fetch(`https://raw.githubusercontent.com/${WIN}/main/core/changelog.py`); if (!r.ok) throw 0; return r.text();
+  }).then(parseNotes).catch(() => new Map())]);
+  const all = new Map(), row = v => all.get(v) || all.set(v, { v }).get(v);
+  win.forEach(r => { row(clean(r.tag)).win = r; });
+  lin.forEach(r => { row(clean(r.tag)).lin = r; });
+  if (!all.size) notes.forEach((n, v) => { row(v); });
+  const key = v => v.split('.').slice(0, 3).map(n => { const [, a = 0] = n.match(/(\d+)/) || []; return +a; });
+  const time = r => Date.parse((r.win || r.lin || {}).date) || 0;
+  const rows = [...all.values()].sort((a, b) => time(b) - time(a) || key(b.v).reduce((s, n, i) => s || n - key(a.v)[i], 0));
+  box.replaceChildren();
+  const gh = (name, text) => el('a', { href: `https://github.com/${name}/releases`, textContent: text });
+  if (!win.length) box.append(el('p', { className: 'wait' }, 'GitHub isn\u2019t answering right now, so the download buttons are missing. You can find every version on GitHub, for ', gh(WIN, 'Windows'), ' and for ', gh(LINUX, 'Linux'), '.'));
+  rows.forEach((r, i) => {
+    const any = r.win || r.lin, n = notes.get(r.v), files = [];
+    if (r.win) r.win.files.forEach(f => files.push([f, f.name.split('.').pop(), i === 0 && /exe$/i.test(f.name)]));
+    if (r.lin && r.lin.files[0]) files.push([r.lin.files[0], 'Linux', false]);
+    const count = files.reduce((s, [f]) => s + f.n, 0);
+    const day = any ? any.date : n && n.date && n.date.split('-').reverse().join('-');
+    const when = day ? new Date(day).toLocaleDateString('en-GB', { day: 'numeric', month: 'long', year: 'numeric' }) : '';
+    const head = el('header', {}, el('h2', { textContent: nice(r.v) }), el('span', { className: 'when', textContent: when + (count ? `, ${count.toLocaleString('en')} downloads` : '') }));
+    files.forEach(([f, label, main]) => { const a = el('a', { className: 'btn sm' + (main ? ' go' : ''), href: f.url, textContent: label === 'Linux' ? 'Linux' : '.' + label, title: `${f.name}, ${mb(f.size)}` }); a.setAttribute('aria-label', `Download ${nice(r.v)} ${label === 'Linux' ? 'for Linux' : 'for Windows, .' + label}`); head.append(a); });
+    const art = el('article', { className: 'rel' + (i ? '' : ' new') }, head);
+    if (n && n.list.length) art.append(el('details', { open: !i }, el('summary', { textContent: 'Release notes' }), renderNotes(n.list)));
+    box.append(art);
   });
 }
 
-async function fetchChangelog(){
-  try{
-    const res=await fetch('https://raw.githubusercontent.com/BeamSkin-Studio/BeamSkin-Studio-Beta/main/core/changelog.py');
-    if(!res.ok)throw new Error('fetch');
-    const text=await res.text();
-    const ls=text.indexOf('CHANGELOGS = [');
-    if(ls===-1)throw new Error('no list');
-    const cont=text.slice(ls);
-    let d=0,s=-1,e=-1;
-    for(let i=0;i<cont.length;i++){if(cont[i]==='{'){if(d===0)s=i;d++;}else if(cont[i]==='}'){d--;if(d===0){e=i;break;}}}
-    if(s===-1||e===-1)throw new Error('parse');
-    const blk=cont.slice(s,e+1);
-    const ver=(blk.match(/"version":\s*"([^"]+)"/))||[];
-    const dat=(blk.match(/"date":\s*"([^"]+)"/))||[];
-    document.getElementById('clVer').textContent=`v${ver[1]||'?'}`;
-    document.getElementById('clDate').textContent=dat[1]||'';
-    const entries=[];
-    const re=/(title|subtitle|item|note|separator)\((?:"((?:[^"\\]|\\.)*)")?\)/g;
-    let m;
-    while((m=re.exec(blk))!==null)entries.push({type:m[1],text:m[2]||''});
-    const body=document.getElementById('clBody');
-    body.innerHTML='';
-    const safe=t=>t.replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/\\n/g,'<br>');
-    for(const en of entries){
-      if(en.type==='separator'){const hr=document.createElement('hr');hr.className='cl-sep';body.appendChild(hr);continue;}
-      const div=document.createElement('div');
-      if(en.type==='title'){div.className='cl-title-el';div.innerHTML=safe(en.text);}
-      else if(en.type==='subtitle'){div.className='cl-sub';div.innerHTML=safe(en.text);}
-      else if(en.type==='item'){div.className='cl-item-el';div.innerHTML=safe(en.text);}
-      else if(en.type==='note'){div.className='cl-note-el';div.innerHTML='💡 '+safe(en.text);}
-      body.appendChild(div);
-    }
-  }catch(e){console.error(e);document.getElementById('clBody').innerHTML='<div class="cl-loading">Could not load changelog.</div>';document.getElementById('clVer').textContent='';}
-}
-
-function openLightbox(){const img=document.getElementById('vImg');if(!img.src||img.style.display==='none')return;document.getElementById('lightboxImg').src=img.src;document.getElementById('lightbox').classList.add('open');document.body.style.overflow='hidden';}
-function closeLightbox(){document.getElementById('lightbox').classList.remove('open');document.body.style.overflow='';}
-document.addEventListener('keydown',function(e){if(e.key==='Escape')closeLightbox();});
-
-function clearG(){document.querySelectorAll('.g-card').forEach(c=>c.classList.remove('active'));}
-function showVideo(id,card){document.getElementById('vVideo').src=`https://www.youtube.com/embed/${id}`;document.getElementById('vVideo').style.display='block';document.getElementById('vImg').style.display='none';document.getElementById('zoomHint').style.display='none';clearG();if(card)card.classList.add('active');}
-function showImage(src,card){document.getElementById('vImg').src=src;document.getElementById('vVideo').style.display='none';document.getElementById('vImg').style.display='block';clearG();if(card)card.classList.add('active');}
-
-const TABS=['home','features','install','releases','changelog'];
-function switchTab(name,btn,isMobile){
-  document.querySelectorAll('.tab-panel').forEach(p=>p.classList.remove('active'));
-  document.getElementById('panel-'+name).classList.add('active');
-  const idx=TABS.indexOf(name);
-  if(!isMobile){document.querySelectorAll('.nav-tab').forEach((t,i)=>t.classList.toggle('active',i===idx));document.querySelectorAll('.mobile-tab').forEach((t,i)=>t.classList.toggle('active',i===idx));}
-  else{document.querySelectorAll('.mobile-tab').forEach(t=>t.classList.remove('active'));if(btn)btn.classList.add('active');document.querySelectorAll('.nav-tab').forEach((t,i)=>t.classList.toggle('active',i===idx));}
-}
-function switchSub(name,btn){document.querySelectorAll('.sub-tab').forEach(t=>t.classList.remove('active'));document.querySelectorAll('.sub-panel').forEach(p=>p.classList.remove('active'));btn.classList.add('active');document.getElementById('sub-'+name).classList.add('active');}
-function switchInstOS(os){document.querySelectorAll('#sub-inst .os-sect').forEach(s=>s.classList.remove('active'));document.getElementById('inst-'+os).classList.add('active');document.getElementById('instW').className='os-btn'+(os==='windows'?' win-on':'');document.getElementById('instL').className='os-btn'+(os==='linux'?' lin-on':'');}
-function switchRelOS(os){document.querySelectorAll('#panel-releases .os-sect').forEach(s=>s.classList.remove('active'));document.getElementById('rel-'+os).classList.add('active');document.getElementById('relW').className='os-btn'+(os==='windows'?' win-on':'');document.getElementById('relL').className='os-btn'+(os==='linux'?' lin-on':'');}
-function toggleT(item){item.classList.toggle('open');}
-
-document.getElementById('winBtn').onclick=()=>window.location.href=winUrl;
-document.getElementById('exeBtn').onclick=()=>{if(exeUrl)window.location.href=exeUrl;};
-document.getElementById('linBtn').onclick=()=>window.location.href=linuxUrl;
-
-initData();
-fetchChangelog();
+route(true);
 </script>
-
 </body>
 </html>

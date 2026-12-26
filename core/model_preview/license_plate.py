@@ -3,25 +3,19 @@ from __future__ import annotations
 import posixpath
 
 from core.model_preview import bng_material as bm
+from core.model_preview.mip_cache import picture
 
 DESIGN_DIR = "vehicles/common/licenseplates/default"
 DEFAULT_TEXT = "BEAMNG"
 DEFAULT_FORMAT = "30-15"
 
 
-def _qimage(data: bytes):
-    from PySide6.QtGui import QImage
-    image = QImage()
-    image.loadFromData(data)
-    return None if image.isNull() else image
-
-
 def _read_image(vfs, vpath: str):
     for candidate in (vpath, posixpath.splitext(vpath)[0] + ".png", posixpath.splitext(vpath)[0] + ".dds"):
         try:
             if vfs.exists(candidate):
-                image = _qimage(vfs.read(candidate))
-                if image is not None:
+                image = picture(vfs.read(candidate))
+                if not image.isNull():
                     return image
         except Exception:
             continue

@@ -1,22 +1,32 @@
 from __future__ import annotations
 
+import functools
 import math
 import platform
 import struct
 import sys
 import threading
+import time
 import traceback
+import weakref
+from collections import OrderedDict
+from dataclasses import replace
 
 import numpy as np
-from PySide6.QtCore import QPoint, Qt, QTimer, Signal
+from PySide6.QtCore import QObject, QPoint, Qt, QTimer, Signal
 from PySide6.QtGui import QColor, QImage, QPainter
 from PySide6.QtWidgets import QSizePolicy, QWidget
 
 from core.model_preview import bng_material as bngm
+from core.model_preview import dae_text
 from core.model_preview import environment as envmod
+from core.model_preview import limits
 from core.model_preview import mip_cache
+from core.model_preview.block_texture import BlockTexture, LoneBlocks, ValueMap, as_drawn
+from core.model_preview.configs import exposure_compensation
 from core.model_preview.dae_geometry import PreviewModel
 from core.model_preview.skin_template import SKIN_VPATH, VARIANT_VPATH, placeholder_of
+from gui.components import wgpu_compiler, wgpu_decode, wgpu_mips, wgpu_numbers, wgpu_raw, wgpu_uploads
 from gui.components import wgpu_shaders as S
 from gui.components.viewport_common import (
     DEFAULT_PITCH, DEFAULT_YAW, TEX_CAP_FULL, TEX_CAP_NORMAL,
@@ -31,14 +41,18 @@ _FRAME_QFORMAT = (QImage.Format_ARGB32_Premultiplied if sys.byteorder == "little
 _DEPTH_FORMAT = "depth24plus"
 _VERTEX_STRIDE = 48
 _FRAME_SIZE = 288
+_FRAME_EXPOSURE = 280
 _FRAME_STRIDE = 512
 _MAX_LIGHTS = 64
 _LIGHT_HEAD = 5
-_LIGHT_STRIDE = 8
+_LIGHT_STRIDE = 10
 _LIGHT_BUF_SIZE = (_LIGHT_HEAD + _MAX_LIGHTS * _LIGHT_STRIDE) * 16
 _SHADOW_FORMAT = "depth32float"
 _SHADOW_SIZE = 1024
 _MAX_SHADOWS = 24
+_MASK_FORMAT = "rgba8unorm-srgb"
+_ROOM_LIGHT_BAKED = 0.070
+_ROOM_LIGHT_FLAT = 0.42
 _CAPTURE_SIZE = 256
 _CAPTURE_MIPS = 9
 _CUBE_FACES = (
@@ -51,13 +65,13 @@ _CUBE_FACES = (
 )
 _LAYER_SIZE = 176
 _MAT_SIZE = 48 + 4 * _LAYER_SIZE + 7 * 16
+_MAX_SLOTS = 24
 _FOV = 44.0
 _STILL_MAX_PIXELS = 3840 * 2160
 
-_EXPOSURE_TARGET = 0.30
-_EXPOSURE_LOW = 0.40
-_EXPOSURE_HIGH = 0.95
+_EXPOSURE_TARGET = 0.70
 _EXPOSURE_RANGE = (2.0 ** -14, 2.0 ** 10)
+_FIXED_EXPOSURE = {envmod.SHOWROOM: 2.0 ** -8.3 / bngm.NITS_TO_SCENE}
 
 _BACKEND_LABEL = {"D3D12": "Direct3D 12", "Vulkan": "Vulkan", "Metal": "Metal",
                   "OpenGL": "OpenGL (wgpu)", "D3D11": "Direct3D 11"}
@@ -107,7 +121,36 @@ def _info(adapter) -> dict:
         return {}
 
 
-def _pick_adapter(wgpu, backend: str | None):
+def _own_system() -> str:
+    ranks = _BACKEND_RANK.get(platform.system(), {})
+    return min(ranks, key=ranks.get, default="")
+
+
+def _pick_adapter(wgpu, backend: str | None, compiler: str = ""):
+    system_rank = _BACKEND_RANK.get(platform.system(), {})
+
+    def rank(a):
+        i = _info(a)
+        return (_TYPE_RANK.get(str(i.get("adapter_type", "Unknown")), 3),
+                system_rank.get(str(i.get("backend_type", "")), 2))
+
+    if compiler:
+        best = min(wgpu_raw.adapters("D3D12", compiler), key=rank, default=None)
+        if best is None or _info(best).get("adapter_type") == "CPU":
+            raise WgpuUnavailable("no graphics card with the newer shader compiler")
+        return best
+    system = backend or _own_system()
+    if system_rank.get(system, 3) < 3:
+        try:
+            best = min(wgpu_raw.adapters(system), key=rank, default=None)
+            if best is not None and (backend or _info(best).get("adapter_type") != "CPU"):
+                return best
+        except Exception as e:
+            print(f"[DEBUG] wgpu: starting all graphics systems ({type(e).__name__}: {e})")
+        try:
+            wgpu_raw.all_systems()
+        except Exception:
+            pass
     try:
         adapters = list(wgpu.gpu.enumerate_adapters_sync())
     except Exception as e:
@@ -119,7 +162,6 @@ def _pick_adapter(wgpu, backend: str | None):
             os.environ.setdefault("WGPU_BACKEND_TYPE", backend)
         return wgpu.gpu.request_adapter_sync(power_preference="high-performance")
 
-    system_rank = _BACKEND_RANK.get(platform.system(), {})
     pool = adapters
     if backend:
         pool = [a for a in adapters if str(_info(a).get("backend_type", "")).lower() == backend.lower()]
@@ -129,12 +171,6 @@ def _pick_adapter(wgpu, backend: str | None):
                 f"No {_BACKEND_LABEL.get(backend, backend)} graphics adapter found "
                 f"(available: {', '.join(found) or 'none'})."
             )
-
-    def rank(a):
-        i = _info(a)
-        return (_TYPE_RANK.get(str(i.get("adapter_type", "Unknown")), 3),
-                system_rank.get(str(i.get("backend_type", "")), 2))
-
     return sorted(pool, key=rank)[0]
 
 
@@ -151,73 +187,59 @@ def _limit(limits, name: str, default):
     return default
 
 
+class _Once:
+
+    def __init__(self, make):
+        self._make, self._value, self._lock = make, None, threading.Lock()
+
+    def get(self):
+        if self._value is None:
+            with self._lock:
+                if self._value is None:
+                    self._value = self._make()
+        return self._value
+
+
+class _Later:
+
+    def __init__(self, make, name: str):
+        self._make, self._value, self._error = make, None, None
+        self._thread = threading.Thread(target=self._run, name=name, daemon=True)
+        self._thread.start()
+
+    def _run(self):
+        try:
+            self._value = self._make()
+        except Exception as e:
+            self._error = e
+
+    def get(self):
+        self._thread.join()
+        if self._error is not None:
+            raise self._error
+        return self._value
+
+
 class _Pipes:
-    pass
+    @property
+    def catcher(self):
+        return self.mesh.catcher.get()
+
+    def __getattr__(self, name: str):
+        if name.startswith("plain_"):
+            return self.plain.get()[name]
+        raise AttributeError(name)
 
 
-class _Gpu:
-    def __init__(self, backend: str | None):
-        import wgpu
-        self.wgpu = wgpu
-        self.adapter = _pick_adapter(wgpu, backend)
-        try:
-            features = set(self.adapter.features)
-        except Exception:
-            features = set()
-        self.has_bc = "texture-compression-bc" in features
-        self.device = self._request_device()
-        info = _info(self.adapter)
-        self.backend_type = str(info.get("backend_type", backend or "?"))
-        self.device_name = str(info.get("device") or info.get("description") or "unknown GPU")
-        self.is_software = str(info.get("adapter_type", "")) == "CPU"
-        limits = self.device.limits
-        self.max_texture = int(_limit(limits, "max_texture_dimension_2d", 8192))
-        self.max_buffer = int(_limit(limits, "max_buffer_size", 256 * 1024 * 1024))
-        sampled = int(_limit(limits, "max_sampled_textures_per_shader_stage", 16))
-        self.slots = max(6, min(24, sampled - 1))
-        print(f"[DEBUG] wgpu: max texture {self.max_texture}px, max buffer {self.max_buffer // (1024 * 1024)} MB, "
-              f"{self.slots} material texture slots, BC textures {'yes' if self.has_bc else 'no'}")
-        self.description = f"{_BACKEND_LABEL.get(self.backend_type, self.backend_type)} (wgpu) - {self.device_name}"
-        self._pipes = None
+class _MeshBase:
 
-    def _request_device(self):
-        try:
-            adapter_limits = self.adapter.limits
-        except Exception:
-            adapter_limits = {}
-        wanted = {}
-        for name in ("max_texture_dimension_2d", "max_buffer_size"):
-            value = _limit(adapter_limits, name, 0)
-            if value:
-                wanted[name] = int(value)
-        sampled = int(_limit(adapter_limits, "max_sampled_textures_per_shader_stage", 16) or 16)
-        wanted["max_sampled_textures_per_shader_stage"] = max(16, min(32, sampled))
-        features = ["texture-compression-bc"] if self.has_bc else []
-        for style in (lambda k: k, lambda k: k.replace("_", "-")):
-            try:
-                return self.adapter.request_device_sync(
-                    required_features=features,
-                    required_limits={style(k): v for k, v in wanted.items()})
-            except Exception as e:
-                print(f"[DEBUG] wgpu: request_device with raised limits failed ({type(e).__name__}: {e})")
-        self.has_bc = False
-        return self.adapter.request_device_sync()
-
-    def pipes(self) -> _Pipes:
-        if self._pipes is not None:
-            return self._pipes
-        with _GPU_LOCK:
-            if self._pipes is None:
-                self._pipes = self._build_pipes()
-        return self._pipes
-
-    def _build_pipes(self) -> _Pipes:
-        wgpu, dev = self.wgpu, self.device
+    def __init__(self, gpu: "_Gpu", arrays: bool):
+        wgpu, dev = gpu.wgpu, gpu.device
         V = wgpu.ShaderStage.VERTEX
         F = wgpu.ShaderStage.FRAGMENT
-        C = wgpu.ShaderStage.COMPUTE
-        p = _Pipes()
-        p.bgl_frame = dev.create_bind_group_layout(entries=[
+        self.dev, self.arrays = dev, arrays
+        self.slots = _MAX_SLOTS if arrays else gpu.separate_slots
+        self.bgl_frame = dev.create_bind_group_layout(entries=[
             {"binding": 0, "visibility": V | F, "buffer": {"type": "uniform"}},
             {"binding": 1, "visibility": F, "texture": {"sample_type": "float", "view_dimension": "cube"}},
             {"binding": 2, "visibility": F, "sampler": {"type": "filtering"}},
@@ -225,19 +247,23 @@ class _Gpu:
             {"binding": 4, "visibility": F, "buffer": {"type": "read-only-storage"}},
             {"binding": 5, "visibility": F, "texture": {"sample_type": "depth", "view_dimension": "2d-array"}},
             {"binding": 6, "visibility": F, "sampler": {"type": "comparison"}},
+            {"binding": 7, "visibility": F, "texture": {"sample_type": "float", "view_dimension": "2d-array"}},
         ])
-        mat_entries = [
+        entries = [
             {"binding": 0, "visibility": V | F, "buffer": {"type": "uniform"}},
             {"binding": 1, "visibility": F, "sampler": {"type": "filtering"}},
+            {"binding": 2, "visibility": F, "buffer": {"type": "read-only-storage"}},
         ]
-        for i in range(self.slots):
-            mat_entries.append({"binding": 2 + i, "visibility": F,
-                                "texture": {"sample_type": "float", "view_dimension": "2d"}})
-        p.bgl_mat = dev.create_bind_group_layout(entries=mat_entries)
-        module = dev.create_shader_module(code=S.mesh_wgsl(self.slots))
-        mesh_layout = dev.create_pipeline_layout(bind_group_layouts=[p.bgl_frame, p.bgl_mat])
-        vertex = {
-            "module": module, "entry_point": "vs_main",
+        if not arrays:
+            entries += [{"binding": S.FIRST_MAP + i, "visibility": F,
+                         "texture": {"sample_type": "float", "view_dimension": "2d"}} for i in range(self.slots)]
+        self.bgl_mat = dev.create_bind_group_layout(entries=entries)
+        self.bgl_maps = wgpu_raw.array_layout(dev, self.slots, F) if arrays else None
+        self.module = gpu.module(S.mesh_wgsl(self.slots, arrays))
+        self.layout = dev.create_pipeline_layout(
+            bind_group_layouts=[self.bgl_frame, self.bgl_mat] + ([self.bgl_maps] if arrays else []))
+        self.vertex = {
+            "module": self.module, "entry_point": "vs_main",
             "buffers": [{
                 "array_stride": _VERTEX_STRIDE, "step_mode": "vertex",
                 "attributes": [
@@ -252,30 +278,543 @@ class _Gpu:
                 "attributes": [{"format": "unorm8x4", "offset": 0, "shader_location": 5}],
             }],
         }
-        primitive = {"topology": "triangle-list", "cull_mode": "none", "front_face": "ccw"}
-        alpha_blend = {"src_factor": "one", "dst_factor": "one-minus-src-alpha", "operation": "add"}
-        blends = {
-            "": {"color": {"src_factor": "src-alpha", "dst_factor": "one-minus-src-alpha", "operation": "add"},
-                 "alpha": alpha_blend},
-            "_premul": {"color": {"src_factor": "one", "dst_factor": "one-minus-src-alpha", "operation": "add"},
-                        "alpha": alpha_blend},
-            "_add": {"color": {"src_factor": "src-alpha", "dst_factor": "one", "operation": "add"},
-                     "alpha": {"src_factor": "zero", "dst_factor": "one", "operation": "add"}},
+        self.catcher = _Once(lambda: self.pipeline(entry="fs_catcher"))
+
+    def pipeline(self, blended: bool = False, decal: bool = False, samples: int = _SAMPLES, front: str = "ccw",
+                 op: str = "", entry: str = "fs_layers"):
+        target = {"format": _HDR_FORMAT}
+        if blended:
+            target["blend"] = _BLENDS[op]
+        depth = {"format": _DEPTH_FORMAT, "depth_write_enabled": not blended, "depth_compare": "less-equal"}
+        if decal:
+            depth.update({"depth_bias": -2, "depth_bias_slope_scale": -1.0, "depth_bias_clamp": 0.0})
+        return self.dev.create_render_pipeline(
+            layout=self.layout, vertex=self.vertex,
+            primitive={"topology": "triangle-list", "cull_mode": "none", "front_face": front},
+            depth_stencil=depth, multisample={"count": samples},
+            fragment={"module": self.module, "entry_point": entry, "targets": [target]},
+        )
+
+
+_ALPHA_BLEND = {"src_factor": "one", "dst_factor": "one-minus-src-alpha", "operation": "add"}
+_BLENDS = {
+    "": {"color": {"src_factor": "src-alpha", "dst_factor": "one-minus-src-alpha", "operation": "add"},
+         "alpha": _ALPHA_BLEND},
+    "_premul": {"color": {"src_factor": "one", "dst_factor": "one-minus-src-alpha", "operation": "add"},
+                "alpha": _ALPHA_BLEND},
+    "_add": {"color": {"src_factor": "src-alpha", "dst_factor": "one", "operation": "add"},
+             "alpha": {"src_factor": "zero", "dst_factor": "one", "operation": "add"}},
+}
+
+
+def _face_view(texture, face: int, mip: int):
+    return texture.create_view(dimension="2d", base_mip_level=mip, mip_level_count=1,
+                               base_array_layer=face, array_layer_count=1)
+
+
+class _Stage:
+
+    def __init__(self, gpu: "_Gpu"):
+        wgpu, dev = gpu.wgpu, gpu.device
+        use, tex = wgpu.BufferUsage, wgpu.TextureUsage
+        self.gpu = gpu
+        self.sampler = dev.create_sampler(
+            address_mode_u="repeat", address_mode_v="repeat",
+            mag_filter="linear", min_filter="linear", mipmap_filter="linear",
+            max_anisotropy=8,
+        )
+        self.shadow_sampler = dev.create_sampler(
+            address_mode_u="clamp-to-edge", address_mode_v="clamp-to-edge",
+            mag_filter="linear", min_filter="linear", compare="less-equal",
+        )
+        self.env_sampler = dev.create_sampler(
+            address_mode_u="clamp-to-edge", address_mode_v="clamp-to-edge", address_mode_w="clamp-to-edge",
+            mag_filter="linear", min_filter="linear", mipmap_filter="linear",
+        )
+        self.frame_ubo = dev.create_buffer(size=_FRAME_SIZE, usage=use.UNIFORM | use.COPY_DST)
+        self.room_ubo = dev.create_buffer(size=_FRAME_SIZE, usage=use.UNIFORM | use.COPY_DST)
+        self.ex_buf = dev.create_buffer(size=16, usage=use.STORAGE | use.COPY_DST | use.COPY_SRC)
+        self.still_ex_buf = dev.create_buffer(size=16, usage=use.STORAGE | use.COPY_DST | use.COPY_SRC)
+        self.ex_ubo = dev.create_buffer(size=48, usage=use.UNIFORM | use.COPY_DST)
+        self.light_buf = dev.create_buffer(size=_LIGHT_BUF_SIZE, usage=use.STORAGE | use.COPY_DST)
+        self.sh_buf = dev.create_buffer(size=9 * 16, usage=use.STORAGE | use.COPY_DST)
+        shadows = dev.create_texture(
+            size=(_SHADOW_SIZE, _SHADOW_SIZE, _MAX_SHADOWS), format=_SHADOW_FORMAT, dimension="2d",
+            usage=tex.RENDER_ATTACHMENT | tex.TEXTURE_BINDING)
+        self.shadow_view = shadows.create_view(dimension="2d-array")
+        self.shadow_views = [shadows.create_view(dimension="2d", base_array_layer=i, array_layer_count=1)
+                             for i in range(_MAX_SHADOWS)]
+        self.masks = dev.create_texture(
+            size=(envmod.MASK_SIZE, envmod.MASK_SIZE, envmod.MAX_MASKS), format=_MASK_FORMAT, dimension="2d",
+            usage=tex.TEXTURE_BINDING | tex.COPY_DST)
+        self.masks_view = self.masks.create_view(dimension="2d-array")
+        self.shadow_ubo = dev.create_buffer(size=256 * _MAX_SHADOWS, usage=use.UNIFORM | use.COPY_DST)
+        self.shadow_bgs = [dev.create_bind_group(layout=gpu.layouts.get()["bgl_shadow"], entries=[
+            {"binding": 0, "resource": {"buffer": self.shadow_ubo, "offset": 256 * i, "size": 64}}])
+            for i in range(_MAX_SHADOWS)]
+        self.capture = _Once(self._make_capture)
+
+    def _make_capture(self) -> dict:
+        wgpu, dev = self.gpu.wgpu, self.gpu.device
+        use, tex = wgpu.BufferUsage, wgpu.TextureUsage
+        layouts = self.gpu.layouts.get()
+        c = {}
+        c["depth"] = dev.create_texture(size=(_CAPTURE_SIZE, _CAPTURE_SIZE, 1), format=_DEPTH_FORMAT,
+                                        usage=tex.RENDER_ATTACHMENT)
+        c["depth_view"] = c["depth"].create_view()
+        black = dev.create_texture(size=(1, 1, 6), format=_HDR_FORMAT, dimension="2d",
+                                   usage=tex.TEXTURE_BINDING | tex.COPY_DST)
+        for face in range(6):
+            dev.queue.write_texture({"texture": black, "mip_level": 0, "origin": (0, 0, face)},
+                                    bytes(8), {"offset": 0, "bytes_per_row": 8, "rows_per_image": 1}, (1, 1, 1))
+        c["black"] = black.create_view(dimension="cube")
+        c["sh"] = dev.create_buffer_with_data(data=bytes(9 * 16), usage=use.STORAGE)
+        c["ubo"] = dev.create_buffer(size=_FRAME_STRIDE * 6, usage=use.UNIFORM | use.COPY_DST)
+        c["ds_sampler"] = dev.create_sampler(mag_filter="linear", min_filter="linear")
+        c["rad"], c["env"] = (dev.create_texture(
+            size=(_CAPTURE_SIZE, _CAPTURE_SIZE, 6), format=_HDR_FORMAT, mip_level_count=_CAPTURE_MIPS,
+            dimension="2d", usage=tex.TEXTURE_BINDING | tex.RENDER_ATTACHMENT) for _ in range(2))
+        c["rad_view"], c["env_view"] = (c[k].create_view(dimension="cube") for k in ("rad", "env"))
+        c["rad_faces"], c["env_faces"] = (
+            [_face_view(c[k], face, mip) for mip in range(_CAPTURE_MIPS) for face in range(6)]
+            for k in ("rad", "env"))
+        c["pf_ubo"] = dev.create_buffer(size=256 * 6 * _CAPTURE_MIPS, usage=use.UNIFORM | use.COPY_DST)
+        params = bytearray(256 * 6 * _CAPTURE_MIPS)
+        for mip in range(_CAPTURE_MIPS):
+            for face in range(6):
+                struct.pack_into("<4f", params, 256 * (mip * 6 + face), float(face),
+                                 mip / (_CAPTURE_MIPS - 1), float(_CAPTURE_SIZE),
+                                 float(max(1, _CAPTURE_SIZE >> mip)))
+        dev.queue.write_buffer(c["pf_ubo"], 0, bytes(params))
+        c["pf_bgs"] = [dev.create_bind_group(layout=layouts["bgl_pf"], entries=[
+            {"binding": 0, "resource": c["rad_view"]},
+            {"binding": 1, "resource": self.env_sampler},
+            {"binding": 2, "resource": {"buffer": c["pf_ubo"], "offset": 256 * i, "size": 16}},
+        ]) for i in range(6 * _CAPTURE_MIPS)]
+        c["ds_bgs"] = [dev.create_bind_group(layout=layouts["bgl_ds"], entries=[
+            {"binding": 0, "resource": view}, {"binding": 1, "resource": c["ds_sampler"]}])
+            for view in c["rad_faces"][:-6]]
+        c["bgs"] = self.capture_groups(c, c["black"], c["sh"])
+        return c
+
+    def frame_group(self, ubo, offset: int, env_view, sh_buf):
+        return self.gpu.device.create_bind_group(layout=self.gpu.mesh().bgl_frame, entries=[
+            {"binding": 0, "resource": {"buffer": ubo, "offset": offset, "size": _FRAME_SIZE}},
+            {"binding": 1, "resource": env_view},
+            {"binding": 2, "resource": self.env_sampler},
+            {"binding": 3, "resource": {"buffer": sh_buf, "offset": 0, "size": 9 * 16}},
+            {"binding": 4, "resource": {"buffer": self.light_buf, "offset": 0, "size": _LIGHT_BUF_SIZE}},
+            {"binding": 5, "resource": self.shadow_view},
+            {"binding": 6, "resource": self.shadow_sampler},
+            {"binding": 7, "resource": self.masks_view},
+        ])
+
+    def capture_groups(self, c: dict, env_view, sh_buf) -> list:
+        return [self.frame_group(c["ubo"], _FRAME_STRIDE * f, env_view, sh_buf) for f in range(6)]
+
+
+def _top_down(texture) -> bool:
+    return texture.format.startswith(("bc", "r8"))
+
+
+class _ReadyTextures:
+
+    def __init__(self, gpu: "_Gpu"):
+        self._gpu, self._lock = gpu, threading.Lock()
+        self._textures: OrderedDict = OrderedDict()
+        self._coming: dict = {}
+        self._bytes = 0
+        self._works = True
+
+    def _drop(self, key) -> None:
+        entry = self._textures.pop(key, None)
+        if entry is not None:
+            self._bytes -= entry[1]
+
+    def _expire(self, now: float) -> None:
+        for key in [k for k, entry in self._textures.items() if now - entry[2] > mip_cache.MAX_AGE]:
+            self._drop(key)
+
+    def add(self, key, image) -> bool:
+        size = self._gpu.bytes_of(image)
+        budget = limits.vram_bytes()
+        now = time.monotonic()
+        with self._lock:
+            if not self._works:
+                return False
+            if key in self._textures or key in self._coming:
+                return True
+            self._expire(now)
+            if budget is not None and self._bytes + size > budget:
+                return False
+            self._bytes += size
+            self._coming[key] = done = threading.Event()
+        texture = None
+        works = True
+        try:
+            texture = self._gpu.upload_image(image)
+        except OSError:
+            pass
+        except Exception as e:
+            print(f"[DEBUG] wgpu: textures are uploaded by the frame ({type(e).__name__}: {e})")
+            works = False
+        with self._lock:
+            if texture is not None:
+                self._textures[key] = (texture, size, now)
+            else:
+                self._bytes -= size
+                self._works = self._works and works
+            del self._coming[key]
+        done.set()
+        return texture is not None
+
+    def makes_levels(self, image) -> bool:
+        return self._gpu.takes_blocks(image) or self._gpu.makes_levels(image.width(), image.height())
+
+    def expect_values(self) -> None:
+        def prepare():
+            maker = self._gpu.mips.get()
+            if maker:
+                maker.ready_for_values()
+        threading.Thread(target=prepare, name="preview-values", daemon=True).start()
+
+    def has(self, key) -> bool:
+        with self._lock:
+            return key in self._textures or key in self._coming
+
+    def get(self, key):
+        coming = self._coming.get(key)
+        if coming is not None:
+            coming.wait()
+        with self._lock:
+            entry = self._textures.get(key)
+            self._drop(key)
+            return entry[0] if entry is not None else None
+
+    def clear(self) -> None:
+        with self._lock:
+            for key in list(self._textures):
+                self._drop(key)
+
+    def tidy(self) -> None:
+        if self._textures:
+            with self._lock:
+                self._expire(time.monotonic())
+
+
+class _Gpu:
+    def __init__(self, backend: str | None, compiler: str = ""):
+        import wgpu
+        self.wgpu = wgpu
+        self.adapter = _pick_adapter(wgpu, backend, compiler)
+        if str(_info(self.adapter).get("backend_type", "")) == "OpenGL":
+            raise WgpuUnavailable("wgpu's OpenGL draws no shadow maps, the basic OpenGL preview is used")
+        try:
+            features = set(self.adapter.features)
+        except Exception:
+            features = set()
+        self.has_bc = "texture-compression-bc" in features
+        self.arrays = wgpu_raw.arrays_supported(self.adapter, _MAX_SLOTS)
+        self.device = self._request_device()
+        info = _info(self.adapter)
+        self.backend_type = str(info.get("backend_type", backend or "?"))
+        self.device_name = str(info.get("device") or info.get("description") or "unknown GPU")
+        self.is_software = str(info.get("adapter_type", "")) == "CPU"
+        limits = self.device.limits
+        self.max_texture = int(_limit(limits, "max_texture_dimension_2d", 8192))
+        self.max_buffer = int(_limit(limits, "max_buffer_size", 256 * 1024 * 1024))
+        self.max_storage = int(_limit(limits, "max_storage_buffer_binding_size", 128 * 1024 * 1024))
+        sampled = int(_limit(limits, "max_sampled_textures_per_shader_stage", 16))
+        self.separate_slots = max(6, min(_MAX_SLOTS, sampled - 3))
+        print(f"[DEBUG] wgpu: max texture {self.max_texture}px, max buffer {self.max_buffer // (1024 * 1024)} MB, "
+              + ("texture arrays, " if self.arrays else f"{self.separate_slots} material texture slots, ")
+              + f"BC textures {'yes' if self.has_bc else 'no'}")
+        self.description = f"{_BACKEND_LABEL.get(self.backend_type, self.backend_type)} (wgpu) - {self.device_name}"
+        self._mesh = _Once(self._mesh_base)
+        self.layouts = _Once(self._make_layouts)
+        self._pipes = _Once(self._build_pipes)
+        self._stage, self._stage_taken, self._stage_lock = None, False, threading.Lock()
+        self.work = wgpu_uploads.WorkBuffers(self)
+        self._blocks = _Once(self._block_uploads)
+        self.mips = _Once(self._mip_maker)
+        self._decoder = _Once(self._block_decoder)
+        self.ready = _ReadyTextures(self)
+
+    def _block_uploads(self):
+        try:
+            return wgpu_uploads.BlockUploads(self)
+        except Exception as e:
+            print(f"[DEBUG] wgpu: textures are uploaded level by level ({type(e).__name__}: {e})")
+            return False
+
+    def _mip_maker(self):
+        if self.is_software or self.backend_type == "OpenGL":
+            return False
+        try:
+            return wgpu_mips.MipMaker(self)
+        except Exception as e:
+            print(f"[DEBUG] wgpu: mip levels are not made on the card ({type(e).__name__}: {e})")
+            return False
+
+    def _block_decoder(self):
+        maker = self.mips.get() if self.has_bc else None
+        if not maker:
+            return False
+        try:
+            return wgpu_decode.BlockDecoder(self, maker)
+        except Exception as e:
+            print(f"[DEBUG] wgpu: textures are decoded by the processor ({type(e).__name__}: {e})")
+            return False
+
+    def makes_levels(self, w: int, h: int) -> bool:
+        maker = self.mips.get()
+        return bool(maker) and maker.fits(w, h)
+
+    def takes_blocks(self, image) -> bool:
+        if isinstance(image, ValueMap):
+            maker = self.mips.get()
+            return bool(maker) and maker.takes_values(image)
+        if not self.has_bc or not isinstance(image, BlockTexture):
+            return False
+        if isinstance(image, LoneBlocks):
+            decoder = self._decoder.get()
+            return bool(decoder) and decoder.opens(image)
+        return True
+
+    def bytes_of(self, image, skip: int = 0) -> int:
+        w, h = image.width(), image.height()
+        if isinstance(image, BlockTexture) and not isinstance(image, LoneBlocks):
+            if self.takes_blocks(image):
+                return image.card_bytes(skip)
+            w, h = fit_texture_size(w, h, image.decoded)
+        return WgpuViewport._chain_bytes(w, h, skip)
+
+    def _upload_blocks(self, image, skip: int):
+        skip = max(skip, image.skip_to(self.max_texture))
+        uploads = self._blocks.get()
+        if uploads and image.card_bytes(skip) <= uploads.most:
+            try:
+                return uploads.texture(image, skip)
+            except OSError:
+                raise
+            except Exception as e:
+                print(f"[DEBUG] wgpu: {image.kind} texture level by level ({type(e).__name__}: {e})")
+        data, levels = image.blocks(skip)
+        view, TU = memoryview(data), self.wgpu.TextureUsage
+        texture = wgpu_raw.texture(self.device, levels[0][0], levels[0][1], len(levels),
+                                   TU.TEXTURE_BINDING | TU.COPY_DST | TU.COPY_SRC, image.kind)
+        wgpu_raw.write_levels(self.device, texture, [(w, h, view[at:at + size]) for w, h, at, size in levels],
+                              image.block_bytes)
+        self.device.queue.submit([])
+        return texture
+
+    def upload_image(self, image, skip: int = 0):
+        if self.takes_blocks(image):
+            try:
+                texture = (self._decoder.get().texture(image, skip) if isinstance(image, LoneBlocks)
+                           else self.mips.get().values(image, skip) if isinstance(image, ValueMap)
+                           else self._upload_blocks(image, skip))
+                image.release()
+                return texture
+            except Exception as e:
+                if not isinstance(image, (LoneBlocks, ValueMap)) or isinstance(e, OSError):
+                    raise
+                print(f"[DEBUG] wgpu: {image.kind} texture decoded by the processor ({type(e).__name__}: {e})")
+        if isinstance(image, BlockTexture):
+            image = image.picture()
+            if image is None:
+                raise OSError("the texture cannot be decoded")
+        w, h = image.width(), image.height()
+        if self.makes_levels(w, h):
+            maker = self.mips.get()
+            try:
+                return maker.texture(image, skip)
+            except Exception as e:
+                print(f"[DEBUG] wgpu: {w} x {h}: mip levels not made on the card ({type(e).__name__}: {e})")
+                maker.failed(w, h)
+        chain = mip_cache.build_chain(image)
+        return self.upload(chain[min(skip, len(chain) - 1):])
+
+    def upload(self, chain: list):
+        TU = self.wgpu.TextureUsage
+        texture = wgpu_raw.texture(self.device, chain[0][0], chain[0][1], len(chain),
+                                   TU.TEXTURE_BINDING | TU.COPY_DST | TU.COPY_SRC)
+        wgpu_raw.write_levels(self.device, texture, chain)
+        self.device.queue.submit([])
+        return texture
+
+    def without_levels(self, texture, skip: int):
+        TU = self.wgpu.TextureUsage
+        levels = texture.mip_level_count
+        skip = min(skip, levels - 1)
+        unit = 4 if texture.format.startswith("bc") else 1
+        while skip and ((texture.width >> skip) % unit or (texture.height >> skip) % unit):
+            skip -= 1
+        if not skip:
+            return texture
+        w, h = max(1, texture.width >> skip), max(1, texture.height >> skip)
+        smaller = wgpu_raw.texture(self.device, w, h, levels - skip, TU.TEXTURE_BINDING | TU.COPY_DST,
+                                   texture.format)
+        encoder = self.device.create_command_encoder()
+        for level in range(levels - skip):
+            lw, lh = max(1, w >> level), max(1, h >> level)
+            encoder.copy_texture_to_texture({"texture": texture, "mip_level": level + skip, "origin": (0, 0, 0)},
+                                            {"texture": smaller, "mip_level": level, "origin": (0, 0, 0)},
+                                            ((lw + unit - 1) // unit * unit, (lh + unit - 1) // unit * unit, 1))
+        self.device.queue.submit([encoder.finish()])
+        return smaller
+
+    def _request_device(self):
+        try:
+            adapter_limits = self.adapter.limits
+        except Exception:
+            adapter_limits = {}
+        wanted = {}
+        for name in ("max_texture_dimension_2d", "max_buffer_size", "max_storage_buffer_binding_size"):
+            value = _limit(adapter_limits, name, 0)
+            if value:
+                wanted[name] = int(value)
+        sampled = int(_limit(adapter_limits, "max_sampled_textures_per_shader_stage", 16) or 16)
+        wanted["max_sampled_textures_per_shader_stage"] = max(16, min(32, sampled))
+        features = ["texture-compression-bc"] if self.has_bc else []
+        if self.arrays:
+            try:
+                return wgpu_raw.request_device(self.adapter, _MAX_SLOTS, features, wanted)
+            except Exception as e:
+                print(f"[DEBUG] wgpu: no texture arrays ({type(e).__name__}: {e})")
+                self.arrays = False
+        for style in (lambda k: k, lambda k: k.replace("_", "-")):
+            try:
+                return self.adapter.request_device_sync(
+                    required_features=features,
+                    required_limits={style(k): v for k, v in wanted.items()})
+            except Exception as e:
+                print(f"[DEBUG] wgpu: request_device with raised limits failed ({type(e).__name__}: {e})")
+        self.has_bc = False
+        return self.adapter.request_device_sync()
+
+    def module(self, code: str):
+        try:
+            return wgpu_raw.shader_module(self.device, code)
+        except Exception as e:
+            print(f"[DEBUG] wgpu: shader module with loop guards ({type(e).__name__}: {e})")
+            return self.device.create_shader_module(code=code)
+
+    def _mesh_base(self) -> _MeshBase:
+        if self.arrays:
+            try:
+                return _MeshBase(self, True)
+            except Exception as e:
+                print(f"[DEBUG] wgpu: no texture arrays ({type(e).__name__}: {e})")
+                self.arrays = False
+        return _MeshBase(self, False)
+
+    def mesh(self) -> _MeshBase:
+        return self._mesh.get()
+
+    def pipes(self) -> _Pipes:
+        return self._pipes.get()
+
+    def _build_pipes(self) -> _Pipes:
+        if self.mesh().arrays:
+            try:
+                return self._make_pipes(self.mesh())
+            except Exception as e:
+                print(f"[DEBUG] wgpu: no texture arrays ({type(e).__name__}: {e})")
+                self.arrays = False
+                self._mesh = _Once(self._mesh_base)
+        return self._make_pipes(self.mesh())
+
+    def _make_layouts(self) -> dict:
+        stages, make = self.wgpu.ShaderStage, self.device.create_bind_group_layout
+        V, F, C = stages.VERTEX, stages.FRAGMENT, stages.COMPUTE
+        return {
+            "bgl_pf": make(entries=[
+                {"binding": 0, "visibility": F, "texture": {"sample_type": "float", "view_dimension": "cube"}},
+                {"binding": 1, "visibility": F, "sampler": {"type": "filtering"}},
+                {"binding": 2, "visibility": F, "buffer": {"type": "uniform"}},
+            ]),
+            "bgl_ds": make(entries=[
+                {"binding": 0, "visibility": F, "texture": {"sample_type": "float", "view_dimension": "2d"}},
+                {"binding": 1, "visibility": F, "sampler": {"type": "filtering"}},
+            ]),
+            "bgl_shadow": make(entries=[
+                {"binding": 0, "visibility": V, "buffer": {"type": "uniform"}},
+            ]),
+            "bgl_sh": make(entries=[
+                {"binding": 0, "visibility": C, "texture": {"sample_type": "float", "view_dimension": "cube"}},
+                {"binding": 1, "visibility": C, "sampler": {"type": "filtering"}},
+                {"binding": 2, "visibility": C, "buffer": {"type": "storage"}},
+                {"binding": 3, "visibility": C, "buffer": {"type": "uniform"}},
+            ]),
+            "bgl_exposure": make(entries=[
+                {"binding": 0, "visibility": C, "texture": {"sample_type": "unfilterable-float",
+                                                            "view_dimension": "2d"}},
+                {"binding": 1, "visibility": C, "buffer": {"type": "storage"}},
+                {"binding": 2, "visibility": C, "buffer": {"type": "uniform"}},
+            ]),
+            "bgl_local": make(entries=[
+                {"binding": 0, "visibility": C, "texture": {"sample_type": "unfilterable-float",
+                                                            "view_dimension": "2d"}},
+                {"binding": 1, "visibility": C, "buffer": {"type": "read-only-storage"}},
+                {"binding": 2, "visibility": C, "buffer": {"type": "uniform"}},
+                {"binding": 3, "visibility": C, "buffer": {"type": "storage"}},
+                {"binding": 4, "visibility": C, "buffer": {"type": "storage"}},
+                {"binding": 5, "visibility": C, "buffer": {"type": "storage"}},
+            ]),
+            "bgl_bloom_first": make(entries=[
+                {"binding": 0, "visibility": C, "texture": {"sample_type": "float", "view_dimension": "2d"}},
+                {"binding": 1, "visibility": C, "buffer": {"type": "read-only-storage"}},
+                {"binding": 2, "visibility": C, "buffer": {"type": "uniform"}},
+                {"binding": 3, "visibility": C, "sampler": {"type": "filtering"}},
+                {"binding": 4, "visibility": C, "buffer": {"type": "read-only-storage"}},
+                {"binding": 5, "visibility": C, "buffer": {"type": "read-only-storage"}},
+                {"binding": 6, "visibility": C, "storage_texture": {
+                    "access": "write-only", "format": _HDR_FORMAT, "view_dimension": "2d"}},
+            ]),
+            "bgl_bloom": make(entries=[
+                {"binding": 0, "visibility": C, "texture": {"sample_type": "float", "view_dimension": "2d"}},
+                {"binding": 1, "visibility": C, "texture": {"sample_type": "float", "view_dimension": "2d"}},
+                {"binding": 2, "visibility": C, "sampler": {"type": "filtering"}},
+                {"binding": 3, "visibility": C, "storage_texture": {
+                    "access": "write-only", "format": _HDR_FORMAT, "view_dimension": "2d"}},
+            ]),
+            "bgl_tonemap": make(entries=[
+                {"binding": 0, "visibility": F, "texture": {"sample_type": "unfilterable-float",
+                                                            "view_dimension": "2d"}},
+                {"binding": 1, "visibility": F, "buffer": {"type": "read-only-storage"}},
+                {"binding": 2, "visibility": F, "buffer": {"type": "uniform"}},
+                {"binding": 3, "visibility": F, "texture": {"sample_type": "float", "view_dimension": "2d"}},
+                {"binding": 4, "visibility": F, "sampler": {"type": "filtering"}},
+                {"binding": 5, "visibility": F, "buffer": {"type": "read-only-storage"}},
+                {"binding": 6, "visibility": F, "buffer": {"type": "read-only-storage"}},
+            ]),
         }
 
-        def make(blended: bool, decal: bool, samples: int = _SAMPLES, front: str = "ccw", op: str = ""):
-            target = {"format": _HDR_FORMAT}
-            if blended:
-                target["blend"] = blends[op]
-            depth = {"format": _DEPTH_FORMAT, "depth_write_enabled": not blended, "depth_compare": "less-equal"}
-            if decal:
-                depth.update({"depth_bias": -2, "depth_bias_slope_scale": -1.0, "depth_bias_clamp": 0.0})
-            return dev.create_render_pipeline(
-                layout=mesh_layout, vertex=vertex, primitive=dict(primitive, front_face=front),
-                depth_stencil=depth, multisample={"count": samples},
-                fragment={"module": module, "entry_point": "fs_main", "targets": [target]},
-            )
+    def stage_ahead(self, capture: bool = False) -> None:
+        with self._stage_lock:
+            if self._stage is None and not self._stage_taken:
+                self._stage = _Stage(self)
+            stage = self._stage
+        if capture and stage is not None:
+            stage.capture.get()
 
+    def take_stage(self) -> "_Stage":
+        with self._stage_lock:
+            stage, self._stage, self._stage_taken = self._stage, None, True
+        return stage or _Stage(self)
+
+    def _make_pipes(self, mesh: _MeshBase) -> _Pipes:
+        p = _Pipes()
+        p.mesh = mesh
+        p.slots, p.bgl_frame, p.bgl_mat, p.bgl_maps = mesh.slots, mesh.bgl_frame, mesh.bgl_mat, mesh.bgl_maps
+        vars(p).update(self.layouts.get())
+        make = mesh.pipeline
+        others = _Later(lambda: self._make_other_pipes(p, mesh.module), "preview-pipelines")
+        p.plain = _Later(lambda: {
+            f"plain_{'decal_' if decal else ''}{'blend' if blended else 'opaque'}":
+                make(blended, decal, entry="fs_plain")
+            for blended in (False, True) for decal in (False, True)}, "preview-plain-pipelines")
         p.opaque = make(False, False)
         p.blend = make(True, False)
         p.decal_opaque = make(False, True)
@@ -288,23 +827,19 @@ class _Gpu:
         for op in ("_premul", "_add"):
             setattr(p, "cap_blend" + op, make(True, False, 1, "cw", op=op))
         p.cap_decal_opaque = make(False, True, 1, "cw")
-        pf_module = dev.create_shader_module(code=S.PREFILTER_WGSL)
-        p.bgl_pf = dev.create_bind_group_layout(entries=[
-            {"binding": 0, "visibility": F, "texture": {"sample_type": "float", "view_dimension": "cube"}},
-            {"binding": 1, "visibility": F, "sampler": {"type": "filtering"}},
-            {"binding": 2, "visibility": F, "buffer": {"type": "uniform"}},
-        ])
+        others.get()
+        return p
+
+    def _make_other_pipes(self, p: _Pipes, mesh_module) -> None:
+        dev = self.device
+        pf_module = self.module(S.PREFILTER_WGSL)
         p.prefilter = dev.create_render_pipeline(
             layout=dev.create_pipeline_layout(bind_group_layouts=[p.bgl_pf]),
             vertex={"module": pf_module, "entry_point": "vs_pf", "buffers": []},
             primitive={"topology": "triangle-list", "cull_mode": "none"},
             fragment={"module": pf_module, "entry_point": "fs_pf", "targets": [{"format": _HDR_FORMAT}]},
         )
-        ds_module = dev.create_shader_module(code=S.DOWNSAMPLE_WGSL)
-        p.bgl_ds = dev.create_bind_group_layout(entries=[
-            {"binding": 0, "visibility": F, "texture": {"sample_type": "float", "view_dimension": "2d"}},
-            {"binding": 1, "visibility": F, "sampler": {"type": "filtering"}},
-        ])
+        ds_module = self.module(S.DOWNSAMPLE_WGSL)
         p.downsample = dev.create_render_pipeline(
             layout=dev.create_pipeline_layout(bind_group_layouts=[p.bgl_ds]),
             vertex={"module": ds_module, "entry_point": "vs_ds", "buffers": []},
@@ -314,17 +849,14 @@ class _Gpu:
         sky_layout = dev.create_pipeline_layout(bind_group_layouts=[p.bgl_frame])
         p.sky = dev.create_render_pipeline(
             layout=sky_layout,
-            vertex={"module": module, "entry_point": "vs_sky", "buffers": []},
+            vertex={"module": mesh_module, "entry_point": "vs_sky", "buffers": []},
             primitive={"topology": "triangle-list", "cull_mode": "none"},
             depth_stencil={"format": _DEPTH_FORMAT, "depth_write_enabled": False, "depth_compare": "always"},
             multisample={"count": _SAMPLES},
-            fragment={"module": module, "entry_point": "fs_sky", "targets": [{"format": _HDR_FORMAT}]},
+            fragment={"module": mesh_module, "entry_point": "fs_sky", "targets": [{"format": _HDR_FORMAT}]},
         )
 
-        shadow_module = dev.create_shader_module(code=S.SHADOW_WGSL)
-        p.bgl_shadow = dev.create_bind_group_layout(entries=[
-            {"binding": 0, "visibility": V, "buffer": {"type": "uniform"}},
-        ])
+        shadow_module = self.module(S.SHADOW_WGSL)
         p.shadow = dev.create_render_pipeline(
             layout=dev.create_pipeline_layout(bind_group_layouts=[p.bgl_shadow]),
             vertex={"module": shadow_module, "entry_point": "vs_shadow", "buffers": [{
@@ -336,40 +868,32 @@ class _Gpu:
                            "depth_bias": 2, "depth_bias_slope_scale": 2.0, "depth_bias_clamp": 0.0},
         )
 
-        sh_module = dev.create_shader_module(code=S.SH_WGSL)
-        p.bgl_sh = dev.create_bind_group_layout(entries=[
-            {"binding": 0, "visibility": C, "texture": {"sample_type": "float", "view_dimension": "cube"}},
-            {"binding": 1, "visibility": C, "sampler": {"type": "filtering"}},
-            {"binding": 2, "visibility": C, "buffer": {"type": "storage"}},
-            {"binding": 3, "visibility": C, "buffer": {"type": "uniform"}},
-        ])
+        sh_module = self.module(S.SH_WGSL)
         p.sh = dev.create_compute_pipeline(
             layout=dev.create_pipeline_layout(bind_group_layouts=[p.bgl_sh]),
             compute={"module": sh_module, "entry_point": "cs_sh"})
 
-        ex_module = dev.create_shader_module(code=S.EXPOSURE_WGSL)
-        p.bgl_exposure = dev.create_bind_group_layout(entries=[
-            {"binding": 0, "visibility": C, "texture": {"sample_type": "unfilterable-float", "view_dimension": "2d"}},
-            {"binding": 1, "visibility": C, "buffer": {"type": "storage"}},
-            {"binding": 2, "visibility": C, "buffer": {"type": "uniform"}},
-        ])
+        ex_module = self.module(S.EXPOSURE_WGSL)
         p.exposure = dev.create_compute_pipeline(
             layout=dev.create_pipeline_layout(bind_group_layouts=[p.bgl_exposure]),
             compute={"module": ex_module, "entry_point": "cs_exposure"})
 
-        tm_module = dev.create_shader_module(code=S.TONEMAP_WGSL)
-        p.bgl_tonemap = dev.create_bind_group_layout(entries=[
-            {"binding": 0, "visibility": F, "texture": {"sample_type": "unfilterable-float", "view_dimension": "2d"}},
-            {"binding": 1, "visibility": F, "buffer": {"type": "read-only-storage"}},
-        ])
+        for source, layout, entries in ((S.LOCAL_WGSL, p.bgl_local, ("cs_light", "cs_blur_x", "cs_blur_y", "cs_grid")),
+                                        (S.BLOOM_FIRST_WGSL, p.bgl_bloom_first, ("cs_first",)),
+                                        (S.BLOOM_WGSL, p.bgl_bloom, ("cs_down", "cs_up"))):
+            module = self.module(source)
+            for entry in entries:
+                setattr(p, entry, dev.create_compute_pipeline(
+                    layout=dev.create_pipeline_layout(bind_group_layouts=[layout]),
+                    compute={"module": module, "entry_point": entry}))
+
+        tm_module = self.module(S.TONEMAP_WGSL)
         p.tonemap = dev.create_render_pipeline(
             layout=dev.create_pipeline_layout(bind_group_layouts=[p.bgl_tonemap]),
             vertex={"module": tm_module, "entry_point": "vs_tonemap", "buffers": []},
             primitive={"topology": "triangle-list", "cull_mode": "none"},
             fragment={"module": tm_module, "entry_point": "fs_tonemap", "targets": [{"format": _LDR_FORMAT}]},
         )
-        self._pipes = p
-        return p
 
     def pipelines(self):
         return self.pipes()
@@ -378,47 +902,188 @@ class _Gpu:
 _GPU_LOCK = threading.RLock()
 
 
+def _make_gpu(backend: str | None) -> _Gpu:
+    compiler = wgpu_compiler.find() if (backend or _own_system()) == "D3D12" else None
+    if compiler is not None:
+        try:
+            if not compiler.works:
+                compiler.remember(False)
+            gpu = _Gpu(backend, compiler.path)
+            if not compiler.works_with(gpu.device_name):
+                compiler.remember(False, gpu.device_name)
+                gpu.pipes().plain.get()
+                compiler.remember(True, gpu.device_name)
+            return gpu
+        except Exception as e:
+            print(f"[DEBUG] wgpu: with the older shader compiler ({type(e).__name__}: {e})")
+    return _Gpu(backend)
+
+
 def get_gpu(backend: str | None) -> _Gpu:
     key = backend or "auto"
     with _GPU_LOCK:
         if key not in _GPU_CACHE:
-            _GPU_CACHE[key] = _Gpu(backend)
+            _C_TYPES.get()
+            gpu = _GPU_CACHE[key] = _make_gpu(backend)
+            if not gpu.is_software and gpu.backend_type != "OpenGL":
+                dae_text.use_card(wgpu_numbers.NumberReader(gpu))
         return _GPU_CACHE[key]
+
+
+_CFFI_TYPES = (
+    'WGPUAdapterInfo *', 'WGPUAdapter[]', 'WGPUBindGroupDescriptor *', 'WGPUBindGroupEntry *',
+    'WGPUBindGroupEntry[]', 'WGPUBindGroupLayoutDescriptor *', 'WGPUBindGroupLayoutEntry *',
+    'WGPUBindGroupLayoutEntry[]', 'WGPUBindGroupLayout[]', 'WGPUBlendComponent *',
+    'WGPUBlendState *', 'WGPUBufferBindingLayout *', 'WGPUBufferDescriptor *',
+    'WGPUBufferMapCallbackInfo *', 'WGPUChainedStruct *', 'WGPUChainedStruct * ', 'WGPUColor *',
+    'WGPUColorTargetState *', 'WGPUColorTargetState[]', 'WGPUCommandBufferDescriptor *',
+    'WGPUCommandBuffer[]', 'WGPUCommandEncoderDescriptor *', 'WGPUComputePassDescriptor *',
+    'WGPUComputePipelineDescriptor *', 'WGPUComputeState *', 'WGPUDepthStencilState *',
+    'WGPUDeviceDescriptor *', 'WGPUDeviceExtras *', 'WGPUDeviceLostCallbackInfo *',
+    'WGPUExtent3D *', 'WGPUFeatureName[]', 'WGPUFragmentState *', 'WGPUInstanceDescriptor *',
+    'WGPULimits *', 'WGPUMultisampleState *', 'WGPUNativeLimits *', 'WGPUOrigin3D *',
+    'WGPUPipelineLayoutDescriptor *', 'WGPUPrimitiveState *', 'WGPUPrimitiveStateExtras *',
+    'WGPUQueueDescriptor *', 'WGPURenderBundleDescriptor *', 'WGPURenderBundleEncoderDescriptor *',
+    'WGPURenderBundle[]', 'WGPURenderPassColorAttachment *', 'WGPURenderPassColorAttachment[]',
+    'WGPURenderPassDepthStencilAttachment *', 'WGPURenderPassDescriptor *',
+    'WGPURenderPipelineDescriptor *', 'WGPURequestDeviceCallbackInfo *',
+    'WGPUSamplerBindingLayout *', 'WGPUSamplerDescriptor *', 'WGPUShaderModuleDescriptor *',
+    'WGPUShaderSourceWGSL *', 'WGPUStencilFaceState *', 'WGPUStringView *',
+    'WGPUTexelCopyBufferInfo *', 'WGPUTexelCopyBufferLayout *', 'WGPUTexelCopyTextureInfo *',
+    'WGPUTextureBindingLayout *', 'WGPUTextureDescriptor *', 'WGPUTextureFormat[]',
+    'WGPUTextureViewDescriptor *', 'WGPUUncapturedErrorCallbackInfo *', 'WGPUVertexAttribute *',
+    'WGPUVertexAttribute[]', 'WGPUVertexBufferLayout *', 'WGPUVertexBufferLayout[]',
+    'WGPUVertexState *', 'char []', 'intptr_t', 'uint32_t []', 'uint8_t *', 'uint8_t []',
+    'uintptr_t', 'void(WGPUDevice const *, WGPUDeviceLostReason, WGPUStringView, void *, void *)',
+    'void(WGPUDevice const *, WGPUErrorType, WGPUStringView, void *, void *)',
+    'void(WGPULogLevel, WGPUStringView, void *)',
+    'void(WGPUMapAsyncStatus, WGPUStringView, void *, void *)',
+    'void(WGPURequestDeviceStatus, WGPUDevice, WGPUStringView, void *, void *)',
+) + wgpu_raw.CFFI_TYPES
+
+
+def _parse_cffi_types() -> bool:
+    try:
+        from wgpu.backends.wgpu_native._ffi import ffi
+    except Exception:
+        return False
+    try:
+        parser = ffi._parser
+        tree = parser._parse("void __dummy(\n%s\n);" % ",\n".join(_CFFI_TYPES))[0]
+        params = tree.ext[-1].type.args.params
+        if len(params) == len(_CFFI_TYPES):
+            with ffi._lock:
+                for name, param in zip(_CFFI_TYPES, params):
+                    if name in ffi._parsed_types:
+                        continue
+                    kind = parser._get_type_and_quals(param.type)[0]
+                    function = kind.is_raw_function
+                    if function:
+                        kind = kind.as_function_pointer()
+                    ffi._parsed_types[name] = ffi._get_cached_btype(kind), function
+    except Exception as e:
+        print(f"[DEBUG] wgpu: C types are parsed one by one: {type(e).__name__}: {e}")
+    for name in _CFFI_TYPES:
+        try:
+            ffi.typeof(name)
+        except Exception:
+            pass
+    return True
+
+
+_C_TYPES = _Once(_parse_cffi_types)
+
+
+def load_library() -> None:
+    _C_TYPES.get()
+    if _own_system() == "D3D12":
+        wgpu_compiler.load_ahead()
+
+
+_VIEWPORTS = weakref.WeakSet()
+
+
+def texture_usage() -> list:
+    out = []
+    for vp in list(_VIEWPORTS):
+        try:
+            if vp.isVisible() and vp._model is not None:
+                need = sum(size(0) for size in vp._texture_images())
+                out.append((need, vp._tex_skip))
+        except Exception:
+            continue
+    return out
+
+
+def limits_changed() -> None:
+    for vp in list(_VIEWPORTS):
+        try:
+            vp._tex_budget_dirty = True
+            vp._invalidate()
+        except Exception:
+            pass
 
 
 _WARMING: dict = {}
 _WARM_LOCK = threading.Lock()
 
 
+class _Bell(QObject):
+    rang = Signal()
+
+
+_BELL: list = []
+
+
+def _warm_gpu(backend: str | None) -> None:
+    gpu = get_gpu(backend)
+
+    def take_textures():
+        mip_cache.set_uploader(gpu.ready)
+        mip_cache.hand_over()
+        gpu.mips.get()
+
+    textures = _Later(take_textures, "preview-textures")
+    stage = _Later(gpu.stage_ahead, "preview-stage")
+    gpu.pipes()
+    textures.get()
+    stage.get()
+
+
+def _warm_environment(backend: str | None, env_id: str) -> None:
+    scenery = cubemap = None
+    if env_id != envmod.NEUTRAL:
+        cubemap = envmod.load_environment(env_id)
+        for step in (envmod.load_lights, envmod.level_frame):
+            step(env_id)
+        scenery = envmod.load_scenery(env_id)
+    gpu = get_gpu(backend)
+    if not scenery:
+        gpu.mesh().catcher.get()
+    elif cubemap is None:
+        gpu.stage_ahead(capture=True)
+
+
 def warm_up(backend: str | None, env_id: str = "", gpu: bool = True) -> None:
-    jobs = []
+    def run(job, args, event):
+        try:
+            job(*args)
+        except Exception:
+            pass
+        finally:
+            event.set()
+            for bell in _BELL:
+                bell.rang.emit()
+
     with _WARM_LOCK:
-        for key, wanted in ((("gpu", backend or "auto"), gpu),
-                            (("env", env_id), bool(env_id) and env_id != envmod.NEUTRAL)):
-            if not wanted:
-                continue
-            event = _WARMING.get(key)
-            if event is not None:
+        for key, wanted, job, args in (
+                (("gpu", backend or "auto"), gpu, _warm_gpu, (backend,)),
+                (("env", env_id), bool(env_id), _warm_environment, (backend, env_id))):
+            if not wanted or key in _WARMING:
                 continue
             _WARMING[key] = event = threading.Event()
-            jobs.append((key, event))
-    if not jobs:
-        return
-
-    def run():
-        for key, event in jobs:
-            try:
-                if key[0] == "gpu":
-                    get_gpu(backend).pipes()
-                else:
-                    for step in (envmod.load_environment, envmod.load_lights, envmod.level_frame,
-                                 envmod.load_scenery):
-                        step(env_id)
-            except Exception:
-                pass
-            finally:
-                event.set()
-    threading.Thread(target=run, name="preview-warm-up", daemon=True).start()
+            threading.Thread(target=run, args=(job, args, event), name=f"preview-warm-up-{key[0]}",
+                             daemon=True).start()
 
 
 def _warming(backend: str | None, env_id: str) -> bool:
@@ -459,7 +1124,7 @@ def _translate(v) -> np.ndarray:
 
 
 def _destroy_targets(t: dict) -> None:
-    for key in ("msaa", "hdr", "depth", "ldr", "readback"):
+    for key in ("msaa", "hdr", "depth", "ldr", "readback", "sharp", "soft", "grid", "halo_down", "halo_up"):
         try:
             t[key].destroy()
         except Exception:
@@ -483,7 +1148,7 @@ def _layer_bytes(layer: bngm.Layer, slot_of: dict) -> bytes:
             + struct.pack("<4f", layer.roughness, layer.metallic, layer.ao, layer.clear_coat)
             + struct.pack("<4f", layer.clear_coat_roughness, layer.normal_strength,
                           layer.normal_detail_strength, layer.retro)
-            + struct.pack("<4f", *layer.emissive, 0.0)
+            + struct.pack("<4f", *layer.emissive, 1.0 if layer.emissive_steady else 0.0)
             + struct.pack("<4f", *layer.detail_scale, layer.base_detail_factor, layer.metallic_detail_factor)
             + struct.pack("<4f", layer.roughness_detail_factor, layer.ao_detail_factor,
                           layer.opacity_detail_factor, 0.0)
@@ -509,9 +1174,15 @@ def _mat_bytes(mode: int, flags: int = 0, alpha_ref: float = 0.0, alpha_mul: flo
     return out
 
 
+def _set_material(render_pass, groups: tuple) -> None:
+    for index, group in enumerate(groups, 1):
+        render_pass.set_bind_group(index, group)
+
+
 class WgpuViewport(QWidget):
     glError = Signal(str)
     rendererInfo = Signal(str, bool)
+    frameDrawn = Signal()
 
     def __init__(self, backend: str | None = None, parent=None):
         super().__init__(parent)
@@ -523,9 +1194,18 @@ class WgpuViewport(QWidget):
         self._gpu: _Gpu | None = None
         self._failed = False
         self._gpu_reported = False
+        _VIEWPORTS.add(self)
+        if not _BELL:
+            _BELL.append(_Bell())
+        _BELL[0].rang.connect(self.update)
+        self._tex_skip = 0
+        self._tex_budget_dirty = True
+        self.materials_pending = None
+        self.covered = None
 
         self._model: PreviewModel | None = None
         self._model_dirty = False
+        self._uploaded: dict | None = None
         self._group_bounds: list = []
         self._visible: set[str] = set()
         self._unskinned: set[str] = set()
@@ -545,31 +1225,35 @@ class WgpuViewport(QWidget):
 
         self._layered: dict = {}
         self._skin_tpl: dict = {}
+        self._skin_tpl_dirty = False
         self._windows: dict = {}
         self._layered_dirty = False
         self._smat_materials: dict = {}
         self._smat_assign: dict[str, str] = {}
         self._smat_dirty = False
 
-        self._sampler = None
-        self._env_sampler = None
+        self._stage: _Stage | None = None
         self._dummy_view = None
         self._tex_cache: dict = {}
         self._tex_src: dict = {}
+        self._tex_spare: dict = {}
+        self._spare_layered_due = False
+        self._tex_of = weakref.WeakValueDictionary()
         self._mat_groups: dict = {}
-        self._frame_ubo = None
         self._frame_bg = None
         self._env_id = envmod.get_preference()
         self._env_dirty = True
         self._env_tex = None
         self._env_view = None
         self._env_info = (0, 0, 0)
+        self._room_bg = None
+        self._room_view = None
+        self._room_info = (0, 0, 0)
+        self._env_live = False
+        self._capture_bgs: list = []
         self._env_label = ""
-        self._sh_buf = None
-        self._ex_buf = None
-        self._still_ex_buf = None
-        self._ex_ubo = None
         self._ev = 0.0
+        self._player_ev = 0.0
         self._auto_exposure = True
         self._world_yaw = 0.0
         self._cbuf = None
@@ -589,13 +1273,6 @@ class WgpuViewport(QWidget):
         self._bundle_key = None
         self._bundles_ok = True
 
-        self._light_buf = None
-        self._shadow_tex = None
-        self._shadow_views: list = []
-        self._shadow_view = None
-        self._shadow_sampler = None
-        self._shadow_ubo = None
-        self._shadow_bgs: list = []
         self._shadow_key = None
         self._shadow_plan: list = []
         self._light_data = b""
@@ -608,7 +1285,6 @@ class WgpuViewport(QWidget):
         self._scene_extent = 100.0
         self._env_dynamic = False
         self._capture_key = None
-        self._capture = None
 
         self._draws_opaque: list = []
         self._draws_blend: list = []
@@ -618,6 +1294,13 @@ class WgpuViewport(QWidget):
         self._glass_base = (0.50, 0.64, 0.74)
         self._plain_base = (0.30, 0.31, 0.34)
         self._paints: tuple = ()
+        self._paint_colors = None
+        self._steady_known = False
+        self._settling = False
+        self._settle_timer = QTimer(self)
+        self._settle_timer.setSingleShot(True)
+        self._settle_timer.setInterval(150)
+        self._settle_timer.timeout.connect(self._settle)
 
         self._yaw = DEFAULT_YAW
         self._pitch = DEFAULT_PITCH
@@ -655,16 +1338,31 @@ class WgpuViewport(QWidget):
         self._paints = tuple(paints or ())
         self._invalidate()
 
+    def set_paint_colors(self, colors):
+        colors = [tuple(float(v) for v in c[:3]) for c in colors] if colors else None
+        if colors != self._paint_colors:
+            self._paint_colors = colors
+            self._invalidate()
+
     def set_model(self, model: PreviewModel | None):
         self._model = model
         self._model_dirty = True
         self._fitted = False
+        self._steady_known = False
+        self._uploaded = None
         self._group_bounds = group_bounds(model) if model is not None else []
         self._index_groups()
         self._visible = set()
         self._bounds_cache = None
         if model is not None and getattr(model, "paints", None):
             self._paints = tuple(model.paints)
+        self._rebuild_ranges()
+        self._invalidate()
+
+    def refresh_model(self, bounds: list):
+        self._group_bounds = bounds
+        self._index_groups()
+        self._bounds_cache = None
         self._rebuild_ranges()
         self._invalidate()
 
@@ -704,6 +1402,12 @@ class WgpuViewport(QWidget):
     def _fit(image: QImage | None, cap: int) -> QImage | None:
         if image is None or image.isNull():
             return None
+        if isinstance(image, BlockTexture):
+            if not isinstance(image, LoneBlocks) or max(image.width(), image.height()) <= cap:
+                return image
+            image = image.picture()
+            if image is None:
+                return None
         w, h = fit_texture_size(image.width(), image.height(), cap)
         if (w, h) != (image.width(), image.height()):
             image = image.scaled(w, h, Qt.KeepAspectRatio, Qt.SmoothTransformation)
@@ -778,6 +1482,8 @@ class WgpuViewport(QWidget):
 
     def set_skin_template_materials(self, materials: dict):
         self._skin_tpl = dict(materials or {})
+        self._skin_tpl_dirty = True
+        self._tex_budget_dirty = True
         self._mat_groups = {k: v for k, v in self._mat_groups.items() if not _is_tpl_key(k)}
         self._rebuild_ranges()
         self._invalidate()
@@ -916,7 +1622,7 @@ class WgpuViewport(QWidget):
     def _pipeline_of(self, draw_key: tuple) -> str:
         kind = draw_key[0]
         if kind == "glass":
-            return "blend"
+            return "plain_blend"
         if kind == "layered":
             material = self._layered_of(draw_key[1]).material
             if material.translucent:
@@ -927,11 +1633,17 @@ class WgpuViewport(QWidget):
         if kind == "legacy":
             material = self._smat_materials[draw_key[1]]
             mode = surface_material_mode(material)
-            decal = bool(getattr(material, "decal", False))
-            if mode == "blend":
-                return "decal_blend" if decal else "blend"
-            return "decal_opaque" if decal else "opaque"
-        return "opaque"
+            decal = "decal_" if getattr(material, "decal", False) else ""
+            return f"plain_{decal}{'blend' if mode == 'blend' else 'opaque'}"
+        return "plain_opaque"
+
+    def _firsts(self) -> dict:
+        shown = [g for g in self._model.groups if g.count > 0 and g.name in self._visible]
+        if not self._model_dirty and self._uploaded is not None:
+            if all(g.name in self._uploaded for g in shown):
+                return self._uploaded
+            self._model_dirty = True
+        return {g.name: g.first for g in shown}
 
     def _rebuild_ranges(self):
         self._draws_opaque = []
@@ -940,27 +1652,33 @@ class WgpuViewport(QWidget):
         if model is None:
             return
         opaque: dict = {}
+        firsts = self._firsts()
         for g in model.groups:
             if g.name not in self._visible or g.count <= 0:
                 continue
+            first = firsts[g.name]
             draw_key = self._classify(g)
             pipe = self._pipeline_of(draw_key)
             pane = self._windows.get(g.node.casefold()) if self._windows else None
-            if pipe.startswith(("blend", "decal_blend")):
-                self._draws_blend.append((draw_key, pipe, g.name, g.first, g.count))
+            if "blend" in pipe:
+                self._draws_blend.append((draw_key, pipe, g.name, first, g.count))
             else:
                 ranges = opaque.setdefault((draw_key, pipe), [])
-                if ranges and ranges[-1][0] + ranges[-1][1] == g.first:
+                if ranges and ranges[-1][0] + ranges[-1][1] == first:
                     ranges[-1] = (ranges[-1][0], ranges[-1][1] + g.count)
                 else:
-                    ranges.append((g.first, g.count))
+                    ranges.append((first, g.count))
             if pane is not None:
                 for prefix, material in ((_WIN, pane.outside), (_WIN_IN, pane.inside)):
                     if material is not None:
                         key = ("layered", prefix + g.node.casefold())
-                        self._draws_blend.append((key, self._pipeline_of(key), g.name, g.first, g.count))
+                        self._draws_blend.append((key, self._pipeline_of(key), g.name, first, g.count))
         self._draws_opaque = [(k, p, r) for (k, p), r in opaque.items()]
         self._shadow_key = None
+
+    def _settle(self):
+        self._settling = True
+        self._invalidate()
 
     def _invalidate(self):
         self._dirty = True
@@ -970,6 +1688,7 @@ class WgpuViewport(QWidget):
         if self._failed:
             return
         self._failed = True
+        mip_cache.set_uploader(None)
         print(f"[ERROR] model preview (wgpu): {message}")
         QTimer.singleShot(0, lambda: self.glError.emit(message))
 
@@ -980,21 +1699,9 @@ class WgpuViewport(QWidget):
             return False
         try:
             self._gpu = get_gpu(self._backend)
+            mip_cache.set_uploader(self._gpu.ready)
             self._gpu.pipes()
-            dev = self._gpu.device
-            self._sampler = dev.create_sampler(
-                address_mode_u="repeat", address_mode_v="repeat",
-                mag_filter="linear", min_filter="linear", mipmap_filter="linear",
-                max_anisotropy=8,
-            )
-            self._shadow_sampler = dev.create_sampler(
-                address_mode_u="clamp-to-edge", address_mode_v="clamp-to-edge",
-                mag_filter="linear", min_filter="linear", compare="less-equal",
-            )
-            self._env_sampler = dev.create_sampler(
-                address_mode_u="clamp-to-edge", address_mode_v="clamp-to-edge", address_mode_w="clamp-to-edge",
-                mag_filter="linear", min_filter="linear", mipmap_filter="linear",
-            )
+            self._stage = self._gpu.take_stage()
             dummy = QImage(1, 1, QImage.Format_RGBA8888)
             dummy.fill(QColor(255, 255, 255, 255))
             self._dummy_view = self._texture_view(dummy, False, ("dummy",))
@@ -1018,12 +1725,55 @@ class WgpuViewport(QWidget):
         hit = self._tex_cache.get(cache_key)
         if hit is not None:
             return hit[1]
+        if self._tex_spare:
+            try:
+                spare = self._tex_spare.pop((cache_key, int(image.cacheKey())), None)
+            except Exception:
+                spare = None
+            if spare is not None:
+                mip_cache.take(image)
+                self._gpu.ready.get(int(image.cacheKey()))
+                self._tex_cache[cache_key] = spare
+                self._tex_src[cache_key] = int(image.cacheKey())
+                return spare[1]
+        tex, view = self._upload_texture(image, srgb)
+        self._tex_cache[cache_key] = (tex, view)
+        try:
+            self._tex_src[cache_key] = int(image.cacheKey())
+        except Exception:
+            self._tex_src.pop(cache_key, None)
+        return view
+
+    def _upload_texture(self, image, srgb: bool) -> tuple:
         gpu = self._gpu
+        key = int(image.cacheKey())
+
+        def with_view(texture):
+            return texture, texture.create_view(format=texture.format + ("-srgb" if srgb else ""))
+        tex = self._tex_of.get(key)
+        if tex is not None:
+            return with_view(tex)
+        tex = gpu.ready.get(key)
+        if tex is not None:
+            if self._tex_skip:
+                tex = gpu.without_levels(tex, self._tex_skip)
+            self._tex_of[key] = tex
+            return with_view(tex)
+        chain, skip = mip_cache.take(image), self._tex_skip
+        try:
+            tex = self._tex_of[key] = (gpu.upload(chain[min(skip, len(chain) - 1):]) if chain
+                                       else gpu.upload_image(image, skip))
+            return with_view(tex)
+        except OSError:
+            raise
+        except Exception as e:
+            print(f"[DEBUG] wgpu: plain texture upload ({type(e).__name__}: {e})")
+        chain = chain or mip_cache.build_chain(image)
+        chain = chain[min(skip, len(chain) - 1):]
         wgpu, dev = gpu.wgpu, gpu.device
-        chain = mip_cache.take(image) or mip_cache.build_chain(image)
-        w, h = chain[0][0], chain[0][1]
         tex = dev.create_texture(
-            size=(w, h, 1), format="rgba8unorm-srgb" if srgb else "rgba8unorm", mip_level_count=len(chain),
+            size=(chain[0][0], chain[0][1], 1), format="rgba8unorm-srgb" if srgb else "rgba8unorm",
+            mip_level_count=len(chain),
             usage=wgpu.TextureUsage.TEXTURE_BINDING | wgpu.TextureUsage.COPY_DST,
         )
         for level, (lw, lh, data) in enumerate(chain):
@@ -1033,18 +1783,106 @@ class WgpuViewport(QWidget):
                 {"offset": 0, "bytes_per_row": lw * 4, "rows_per_image": lh},
                 (lw, lh, 1),
             )
-        view = tex.create_view()
-        self._tex_cache[cache_key] = (tex, view)
+        return tex, tex.create_view()
+
+    def _retire_texture(self, k):
+        entry = self._tex_cache.pop(k, None)
+        src = self._tex_src.pop(k, None)
+        if entry is not None and src is not None:
+            self._tex_spare[(k, src)] = entry
+
+    def _texture_images(self) -> list:
+        seen: dict = {}
+
+        def add(image, cap=None):
+            if image is None:
+                return
+            try:
+                if isinstance(image, BlockTexture):
+                    seen.setdefault(int(image.cacheKey()), functools.partial(self._gpu.bytes_of, image))
+                    return
+                if isinstance(image, QImage):
+                    if image.isNull():
+                        return
+                    key, w, h = int(image.cacheKey()), image.width(), image.height()
+                else:
+                    key, (h, w) = id(image), tuple(image.shape[:2])
+            except Exception:
+                return
+            if cap:
+                w, h = fit_texture_size(w, h, cap)
+            seen.setdefault(key, functools.partial(self._chain_bytes, int(w), int(h)))
+
+        for table in (self._layered, self._skin_tpl, getattr(self, "_scene_mats", None) or {}):
+            for loaded in table.values():
+                for image in (getattr(loaded, "images", None) or {}).values():
+                    add(image)
+        for images in (self._skin_images, self._variant_images):
+            for image in (images or {}).values():
+                add(image)
+        for material in (self._smat_materials or {}).values():
+            for name in ("albedo", "surface"):
+                add(getattr(material, name, None), 1024)
+        return list(seen.values())
+
+    @staticmethod
+    def _chain_bytes(w: int, h: int, skip: int) -> int:
+        total, level = 0, 0
+        while True:
+            if level >= skip:
+                total += w * h * 4
+            if w == 1 and h == 1:
+                return total
+            w, h, level = max(1, w // 2), max(1, h // 2), level + 1
+
+    def _texture_skip_for(self, budget) -> int:
+        if budget is None:
+            return 0
+        sizes = self._texture_images()
+        for skip in range(0, 8):
+            if sum(size(skip) for size in sizes) <= budget:
+                return skip
+        return 8
+
+    @staticmethod
+    def _says(owner) -> bool:
         try:
-            self._tex_src[cache_key] = int(image.cacheKey())
+            return bool(owner and owner())
         except Exception:
-            self._tex_src.pop(cache_key, None)
-        return view
+            return False
+
+    def _apply_texture_budget(self):
+        try:
+            skip = self._texture_skip_for(limits.vram_bytes())
+        except Exception as e:
+            print(f"[WARNING] model preview (wgpu): VRAM limit: {type(e).__name__}: {e}")
+            skip = 0
+        if skip == self._tex_skip:
+            return
+        if skip < self._tex_skip and self._says(self.materials_pending):
+            self._tex_budget_dirty = True
+            return
+        print(f"[DEBUG] model preview (wgpu): VRAM limit -> textures at 1/{2 ** skip} resolution")
+        self._tex_skip = skip
+        for k in [k for k in self._tex_cache if k[0] != ("dummy",)]:
+            self._tex_cache.pop(k, None)
+            self._tex_src.pop(k, None)
+        self._tex_spare.clear()
+        self._tex_of.clear()
+        self._mat_groups = {}
+
+    def _prune_spare(self):
+        if not self._tex_spare:
+            self._spare_layered_due = False
+            return
+        keep_layered = not self._spare_layered_due
+        self._tex_spare = {k: v for k, v in self._tex_spare.items()
+                           if keep_layered and k[0][0][:1] == ("layered",)}
+        self._spare_layered_due = False
 
     def _drop_textures(self, prefix: str):
         for k in [k for k in self._tex_cache if isinstance(k[0], tuple) and k[0][:1] == (prefix,)]:
-            del self._tex_cache[k]
-            self._tex_src.pop(k, None)
+            self._retire_texture(k)
 
     def _drop_changed_layered(self):
         want: dict = {}
@@ -1058,38 +1896,35 @@ class WgpuViewport(QWidget):
         for k in [k for k in self._tex_cache if isinstance(k[0], tuple) and k[0][:1] == ("layered",)]:
             vpath = k[0][1] if len(k[0]) > 1 else None
             if self._tex_src.get(k) not in want.get(vpath, ()):
-                del self._tex_cache[k]
-                self._tex_src.pop(k, None)
+                self._retire_texture(k)
 
     def _upload_environment(self):
         gpu = self._gpu
         wgpu, dev = gpu.wgpu, gpu.device
         cube = None
-        self._env_dynamic = False
+        self._env_dynamic = self._env_live = False
+        self._room_view = None
+        self._steady_known = False
         self._capture_key = None
+        self._player_ev = 0.0 if self._env_id == envmod.NEUTRAL else exposure_compensation()
         if self._env_id != envmod.NEUTRAL:
             cube = envmod.load_environment(self._env_id)
             if cube is not None and cube.compressed and not gpu.has_bc:
                 print("[WARNING] model preview: this GPU cannot sample BC6H cubemaps, using the neutral studio light")
                 cube = None
             if cube is None and envmod.load_scenery(self._env_id):
-                self._env_dynamic = True
-                tex = dev.create_texture(
-                    size=(_CAPTURE_SIZE, _CAPTURE_SIZE, 6), format=_HDR_FORMAT, mip_level_count=_CAPTURE_MIPS,
-                    dimension="2d",
-                    usage=wgpu.TextureUsage.TEXTURE_BINDING | wgpu.TextureUsage.RENDER_ATTACHMENT)
-                self._env_tex = tex
-                self._env_view = tex.create_view(dimension="cube")
+                self._env_dynamic = self._env_live = True
+                capture = self._stage.capture.get()
+                self._capture_bgs = capture["bgs"]
+                self._env_tex, self._env_view = capture["env"], capture["env_view"]
                 self._env_info = (_CAPTURE_MIPS - 1, 0, _CAPTURE_MIPS - 1)
                 self._env_label = envmod.ENVIRONMENTS[self._env_id][0]
-                if self._sh_buf is None:
-                    self._sh_buf = dev.create_buffer(size=9 * 16,
-                                                     usage=wgpu.BufferUsage.STORAGE | wgpu.BufferUsage.COPY_DST)
-                dev.queue.write_buffer(self._sh_buf, 0, bytes(9 * 16))
+                dev.queue.write_buffer(self._stage.sh_buf, 0, bytes(9 * 16))
                 self._frame_bg = None
                 print(f"[DEBUG] model preview (wgpu): environment {self._env_label}: live capture "
                       f"{_CAPTURE_SIZE}px (no baked cubemap)")
                 return
+        baked = cube is not None
         if cube is None:
             cube = envmod.neutral_environment()
         self._env_label = cube.label
@@ -1114,6 +1949,14 @@ class WgpuViewport(QWidget):
 
         self._compute_sh(cube.size, cube.mips)
         self._frame_bg = None
+        if baked:
+            self._room_view, self._room_info = self._env_view, self._env_info
+            if envmod.is_whole_level(self._env_id):
+                self._env_live = True
+                capture = self._stage.capture.get()
+                self._capture_bgs = self._stage.capture_groups(capture, self._room_view, self._stage.sh_buf)
+                self._env_view = capture["env_view"]
+                self._env_info = (_CAPTURE_MIPS - 1, 0, _CAPTURE_MIPS - 1)
         print(f"[DEBUG] model preview (wgpu): environment {cube.label} {cube.size}px {cube.format} "
               f"{cube.mips}/{cube.full_mips} mips")
 
@@ -1121,14 +1964,12 @@ class WgpuViewport(QWidget):
         gpu = self._gpu
         wgpu, dev = gpu.wgpu, gpu.device
         pipes = gpu.pipes()
-        if self._sh_buf is None:
-            self._sh_buf = dev.create_buffer(size=9 * 16, usage=wgpu.BufferUsage.STORAGE | wgpu.BufferUsage.COPY_DST)
         mip = float(max(0, min(mips - 1, int(math.log2(max(1, size))) - 5)))
         params = dev.create_buffer_with_data(data=struct.pack("<4f", mip, 0, 0, 0), usage=wgpu.BufferUsage.UNIFORM)
         bg = dev.create_bind_group(layout=pipes.bgl_sh, entries=[
             {"binding": 0, "resource": self._env_view},
-            {"binding": 1, "resource": self._env_sampler},
-            {"binding": 2, "resource": {"buffer": self._sh_buf, "offset": 0, "size": 9 * 16}},
+            {"binding": 1, "resource": self._stage.env_sampler},
+            {"binding": 2, "resource": {"buffer": self._stage.sh_buf, "offset": 0, "size": 9 * 16}},
             {"binding": 3, "resource": {"buffer": params, "offset": 0, "size": 16}},
         ])
         enc = dev.create_command_encoder()
@@ -1139,11 +1980,15 @@ class WgpuViewport(QWidget):
         cp.end()
         dev.queue.submit([enc.finish()])
 
-    def _frame_bytes(self, view_proj: np.ndarray, cam: np.ndarray) -> bytes:
-        full, dropped, uploaded = self._env_info
+    def _frame_bytes(self, view_proj: np.ndarray, cam: np.ndarray, room: bool = False) -> bytes:
+        baked = room and self._room_view is not None
+        full, dropped, uploaded = self._room_info if baked else self._env_info
         paints = list(self._paints[:3]) or [bngm.DEFAULT_PAINT]
         while len(paints) < 3:
             paints.append(paints[-1])
+        if self._paint_colors:
+            paints = [replace(p, base_color=c) for p, c in zip(paints, self._paint_colors)] \
+                + paints[len(self._paint_colors):]
         colors = b"".join(struct.pack("<4f", *_srgb_to_linear(p.base_color), 1.0) for p in paints)
         data = b"".join(struct.pack("<4f", p.roughness, p.metallic, p.clearcoat, p.clearcoat_roughness)
                         for p in paints)
@@ -1153,9 +1998,15 @@ class WgpuViewport(QWidget):
             inv = np.eye(4)
         return (_gpu_bytes(view_proj) + _gpu_bytes(inv)
                 + struct.pack("<4f", *cam[:3], float(full))
-                + struct.pack("<4f", 1.0, float(dropped), 0.0, float(uploaded))
+                + struct.pack("<4f", -1.0 if baked else 1.0, float(dropped), 0.0, float(uploaded))
                 + colors + data + struct.pack("<4f", *self._ambient())
-                + struct.pack("<4f", math.cos(self._world_yaw), math.sin(self._world_yaw), 0.0, 0.0))
+                + struct.pack("<4f", math.cos(self._world_yaw), math.sin(self._world_yaw),
+                              _FIXED_EXPOSURE.get(self._env_id, 0.0), self._room_light()))
+
+    def _room_light(self) -> float:
+        if self._env_id in (envmod.NEUTRAL, envmod.SHOWROOM_LEGACY):
+            return 0.0
+        return _ROOM_LIGHT_FLAT if self._env_dynamic else _ROOM_LIGHT_BAKED
 
     def _ambient(self) -> tuple:
         if not self._env_dynamic:
@@ -1213,7 +2064,7 @@ class WgpuViewport(QWidget):
     def _opaque_bundle(self, pipes):
         if not self._bundles_ok or self._vbuf is None or not self._draws_opaque:
             return None
-        groups = tuple(self._bind_group_for(k) for k, _p, _r in self._draws_opaque)
+        groups = tuple(self._bind_groups_for(k) for k, _p, _r in self._draws_opaque)
         key = (self._vbuf, self._draws_opaque, self._frame_bg) + groups
         old = self._bundle_key
         if (self._bundle is not None and old is not None and len(old) == len(key)
@@ -1225,9 +2076,9 @@ class WgpuViewport(QWidget):
             be.set_bind_group(0, self._frame_bg)
             be.set_vertex_buffer(0, self._vbuf)
             be.set_vertex_buffer(1, self._cbuf)
-            for (draw_key, pipe, ranges), group in zip(self._draws_opaque, groups):
+            for (draw_key, pipe, ranges), material in zip(self._draws_opaque, groups):
                 be.set_pipeline(getattr(pipes, pipe))
-                be.set_bind_group(1, group)
+                _set_material(be, material)
                 for first, count in ranges:
                     be.draw(count, 1, first, 0)
             self._bundle = be.finish()
@@ -1250,13 +2101,16 @@ class WgpuViewport(QWidget):
             if frame is not None:
                 pos = frame.world_to_preview(light.position) + np.array([0.0, gy, 0.0])
                 travel = frame.dir_to_preview(light.direction)
+                axes = [frame.dir_to_preview(axis) for axis in light.mask_axes]
             else:
                 sx, sy, sz = rig.spawn
                 px, py, pz = (light.position[0] - sx, light.position[1] - sy, light.position[2] - sz)
                 dx, dy, dz = light.direction
                 pos, travel = np.array([px, pz + gy, -py]), np.array([dx, dz, -dy])
+                axes = [np.array([x, z, -y]) for x, y, z in light.mask_axes]
             out.append((light.kind, pos, travel, light.color,
-                        light.brightness, light.radius, light.cos_outer, light.inv_falloff, light.shadows))
+                        light.brightness, light.radius, light.cos_outer, light.inv_falloff, light.shadows,
+                        light.mask, axes))
         return out
 
     @staticmethod
@@ -1280,6 +2134,14 @@ class WgpuViewport(QWidget):
         far = d * 4.0 + radius * 4.0
         return _perspective(2.0 * half, 1.0, near, far) @ self._look_at(eye, center)
 
+    def _upload_masks(self):
+        rig = None if self._env_id == envmod.NEUTRAL else envmod.load_lights(self._env_id)
+        size = envmod.MASK_SIZE
+        for layer, picture in enumerate(rig.masks if rig is not None else ()):
+            self._gpu.device.queue.write_texture(
+                {"texture": self._stage.masks, "mip_level": 0, "origin": (0, 0, layer)}, picture,
+                {"offset": 0, "bytes_per_row": size * 4, "rows_per_image": size}, (size, size, 1))
+
     def _prepare_level(self):
         bounds = self._shown_bounds()
         gy = float(bounds[0][1]) if bounds is not None else 0.0
@@ -1292,6 +2154,7 @@ class WgpuViewport(QWidget):
         if key == self._shadow_key:
             return gy, False
         self._shadow_key = key
+        self._upload_masks()
         plan = []
         sky_layer = -1.0
         sky_vp = np.eye(4)
@@ -1303,7 +2166,7 @@ class WgpuViewport(QWidget):
             plan.append((-1, sky_vp))
             sky_layer = 0.0
         recs = []
-        for i, (kind, pos, direction, color, bright, rad, cos_o, inv_f, casts) in enumerate(lights):
+        for i, (kind, pos, direction, color, bright, rad, cos_o, inv_f, casts, mask, axes) in enumerate(lights):
             layer = -1.0
             vp = np.eye(4)
             if casts and bounds is not None and self._draws_opaque and len(plan) < _MAX_SHADOWS:
@@ -1318,26 +2181,27 @@ class WgpuViewport(QWidget):
                     plan.append((i, vp))
             inv_r = 0.0 if kind == envmod.DIRECTIONAL else 1.0 / max(rad, 1e-6)
             recs.append(struct.pack("<16f", *pos, inv_r, *direction, float(kind), *color, bright,
-                                    cos_o, inv_f, layer, 0.0) + _gpu_bytes(vp))
+                                    cos_o, inv_f, layer, float(mask)) + _gpu_bytes(vp)
+                        + struct.pack("<8f", *axes[0], 0.0, *axes[1], 0.0))
         head = struct.pack("<4f", float(len(recs)), sky_layer, 1.0 / _SHADOW_SIZE, 0.0) + _gpu_bytes(sky_vp)
         self._light_data = head + b"".join(recs)
         self._shadow_plan = plan
         return gy, True
 
     def _draw_shadows(self, enc):
-        gpu = self._gpu
+        gpu, stage = self._gpu, self._stage
         dev = gpu.device
         pipes = gpu.pipes()
         for layer, (_light, vp) in enumerate(self._shadow_plan):
-            dev.queue.write_buffer(self._shadow_ubo, 256 * layer, _gpu_bytes(vp))
+            dev.queue.write_buffer(stage.shadow_ubo, 256 * layer, _gpu_bytes(vp))
         for layer in range(len(self._shadow_plan)):
             rp = enc.begin_render_pass(color_attachments=[], depth_stencil_attachment={
-                "view": self._shadow_views[layer], "depth_clear_value": 1.0,
+                "view": stage.shadow_views[layer], "depth_clear_value": 1.0,
                 "depth_load_op": "clear", "depth_store_op": "store",
             })
             if self._vbuf is not None:
                 rp.set_pipeline(pipes.shadow)
-                rp.set_bind_group(0, self._shadow_bgs[layer])
+                rp.set_bind_group(0, stage.shadow_bgs[layer])
                 rp.set_vertex_buffer(0, self._vbuf)
                 for _key, _pipe, ranges in self._draws_opaque:
                     for first, count in ranges:
@@ -1347,6 +2211,7 @@ class WgpuViewport(QWidget):
     def _prepare_scene(self, gy: float):
         if self._scene_env != self._env_id:
             self._scene_env = self._env_id
+            self._tex_budget_dirty = True
             self._scene_meshes = [] if self._env_id == envmod.NEUTRAL else envmod.load_scenery(self._env_id)
             self._scene_mats = {}
             for mesh in self._scene_meshes:
@@ -1392,7 +2257,7 @@ class WgpuViewport(QWidget):
             block[:, 4] = 1.0
             blocks.append(block)
             cblocks.append(np.full((6, 4), 255, dtype=np.uint8))
-            draws.append((("catcher",), "opaque", 0, 6, ""))
+            draws.append((("catcher",), "catcher", 0, 6, ""))
         data = np.ascontiguousarray(np.concatenate(blocks, axis=0), dtype=np.float32)
         self._scene_extent = float(np.abs(data[:, 0:3]).max()) if len(data) else 100.0
         gpu = self._gpu
@@ -1417,58 +2282,14 @@ class WgpuViewport(QWidget):
                     continue
                 pipe = "cap_" + pipe
             rp.set_pipeline(getattr(pipes, pipe))
-            rp.set_bind_group(1, self._bind_group_for(draw_key))
+            _set_material(rp, self._bind_groups_for(draw_key))
             rp.draw(count, 1, first, 0)
 
     def _capture_environment(self, center: np.ndarray):
         gpu = self._gpu
-        wgpu, dev = gpu.wgpu, gpu.device
+        dev = gpu.device
         pipes = gpu.pipes()
-        c = self._capture
-        if c is None:
-            c = {}
-            c["depth"] = dev.create_texture(size=(_CAPTURE_SIZE, _CAPTURE_SIZE, 1), format=_DEPTH_FORMAT,
-                                            usage=wgpu.TextureUsage.RENDER_ATTACHMENT)
-            c["depth_view"] = c["depth"].create_view()
-            black = dev.create_texture(size=(1, 1, 6), format=_HDR_FORMAT, dimension="2d",
-                                       usage=wgpu.TextureUsage.TEXTURE_BINDING | wgpu.TextureUsage.COPY_DST)
-            for face in range(6):
-                dev.queue.write_texture({"texture": black, "mip_level": 0, "origin": (0, 0, face)},
-                                        bytes(8), {"offset": 0, "bytes_per_row": 8, "rows_per_image": 1}, (1, 1, 1))
-            c["black"] = black.create_view(dimension="cube")
-            c["sh"] = dev.create_buffer_with_data(data=bytes(9 * 16), usage=wgpu.BufferUsage.STORAGE)
-            c["ubo"] = dev.create_buffer(size=_FRAME_STRIDE * 6, usage=wgpu.BufferUsage.UNIFORM | wgpu.BufferUsage.COPY_DST)
-            c["ds_sampler"] = dev.create_sampler(mag_filter="linear", min_filter="linear")
-            c["rad"] = dev.create_texture(
-                size=(_CAPTURE_SIZE, _CAPTURE_SIZE, 6), format=_HDR_FORMAT, mip_level_count=_CAPTURE_MIPS,
-                dimension="2d", usage=wgpu.TextureUsage.TEXTURE_BINDING | wgpu.TextureUsage.RENDER_ATTACHMENT)
-            c["rad_view"] = c["rad"].create_view(dimension="cube")
-            c["pf_ubo"] = dev.create_buffer(size=256 * 6 * _CAPTURE_MIPS,
-                                            usage=wgpu.BufferUsage.UNIFORM | wgpu.BufferUsage.COPY_DST)
-            params = bytearray(256 * 6 * _CAPTURE_MIPS)
-            for mip in range(_CAPTURE_MIPS):
-                for face in range(6):
-                    struct.pack_into("<4f", params, 256 * (mip * 6 + face), float(face),
-                                     mip / (_CAPTURE_MIPS - 1), float(_CAPTURE_SIZE),
-                                     float(max(1, _CAPTURE_SIZE >> mip)))
-            dev.queue.write_buffer(c["pf_ubo"], 0, bytes(params))
-            c["pf_bgs"] = [dev.create_bind_group(layout=pipes.bgl_pf, entries=[
-                {"binding": 0, "resource": c["rad_view"]},
-                {"binding": 1, "resource": self._env_sampler},
-                {"binding": 2, "resource": {"buffer": c["pf_ubo"], "offset": 256 * i, "size": 16}},
-            ]) for i in range(6 * _CAPTURE_MIPS)]
-            self._capture = c
-        if c.get("frame_light") is not self._light_buf or c.get("frame_shadow") is not self._shadow_view:
-            c["frame_light"], c["frame_shadow"] = self._light_buf, self._shadow_view
-            c["bgs"] = [dev.create_bind_group(layout=pipes.bgl_frame, entries=[
-                {"binding": 0, "resource": {"buffer": c["ubo"], "offset": _FRAME_STRIDE * f, "size": _FRAME_SIZE}},
-                {"binding": 1, "resource": c["black"]},
-                {"binding": 2, "resource": self._env_sampler},
-                {"binding": 3, "resource": {"buffer": c["sh"], "offset": 0, "size": 9 * 16}},
-                {"binding": 4, "resource": {"buffer": self._light_buf, "offset": 0, "size": _LIGHT_BUF_SIZE}},
-                {"binding": 5, "resource": self._shadow_view},
-                {"binding": 6, "resource": self._shadow_sampler},
-            ]) for f in range(6)]
+        c = self._stage.capture.get()
 
         cy, sy = math.cos(self._world_yaw), math.sin(self._world_yaw)
 
@@ -1483,56 +2304,52 @@ class WgpuViewport(QWidget):
             view = np.eye(4)
             view[0, :3], view[1, :3], view[2, :3] = r, -d, -f
             view[:3, 3] = -view[:3, :3] @ center
-            dev.queue.write_buffer(c["ubo"], _FRAME_STRIDE * face, self._frame_bytes(proj @ view, center))
-            target = c["rad"].create_view(dimension="2d", base_mip_level=0, mip_level_count=1,
-                                          base_array_layer=face, array_layer_count=1)
+            dev.queue.write_buffer(c["ubo"], _FRAME_STRIDE * face, self._frame_bytes(proj @ view, center, True))
             rp = enc.begin_render_pass(
-                color_attachments=[{"view": target, "clear_value": (0.0, 0.0, 0.0, 1.0),
+                color_attachments=[{"view": c["rad_faces"][face], "clear_value": (0.0, 0.0, 0.0, 1.0),
                                     "load_op": "clear", "store_op": "store"}],
                 depth_stencil_attachment={"view": c["depth_view"], "depth_clear_value": 1.0,
                                           "depth_load_op": "clear", "depth_store_op": "discard"})
             rp.set_viewport(0, 0, _CAPTURE_SIZE, _CAPTURE_SIZE, 0.0, 1.0)
-            rp.set_bind_group(0, c["bgs"][face])
+            rp.set_bind_group(0, self._capture_bgs[face])
             self._draw_scene(rp, pipes, blended=False, capture=True)
             self._draw_scene(rp, pipes, blended=True, capture=True)
             rp.end()
-        for mip in range(1, _CAPTURE_MIPS):
-            for face in range(6):
-                src = c["rad"].create_view(dimension="2d", base_mip_level=mip - 1, mip_level_count=1,
-                                           base_array_layer=face, array_layer_count=1)
-                dst = c["rad"].create_view(dimension="2d", base_mip_level=mip, mip_level_count=1,
-                                           base_array_layer=face, array_layer_count=1)
-                bg = dev.create_bind_group(layout=pipes.bgl_ds, entries=[
-                    {"binding": 0, "resource": src}, {"binding": 1, "resource": c["ds_sampler"]}])
-                rp = enc.begin_render_pass(color_attachments=[{
-                    "view": dst, "clear_value": (0.0, 0.0, 0.0, 1.0), "load_op": "clear", "store_op": "store"}])
-                rp.set_pipeline(pipes.downsample)
-                rp.set_bind_group(0, bg)
-                rp.draw(3, 1, 0, 0)
-                rp.end()
+        for dst, bg in zip(c["rad_faces"][6:], c["ds_bgs"]):
+            rp = enc.begin_render_pass(color_attachments=[{
+                "view": dst, "clear_value": (0.0, 0.0, 0.0, 1.0), "load_op": "clear", "store_op": "store"}])
+            rp.set_pipeline(pipes.downsample)
+            rp.set_bind_group(0, bg)
+            rp.draw(3, 1, 0, 0)
+            rp.end()
         for mip in range(_CAPTURE_MIPS):
             size = max(1, _CAPTURE_SIZE >> mip)
             for face in range(6):
-                dst = self._env_tex.create_view(dimension="2d", base_mip_level=mip, mip_level_count=1,
-                                                base_array_layer=face, array_layer_count=1)
                 rp = enc.begin_render_pass(color_attachments=[{
-                    "view": dst, "clear_value": (0.0, 0.0, 0.0, 1.0), "load_op": "clear", "store_op": "store"}])
+                    "view": c["env_faces"][mip * 6 + face], "clear_value": (0.0, 0.0, 0.0, 1.0),
+                    "load_op": "clear", "store_op": "store"}])
                 rp.set_viewport(0, 0, size, size, 0.0, 1.0)
                 rp.set_pipeline(pipes.prefilter)
                 rp.set_bind_group(0, c["pf_bgs"][mip * 6 + face])
                 rp.draw(3, 1, 0, 0)
                 rp.end()
         dev.queue.submit([enc.finish()])
-        self._compute_sh(_CAPTURE_SIZE, _CAPTURE_MIPS)
+        if self._env_dynamic:
+            self._compute_sh(_CAPTURE_SIZE, _CAPTURE_MIPS)
 
     def _skin_group(self, images: dict, material, prefix: str):
-        gpu = self._gpu
-        has = lambda n: n in images
         srgb = {"albedo": True, "detail": False, "palette": True, "surface": False, "under": True, "mask": False}
-        views = []
+        views, drawn = [], set()
         for n in ("albedo", "detail", "palette", "surface", "under", "mask"):
-            views.append(self._texture_view(images[n], srgb[n], (prefix, n, id(images[n])))
-                         if has(n) else self._dummy_view)
+            view = self._dummy_view
+            if n in images:
+                try:
+                    view = self._texture_view(images[n], srgb[n], (prefix, n, id(images[n])))
+                    drawn.add(n)
+                except OSError as e:
+                    print(f"[WARNING] model preview (wgpu): the skin's {n} texture is not drawn: {e}")
+            views.append(view)
+        has = drawn.__contains__
         uv_flags = 0.0
         if material is not None:
             if has("mask"):
@@ -1550,10 +2367,11 @@ class WgpuViewport(QWidget):
             mat_vals = (0.6, 0.0, 0.0, 0.0)
             det = (1.0, 1.0, 0.0, 0.0)
         pal = [_srgb_to_linear(c) for c in self._palette_colors] + [(1.0, 1.0, 1.0)] * 3
+        top_down = has("albedo") and _top_down(views[0].texture)
         skin = (
             (1.0 if has("albedo") else 0.0, 1.0 if has("detail") else 0.0,
              1.0 if has("surface") else 0.0, 1.0 if has("palette") else 0.0),
-            (1.0 if has("under") else 0.0, 1.0 if has("mask") else 0.0, uv_flags, 0.0),
+            (1.0 if has("under") else 0.0, 1.0 if has("mask") else 0.0, uv_flags, 1.0 if top_down else 0.0),
             mat_vals, det, (*pal[0], 0.0), (*pal[1], 0.0), (*pal[2], 0.0),
         )
         flags = S.F_CLEARCOAT
@@ -1573,22 +2391,28 @@ class WgpuViewport(QWidget):
             material = loaded.material
             slot_of: dict = {}
             views = []
+            slots = self._gpu.pipes().slots
             for vpath in material.textures():
-                if len(views) >= self._gpu.slots:
+                if len(views) >= slots:
                     print(f"[WARNING] model preview (wgpu): {material.name}: more maps than texture slots, "
                           f"{vpath} not drawn")
                     continue
                 if vpath in (SKIN_VPATH, VARIANT_VPATH):
                     images = self._skin_images if vpath == SKIN_VPATH else self._variant_images
                     image, cache = images.get("albedo"), ("skin" if vpath == SKIN_VPATH else "variant", "tpl")
-                elif str(draw_key[1]).startswith(_WIN):
-                    image, cache = loaded.images.get(vpath), ("window", vpath)
                 else:
-                    image, cache = loaded.images.get(vpath), ("layered", vpath)
+                    image = as_drawn(loaded, vpath)
+                    cache = ("window" if str(draw_key[1]).startswith(_WIN) else "layered", vpath)
                 if image is None:
                     continue
-                slot_of[vpath] = len(views)
-                views.append(self._texture_view(image, bool(loaded.srgb.get(vpath)), cache))
+                cache += getattr(image, "channels", 4), image.width()
+                try:
+                    view = self._texture_view(image, bool(loaded.srgb.get(vpath)), cache)
+                except OSError as e:
+                    print(f"[WARNING] model preview (wgpu): {material.name}: {vpath} not drawn: {e}")
+                    continue
+                slot_of[vpath] = len(views) | (S.TOP_DOWN if _top_down(view.texture) else 0)
+                views.append(view)
             layers = b"".join(_layer_bytes(layer, slot_of) for layer in material.layers[:4])
             flags = 0
             if material.alpha_test:
@@ -1641,7 +2465,7 @@ class WgpuViewport(QWidget):
         color = self._plain_base if kind == "plain" else self._base
         return _mat_bytes(S.MODE_FLAT, 0, flat=_srgb_to_linear(color), flat_rough=0.55), []
 
-    def _bind_group_for(self, draw_key: tuple):
+    def _bind_groups_for(self, draw_key: tuple) -> tuple:
         entry = self._mat_groups.get(draw_key)
         if entry is not None:
             return entry[1]
@@ -1653,20 +2477,30 @@ class WgpuViewport(QWidget):
             struct.pack_into("<4f", data, 48 + 4 * _LAYER_SIZE + 32, 0.05, 0.0, 1.0, 0.0)
             struct.pack_into("<4f", data, 48 + 4 * _LAYER_SIZE + 48, 1.0, 1.0, 0.02, 0.0)
             data = bytes(data)
-        ubuf = dev.create_buffer_with_data(data=data, usage=wgpu.BufferUsage.UNIFORM)
-        views = list(views) + [self._dummy_view] * (gpu.slots - len(views))
+        ubuf = dev.create_buffer_with_data(
+            data=data, usage=wgpu.BufferUsage.UNIFORM | wgpu.BufferUsage.STORAGE)
+        pipes = gpu.pipes()
+        views = (list(views) + [self._dummy_view] * (pipes.slots - len(views)))[:pipes.slots]
+        record = {"buffer": ubuf, "offset": 0, "size": _MAT_SIZE}
         entries = [
-            {"binding": 0, "resource": {"buffer": ubuf, "offset": 0, "size": _MAT_SIZE}},
-            {"binding": 1, "resource": self._sampler},
+            {"binding": 0, "resource": record},
+            {"binding": 1, "resource": self._stage.sampler},
+            {"binding": 2, "resource": record},
         ]
-        entries += [{"binding": 2 + i, "resource": v} for i, v in enumerate(views[:gpu.slots])]
-        group = dev.create_bind_group(layout=gpu.pipes().bgl_mat, entries=entries)
-        self._mat_groups[draw_key] = (ubuf, group)
-        return group
+        if pipes.bgl_maps is None:
+            entries += [{"binding": S.FIRST_MAP + i, "resource": v} for i, v in enumerate(views)]
+        groups = (dev.create_bind_group(layout=pipes.bgl_mat, entries=entries),)
+        if pipes.bgl_maps is not None:
+            groups += (wgpu_raw.array_group(dev, pipes.bgl_maps, views),)
+        self._mat_groups[draw_key] = (ubuf, groups)
+        return groups
 
     def _upload(self):
         gpu = self._gpu
         wgpu, dev = gpu.wgpu, gpu.device
+        self._prune_spare()
+        budget_check = (self._tex_budget_dirty or self._skin_dirty or self._variant_dirty
+                        or self._layered_dirty or self._smat_dirty)
         if self._model_dirty:
             self._model_dirty = False
             self._vbuf = None
@@ -1684,6 +2518,7 @@ class WgpuViewport(QWidget):
                 self._vbuf = dev.create_buffer_with_data(data=data.tobytes(), usage=wgpu.BufferUsage.VERTEX)
                 self._cbuf = dev.create_buffer_with_data(data=b"\xff" * (4 * data.shape[0]),
                                                          usage=wgpu.BufferUsage.VERTEX)
+                self._uploaded = {g.name: g.first for g in self._model.groups if g.count > 0}
         if self._env_dirty:
             self._env_dirty = False
             self._upload_environment()
@@ -1697,49 +2532,25 @@ class WgpuViewport(QWidget):
             self._drop_textures("variant")
             self._mat_groups = {k: v for k, v in self._mat_groups.items()
                                 if k != ("variant",) and not _is_tpl_key(k)}
+        if self._layered_dirty or self._skin_tpl_dirty:
+            self._skin_tpl_dirty = False
+            self._drop_changed_layered()
         if self._layered_dirty:
             self._layered_dirty = False
-            self._drop_changed_layered()
             self._mat_groups = {k: v for k, v in self._mat_groups.items() if k[0] != "layered"}
+        if self._layered:
+            self._spare_layered_due = True
+        if budget_check:
+            self._tex_budget_dirty = False
+            self._apply_texture_budget()
         if self._smat_dirty:
             self._smat_dirty = False
             self._drop_textures("legacy")
             self._mat_groups = {k: v for k, v in self._mat_groups.items() if k[0] != "legacy"}
-        if self._frame_ubo is None:
-            self._frame_ubo = dev.create_buffer(size=_FRAME_SIZE,
-                                                usage=wgpu.BufferUsage.UNIFORM | wgpu.BufferUsage.COPY_DST)
-            self._ex_buf = dev.create_buffer(size=16, usage=wgpu.BufferUsage.STORAGE | wgpu.BufferUsage.COPY_DST
-                                             | wgpu.BufferUsage.COPY_SRC)
-            self._still_ex_buf = dev.create_buffer(size=16, usage=wgpu.BufferUsage.STORAGE
-                                                   | wgpu.BufferUsage.COPY_DST)
-            self._still_targets = None
-            self._ex_ubo = dev.create_buffer(size=48, usage=wgpu.BufferUsage.UNIFORM | wgpu.BufferUsage.COPY_DST)
-            self._light_buf = dev.create_buffer(size=_LIGHT_BUF_SIZE,
-                                                usage=wgpu.BufferUsage.STORAGE | wgpu.BufferUsage.COPY_DST)
-            self._shadow_tex = dev.create_texture(
-                size=(_SHADOW_SIZE, _SHADOW_SIZE, _MAX_SHADOWS), format=_SHADOW_FORMAT, dimension="2d",
-                usage=wgpu.TextureUsage.RENDER_ATTACHMENT | wgpu.TextureUsage.TEXTURE_BINDING)
-            self._shadow_view = self._shadow_tex.create_view(dimension="2d-array")
-            self._shadow_views = [self._shadow_tex.create_view(dimension="2d", base_array_layer=i,
-                                                               array_layer_count=1)
-                                  for i in range(_MAX_SHADOWS)]
-            self._shadow_ubo = dev.create_buffer(size=256 * _MAX_SHADOWS,
-                                                 usage=wgpu.BufferUsage.UNIFORM | wgpu.BufferUsage.COPY_DST)
-            self._shadow_bgs = [dev.create_bind_group(layout=gpu.pipes().bgl_shadow, entries=[
-                {"binding": 0, "resource": {"buffer": self._shadow_ubo, "offset": 256 * i, "size": 64}}])
-                for i in range(_MAX_SHADOWS)]
-            self._shadow_key = None
-            self._frame_bg = None
         if self._frame_bg is None:
-            self._frame_bg = dev.create_bind_group(layout=gpu.pipes().bgl_frame, entries=[
-                {"binding": 0, "resource": {"buffer": self._frame_ubo, "offset": 0, "size": _FRAME_SIZE}},
-                {"binding": 1, "resource": self._env_view},
-                {"binding": 2, "resource": self._env_sampler},
-                {"binding": 3, "resource": {"buffer": self._sh_buf, "offset": 0, "size": 9 * 16}},
-                {"binding": 4, "resource": {"buffer": self._light_buf, "offset": 0, "size": _LIGHT_BUF_SIZE}},
-                {"binding": 5, "resource": self._shadow_view},
-                {"binding": 6, "resource": self._shadow_sampler},
-            ])
+            stage = self._stage
+            self._frame_bg = stage.frame_group(stage.frame_ubo, 0, self._env_view, stage.sh_buf)
+            self._room_bg = stage.frame_group(stage.room_ubo, 0, self._room_view or self._env_view, stage.sh_buf)
 
     def _ensure_targets(self, w: int, h: int, slot: str = "_targets") -> dict:
         current = getattr(self, slot)
@@ -1760,7 +2571,7 @@ class WgpuViewport(QWidget):
         ldr = dev.create_texture(size=(pw, h, 1), format=_LDR_FORMAT, usage=att | wgpu.TextureUsage.COPY_SRC)
         readback = dev.create_buffer(size=pw * 4 * h, usage=wgpu.BufferUsage.MAP_READ | wgpu.BufferUsage.COPY_DST)
         hdr_view = hdr.create_view()
-        ex_buf = self._ex_buf if slot == "_targets" else self._still_ex_buf
+        ex_buf = self._stage.ex_buf if slot == "_targets" else self._stage.still_ex_buf
         t = {
             "w": w, "h": h, "pw": pw, "msaa": msaa, "msaa_view": msaa.create_view(),
             "hdr": hdr, "hdr_view": hdr_view, "depth": depth, "depth_view": depth.create_view(),
@@ -1769,14 +2580,63 @@ class WgpuViewport(QWidget):
         t["ex_bg"] = dev.create_bind_group(layout=pipes.bgl_exposure, entries=[
             {"binding": 0, "resource": hdr_view},
             {"binding": 1, "resource": {"buffer": ex_buf, "offset": 0, "size": 16}},
-            {"binding": 2, "resource": {"buffer": self._ex_ubo, "offset": 0, "size": 48}},
+            {"binding": 2, "resource": {"buffer": self._stage.ex_ubo, "offset": 0, "size": 48}},
         ])
-        t["tm_bg"] = dev.create_bind_group(layout=pipes.bgl_tonemap, entries=[
-            {"binding": 0, "resource": hdr_view},
-            {"binding": 1, "resource": {"buffer": ex_buf, "offset": 0, "size": 16}},
-        ])
+        self._finish_targets(t, ex_buf)
         setattr(self, slot, t)
         return t
+
+    def _finish_targets(self, t: dict, ex_buf) -> None:
+        gpu = self._gpu
+        wgpu, dev = gpu.wgpu, gpu.device
+        pipes, w, h = gpu.pipes(), t["w"], t["h"]
+        size = wgpu.BufferUsage.STORAGE
+        qw, qh = max(1, w // 4), max(1, h // 4)
+        tiles = (qw + 63) // 64, (qh + 63) // 64
+        lengths = {"sharp": qw * qh * 4, "soft": qw * qh * 8, "grid": tiles[0] * tiles[1] * 32 * 8}
+        buffers = {}
+        for key, length in lengths.items():
+            t[key] = dev.create_buffer(size=length, usage=size)
+            buffers[key] = {"buffer": t[key], "offset": 0, "size": length}
+        exposure = {"buffer": ex_buf, "offset": 0, "size": 16}
+        numbers = {"buffer": self._stage.ex_ubo, "offset": 0, "size": 48}
+        sampler = self._stage.env_sampler
+
+        levels = max(1, int(math.log2(max(w, h, 1))) - 2)
+        hw, hh = max(1, w // 2), max(1, h // 2)
+        levels = min(levels, int(math.log2(max(hw, hh))) + 1)
+        usage = wgpu.TextureUsage.STORAGE_BINDING | wgpu.TextureUsage.TEXTURE_BINDING
+
+        def chain(count):
+            texture = dev.create_texture(size=(hw, hh, 1), format=_HDR_FORMAT, usage=usage, mip_level_count=count)
+            return texture, [texture.create_view(base_mip_level=i, mip_level_count=1) for i in range(count)]
+
+        def groups(level, group):
+            return (max(1, hw >> level) + 7) // 8, (max(1, hh >> level) + 7) // 8, group
+
+        def bind(layout, resources):
+            return dev.create_bind_group(layout=layout, entries=[
+                {"binding": i, "resource": r} for i, r in enumerate(resources)])
+
+        t["halo_down"], down = chain(levels)
+        steps = [(pipes.cs_first, *groups(0, bind(pipes.bgl_bloom_first, (
+            t["hdr_view"], exposure, numbers, sampler, buffers["soft"], buffers["grid"], down[0]))))]
+        for i in range(1, levels):
+            steps.append((pipes.cs_down, *groups(i, bind(pipes.bgl_bloom, (
+                down[i - 1], down[i - 1], sampler, down[i])))))
+        halo = down[-1]
+        if levels > 1:
+            t["halo_up"], up = chain(levels - 1)
+            for i in range(levels - 2, -1, -1):
+                steps.append((pipes.cs_up, *groups(i, bind(pipes.bgl_bloom, (halo, down[i], sampler, up[i])))))
+                halo = up[i]
+        local = bind(pipes.bgl_local, (t["hdr_view"], exposure, numbers,
+                                       buffers["sharp"], buffers["soft"], buffers["grid"]))
+        area = (qw + 7) // 8, (qh + 7) // 8
+        t["finish"] = [(pipes.cs_light, *area, local), (pipes.cs_blur_x, *area, local),
+                       (pipes.cs_blur_y, *area, local), (pipes.cs_grid, *tiles, local)] + steps
+        t["tm_bg"] = bind(pipes.bgl_tonemap, (t["hdr_view"], exposure, numbers, halo, sampler,
+                                              buffers["soft"], buffers["grid"]))
 
     def _matrices(self, w: int, h: int):
         rot = _rot_axis(self._pitch, 0) @ _rot_axis(self._yaw, 1)
@@ -1789,10 +2649,16 @@ class WgpuViewport(QWidget):
         cam = np.linalg.inv(view)[:3, 3]
         return proj @ view, cam
 
+    def _has_steady_glow(self) -> bool:
+        keys = {d[0] for draws in (self._draws_opaque, self._draws_blend, self._scene_draws) for d in draws}
+        return any(layer.emissive_steady and any(layer.emissive)
+                   for key in keys if key[0] == "layered"
+                   for layer in self._layered_of(key[1]).material.layers)
+
     def _render(self, size: tuple[int, int] | None = None, meter: bool = True) -> QImage | None:
         if not self._ensure_gpu():
             return None
-        gpu = self._gpu
+        gpu, stage = self._gpu, self._stage
         wgpu, dev = gpu.wgpu, gpu.device
         pipes = gpu.pipes()
         if size is None:
@@ -1809,19 +2675,26 @@ class WgpuViewport(QWidget):
         view_proj, cam = self._matrices(w, h)
         self._scene_hidden = (envmod.hidden_groups(self._env_id, cam, gy)
                               if self._scene_meshes else set())
-        dev.queue.write_buffer(self._frame_ubo, 0, self._frame_bytes(view_proj, cam))
-        dev.queue.write_buffer(self._light_buf, 0, self._light_data)
-        dev.queue.write_buffer(self._ex_ubo, 0, struct.pack(
-            "<12f", _EXPOSURE_TARGET, 2.0 ** self._ev, _EXPOSURE_LOW, _EXPOSURE_HIGH,
+        dev.queue.write_buffer(stage.frame_ubo, 0, self._frame_bytes(view_proj, cam))
+        dev.queue.write_buffer(stage.room_ubo, 0, self._frame_bytes(view_proj, cam, True))
+        dev.queue.write_buffer(stage.light_buf, 0, self._light_data)
+        fixed = _FIXED_EXPOSURE.get(self._env_id, 0.0) if self._auto_exposure else 0.0
+        scale = 2.0 ** (self._ev + (0.0 if self._env_id in _FIXED_EXPOSURE else self._player_ev))
+        if fixed:
+            now = min(max(fixed * scale, _EXPOSURE_RANGE[0]), _EXPOSURE_RANGE[1])
+            for buffer in (stage.ex_buf, stage.still_ex_buf):
+                dev.queue.write_buffer(buffer, 0, struct.pack("<4f", now, 0.0, fixed, 0.0))
+        dev.queue.write_buffer(stage.ex_ubo, 0, struct.pack(
+            "<12f", _EXPOSURE_TARGET, scale, 0.0, 0.0,
             float(w), float(h), *_EXPOSURE_RANGE,
-            0.0 if (self._auto_exposure and meter) else 1.0, 0.0, 0.0, 0.0))
+            0.0 if (self._auto_exposure and meter and not fixed) else 1.0, 0.0, 0.0, 0.0))
 
         enc = dev.create_command_encoder()
         if size is not None and meter:
-            enc.copy_buffer_to_buffer(self._ex_buf, 0, self._still_ex_buf, 0, 16)
+            enc.copy_buffer_to_buffer(stage.ex_buf, 0, stage.still_ex_buf, 0, 16)
         if shadows_changed:
             self._draw_shadows(enc)
-        if self._env_dynamic:
+        if self._env_live:
             bounds = self._shown_bounds()
             center = (bounds[0] + bounds[1]) * 0.5 if bounds is not None else np.array([0.0, gy + 0.8, 0.0])
             key = (self._env_id, tuple(np.round(center, 2)), round(gy, 4))
@@ -1830,50 +2703,28 @@ class WgpuViewport(QWidget):
                 self._capture_environment(center)
                 self._capture_key = key
                 enc = dev.create_command_encoder()
-        rp = enc.begin_render_pass(
-            color_attachments=[{
-                "view": t["msaa_view"], "resolve_target": t["hdr_view"],
-                "clear_value": (0.0, 0.0, 0.0, 1.0), "load_op": "clear", "store_op": "discard",
-            }],
-            depth_stencil_attachment={
-                "view": t["depth_view"], "depth_clear_value": 1.0,
-                "depth_load_op": "clear", "depth_store_op": "discard",
-            },
-        )
-        rp.set_viewport(0, 0, w, h, 0.0, 1.0)
-        rp.set_scissor_rect(0, 0, w, h)
-        rp.set_bind_group(0, self._frame_bg)
-        rp.set_pipeline(pipes.sky)
-        rp.draw(3, 1, 0, 0)
-        self._draw_scene(rp, pipes, blended=False)
-        if self._vbuf is not None and self._draws_opaque:
-            bundle = self._opaque_bundle(pipes)
-            if bundle is not None:
-                rp.execute_bundles([bundle])
-                rp.set_bind_group(0, self._frame_bg)
-            else:
-                rp.set_vertex_buffer(0, self._vbuf)
-                rp.set_vertex_buffer(1, self._cbuf)
-                for draw_key, pipe, ranges in self._draws_opaque:
-                    rp.set_pipeline(getattr(pipes, pipe))
-                    rp.set_bind_group(1, self._bind_group_for(draw_key))
-                    for first, count in ranges:
-                        rp.draw(count, 1, first, 0)
-        self._draw_scene(rp, pipes, blended=True)
-        if self._vbuf is not None and self._draws_blend:
-            rp.set_vertex_buffer(0, self._vbuf)
-            rp.set_vertex_buffer(1, self._cbuf)
-            rotation = (_rot_axis(self._pitch, 0) @ _rot_axis(self._yaw, 1))[:3, :3]
-            for draw_key, pipe, name, first, count in self._blend_order(rotation):
-                rp.set_pipeline(getattr(pipes, pipe))
-                rp.set_bind_group(1, self._bind_group_for(draw_key))
-                rp.draw(count, 1, first, 0)
-        rp.end()
+
+        steady, times = self._has_steady_glow() or self._room_light() > 0.0, 1
+        if steady and not fixed and (meter or not self._auto_exposure):
+            times = 2 if gpu.is_software else 3
+            if size is None and self._steady_known:
+                times = 2 if self._settling else 1
+                if not self._settling:
+                    self._settle_timer.start()
+        for _ in range(times):
+            if steady:
+                for ubo in (stage.frame_ubo, stage.room_ubo):
+                    enc.copy_buffer_to_buffer(stage.ex_buf if size is None else stage.still_ex_buf, 0,
+                                              ubo, _FRAME_EXPOSURE, 4)
+            self._draw_picture(enc, pipes, t, w, h)
+        if size is None:
+            self._steady_known, self._settling = steady, False
 
         cp = enc.begin_compute_pass()
-        cp.set_pipeline(pipes.exposure)
-        cp.set_bind_group(0, t["ex_bg"])
-        cp.dispatch_workgroups(1, 1, 1)
+        for pipeline, across, along, group in t["finish"]:
+            cp.set_pipeline(pipeline)
+            cp.set_bind_group(0, group)
+            cp.dispatch_workgroups(across, along, 1)
         cp.end()
 
         tp = enc.begin_render_pass(color_attachments=[{
@@ -1901,20 +2752,70 @@ class WgpuViewport(QWidget):
         finally:
             readback.unmap()
         img.setDevicePixelRatio(dpr)
+        gpu.ready.tidy()
         return img
+
+    def _draw_picture(self, enc, pipes, t: dict, w: int, h: int) -> None:
+        rp = enc.begin_render_pass(
+            color_attachments=[{
+                "view": t["msaa_view"], "resolve_target": t["hdr_view"],
+                "clear_value": (0.0, 0.0, 0.0, 1.0), "load_op": "clear", "store_op": "discard",
+            }],
+            depth_stencil_attachment={
+                "view": t["depth_view"], "depth_clear_value": 1.0,
+                "depth_load_op": "clear", "depth_store_op": "discard",
+            },
+        )
+        rp.set_viewport(0, 0, w, h, 0.0, 1.0)
+        rp.set_scissor_rect(0, 0, w, h)
+        rp.set_bind_group(0, self._room_bg if self._env_live else self._frame_bg)
+        rp.set_pipeline(pipes.sky)
+        rp.draw(3, 1, 0, 0)
+        rp.set_bind_group(0, self._room_bg)
+        self._draw_scene(rp, pipes, blended=False)
+        rp.set_bind_group(0, self._frame_bg)
+        if self._vbuf is not None and self._draws_opaque:
+            bundle = self._opaque_bundle(pipes)
+            if bundle is not None:
+                rp.execute_bundles([bundle])
+                rp.set_bind_group(0, self._frame_bg)
+            else:
+                rp.set_vertex_buffer(0, self._vbuf)
+                rp.set_vertex_buffer(1, self._cbuf)
+                for draw_key, pipe, ranges in self._draws_opaque:
+                    rp.set_pipeline(getattr(pipes, pipe))
+                    _set_material(rp, self._bind_groups_for(draw_key))
+                    for first, count in ranges:
+                        rp.draw(count, 1, first, 0)
+        rp.set_bind_group(0, self._room_bg)
+        self._draw_scene(rp, pipes, blended=True)
+        rp.set_bind_group(0, self._frame_bg)
+        if self._vbuf is not None and self._draws_blend:
+            rp.set_vertex_buffer(0, self._vbuf)
+            rp.set_vertex_buffer(1, self._cbuf)
+            rotation = (_rot_axis(self._pitch, 0) @ _rot_axis(self._yaw, 1))[:3, :3]
+            for draw_key, pipe, name, first, count in self._blend_order(rotation):
+                rp.set_pipeline(getattr(pipes, pipe))
+                _set_material(rp, self._bind_groups_for(draw_key))
+                rp.draw(count, 1, first, 0)
+        rp.end()
+
+        cp = enc.begin_compute_pass()
+        cp.set_pipeline(pipes.exposure)
+        cp.set_bind_group(0, t["ex_bg"])
+        cp.dispatch_workgroups(1, 1, 1)
+        cp.end()
 
     def paintEvent(self, event):
         painter = QPainter(self)
         try:
-            if (self._dirty or self._frame is None or self._frame_size_changed()) \
-                    and _warming(self._backend, self._env_id):
-                QTimer.singleShot(30, self.update)
-                if self._frame is not None:
-                    painter.drawImage(0, 0, self._frame)
-                else:
-                    painter.fillRect(self.rect(), self._bg)
-                return
-            if self._dirty or self._frame is None or self._frame_size_changed():
+            due = self._dirty or self._frame is None or self._frame_size_changed()
+            if due and _warming(self._backend, self._env_id):
+                due = False
+            elif due and self._says(self.covered):
+                self._ensure_gpu()
+                due = False
+            if due:
                 try:
                     frame = self._render()
                 except Exception as e:
@@ -1924,6 +2825,7 @@ class WgpuViewport(QWidget):
                 if frame is not None:
                     self._frame = frame
                     self._dirty = False
+                    self.frameDrawn.emit()
             if self._frame is not None:
                 painter.drawImage(0, 0, self._frame)
             else:

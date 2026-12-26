@@ -12,7 +12,7 @@ from utils.file_ops import (
     add_vehicle_to_json,
     remove_vehicle_from_json,
 )
-from core.settings import get_vehicles_dir, get_vehicle_previews_dir
+from core.settings import get_vehicles_dir, get_vehicle_previews_dir, skin_template_dir
 
 try:
     from core.config import VEHICLE_IDS, is_rebadge_suffix
@@ -34,7 +34,7 @@ def _variant_already_exists(carid: str, variant_suffix: str) -> bool:
         print(f"[DEBUG] _variant_already_exists: {carid!r}+{variant_suffix!r} is a "
               f"registered rebadge -> True")
         return True
-    existing = os.path.join(get_vehicles_dir(), carid, f"SKINNAME{variant_suffix.upper()}")
+    existing = skin_template_dir(carid, variant_suffix)
     result = os.path.isdir(existing)
     print(f"[DEBUG] _variant_already_exists: checking {existing!r} -> {result}")
     return result
@@ -85,7 +85,7 @@ def process_custom_vehicle(
             return False
 
         car_folder = os.path.join(get_vehicles_dir(), carid)
-        skinname_folder = os.path.join(car_folder, "SKINNAME")
+        skinname_folder = skin_template_dir(carid)
         print(f"[DEBUG] process_custom_vehicle: car_folder={car_folder!r} "
               f"skinname_folder={skinname_folder!r}")
 
@@ -225,7 +225,7 @@ def process_custom_variant(
             print(f"[ERROR] Failed to create variant folders: {e}")
             return False
 
-        variant_folder = os.path.join(get_vehicles_dir(), carid, f"SKINNAME{suffix_upper}")
+        variant_folder = skin_template_dir(carid, suffix_upper)
         if not os.path.exists(variant_folder):
             print(f"[ERROR] Variant folder was not created: {variant_folder}")
             return False
@@ -561,7 +561,7 @@ def validate_vehicle_files(carid: str) -> bool:
         print(f"[DEBUG] Vehicle folder not found: {carid}")
         return False
 
-    skinname_folder = os.path.join(vehicle_folder, "SKINNAME")
+    skinname_folder = skin_template_dir(carid)
     if not os.path.exists(skinname_folder):
         print(f"[DEBUG] SKINNAME folder not found for {carid}")
         return False
@@ -590,7 +590,7 @@ def list_custom_vehicles() -> list:
     for item in os.listdir(vehicle_folder):
         item_path = os.path.join(vehicle_folder, item)
         if os.path.isdir(item_path):
-            if os.path.exists(os.path.join(item_path, "SKINNAME")):
+            if os.path.isdir(skin_template_dir(item)):
                 vehicles.append(item)
 
     print(f"[DEBUG] list_custom_vehicles: found {len(vehicles)} vehicle(s): {vehicles}")
