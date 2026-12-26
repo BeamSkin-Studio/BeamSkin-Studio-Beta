@@ -891,8 +891,9 @@ if (isLinux) {
 }
 
 /* GitHub: versions, sizes, downloads. Kept for 10 minutes, because GitHub limits how often a visitor may ask. */
+const reloaded = performance.getEntriesByType('navigation')[0]?.type === 'reload';
 async function cached(key, get) {
-  try { const c = JSON.parse(sessionStorage.getItem(key)); if (c && Date.now() - c.t < 6e5) return c.d; } catch {}
+  try { const c = JSON.parse(sessionStorage.getItem(key)); if (c && !reloaded && Date.now() - c.t < 6e5) return c.d; } catch {}
   const d = await get();
   try { sessionStorage.setItem(key, JSON.stringify({ t: Date.now(), d })); } catch {}
   return d;
