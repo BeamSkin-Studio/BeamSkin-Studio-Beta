@@ -353,27 +353,72 @@ def get_added_vehicles_path() -> str:
     return path
 
 
+_BUILTIN_TEMPLATES_MARKER = ".builtin_vehicle_templates_version"
+
+
+def _builtin_templates_version() -> str:
+    path = os.path.join(get_bundle_path(), "version.txt")
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            version = f.read().strip()
+        return version or "unknown"
+    except OSError as e:
+        print(f"[WARNING] settings: could not read bundled template version {path!r}: {e}")
+        return "unknown"
+
+
+def _sync_bundled_vehicle_templates(bundled_vehicles: str, target: str,
+                                    version: str) -> None:
+    marker = os.path.join(target, _BUILTIN_TEMPLATES_MARKER)
+    try:
+        with open(marker, "r", encoding="utf-8") as f:
+            previous = f.read().strip()
+    except FileNotFoundError:
+        previous = ""
+    except OSError as e:
+        print(f"[WARNING] settings: could not read template sync marker {marker!r}: {e}")
+        previous = ""
+
+    if previous == version:
+        print(f"[DEBUG] ensure_first_run_seed: bundled templates already synced for {version!r}")
+        return
+
+    print(f"[DEBUG] ensure_first_run_seed: syncing bundled templates "
+          f"({previous!r} -> {version!r})")
+    custom_ids = set(added_vehicles)
+    for name in os.listdir(bundled_vehicles):
+        if name == "added_vehicles.json" or name in custom_ids:
+            continue
+        source = os.path.join(bundled_vehicles, name)
+        destination = os.path.join(target, name)
+        if os.path.isdir(source):
+            shutil.copytree(source, destination, dirs_exist_ok=True)
+        else:
+            shutil.copy2(source, destination)
+
+    try:
+        with open(marker, "w", encoding="utf-8") as f:
+            f.write(version)
+    except OSError as e:
+        print(f"[WARNING] settings: could not write template sync marker {marker!r}: {e}")
+
+
 def ensure_first_run_seed() -> None:
     bundled_vehicles = os.path.join(get_bundle_path(), "vehicles")
     target = get_vehicles_dir()
     print(f"[DEBUG] ensure_first_run_seed: bundled_vehicles={bundled_vehicles!r} target={target!r}")
-    if os.path.isdir(bundled_vehicles) and not os.listdir(target):
-        print("[DEBUG] ensure_first_run_seed: target is empty, seeding from bundle")
+    if os.path.isdir(bundled_vehicles):
         try:
-            shutil.copytree(bundled_vehicles, target, dirs_exist_ok=True)
-            print(f"[DEBUG] settings: seeded built-in vehicle templates into {target}")
-        except Exception as e:
-            print(f"[WARNING] settings: could not seed vehicle templates: {e}")
+            _sync_bundled_vehicle_templates(
+                bundled_vehicles, target, _builtin_templates_version())
+            print(f"[DEBUG] settings: synced built-in vehicle templates into {target}")
+        except OSError as e:
+            print(f"[WARNING] settings: could not sync vehicle templates: {e}")
     else:
-        bundle_exists = os.path.isdir(bundled_vehicles)
-        print(f"[DEBUG] ensure_first_run_seed: skipping seed "
-              f"(bundle_exists={bundle_exists}, "
-              f"target_empty={not os.listdir(target) if os.path.isdir(target) else 'N/A'})")
-        if not bundle_exists:
-            print(f"[ERROR] ensure_first_run_seed: bundled vehicles folder not found at "
-                  f"{bundled_vehicles!r} — this build is missing its packaged vehicle "
-                  f"templates (packaging bug: check the 'datas' entry in the .spec file "
-                  f"matches the folder name 'vehicles').")
+        print(f"[ERROR] ensure_first_run_seed: bundled vehicles folder not found at "
+              f"{bundled_vehicles!r} — this build is missing its packaged vehicle "
+              f"templates (packaging bug: check the 'datas' entry in the .spec file "
+              f"matches the folder name 'vehicles').")
 
     get_projects_dir()
 

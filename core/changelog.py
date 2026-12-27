@@ -29,6 +29,17 @@ def separator() -> Entry:
 CHANGELOGS = [
 
     {
+        "version": "0.13.1.Beta",
+        "date": "27-12-2026",
+        "entries": [
+            title("🐛 Bug Fixes"),
+            subtitle("Old material files now gets updated"),
+            item("Old Material files C:\\Users\\<user>\\AppData\\Roaming\\BeamSkinStudio\\vehicles was always used and never updated before, but it has now been fixed, now every new update will trigger new seeding of the vehicle files so that they always stay up to date"),
+        ]
+    },
+
+
+    {
         "version": "0.13.0.Beta",
         "date": "26-12-2026",
         "entries": [
