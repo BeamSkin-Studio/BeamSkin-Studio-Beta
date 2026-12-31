@@ -9,6 +9,8 @@ from collections import deque
 from contextlib import contextmanager
 from typing import Callable, Iterable, Optional
 
+from core.skin_maker import fast
+
 WORKERS = max(2, min(8, (os.cpu_count() or 4) - 2))
 _PATIENCE = 1.5
 _FEW = 3
@@ -48,6 +50,7 @@ def run_all(fn: Callable, items: Iterable, progress: Callable = lambda done: Non
 
     def work():
         try:
+            fast.use_memory()
             while not stop.is_set():
                 with lock:
                     i, at[0] = at[0], at[0] + 1
@@ -133,6 +136,7 @@ class Crew:
 
     def _work(self) -> None:
         me = threading.current_thread()
+        fast.use_memory()
         try:
             while True:
                 with self._news:

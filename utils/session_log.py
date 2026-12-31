@@ -17,6 +17,8 @@ _ENDED = "===== Session ended"
 _GONE = "===== The session ended without being closed"
 _FROZEN_S = 20
 _PROBLEMS = ("[WARN", "[ERROR", "[FATAL", "[CRITICAL")
+_APP = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+_SECRET = ("token", "password", "secret", "mail", "session_key")
 
 
 def folder() -> str:
@@ -155,11 +157,12 @@ def _write_lines(lines: list) -> None:
     _log.add("".join(out))
 
 
-def _noted(exc: BaseException) -> bool:
+def _noted(exc: BaseException, whole: bool = False) -> bool:
+    much = 2 if whole else 1
     try:
-        if getattr(exc, "_in_session_log", False):
+        if getattr(exc, "_in_session_log", 0) >= much:
             return True
-        exc._in_session_log = True
+        exc._in_session_log = much
     except Exception:
         pass
     return False
@@ -172,14 +175,62 @@ def _way(exc: BaseException) -> str:
         places.append((frame.f_code, frame.f_lineno))
         frame = frame.f_back
     return f"{type(exc).__name__} in " + " < ".join(
-        f"{code.co_name} ({os.path.basename(code.co_filename)}:{line})" for code, line in places[:12])
+        f"{code.co_name} ({own_file(code.co_filename) or os.path.basename(code.co_filename)}:{line})" for code, line in places[:12])
 
 
 def note_error(exc: BaseException) -> None:
-    if _log is None or _noted(exc):
+    if _log is None or _noted(exc, whole=True):
         return
     print("[ERROR] shown to the user:\n" + "".join(
-        traceback.format_exception(type(exc), exc, exc.__traceback__)).rstrip())
+        traceback.format_exception(type(exc), exc, exc.__traceback__)).rstrip() + _values(exc.__traceback__))
+
+
+def own_file(path: str) -> str:
+    path = os.path.normpath(path)
+    if os.path.isabs(path):
+        if not os.path.normcase(path).startswith(os.path.normcase(_APP) + os.sep):
+            return ""
+        path = path[len(_APP) + 1:]
+    path = path.replace(os.sep, "/")
+    return path if path.startswith(("core/", "gui/", "utils/", "launchers-scripts/")) or path == "main.py" else ""
+
+
+def _value(value, name: str = "", inner: bool = False) -> str:
+    if any(word in name.lower() for word in _SECRET):
+        return "<hidden>"
+    kind = type(value)
+    if value is None or kind in (bool, int, float):
+        return repr(value)[:40]
+    if kind is str:
+        return repr(value if len(value) <= 160 else f"{value[:110]}[...]{value[-40:]}")
+    if kind in (bytes, bytearray):
+        return f"{kind.__name__} of {len(value)}"
+    if kind in (list, tuple, set, frozenset, dict):
+        if inner or not value:
+            return f"{kind.__name__} of {len(value)}"
+        some = list(value.items() if kind is dict else value)[:6]
+        inside = ", ".join(f"{_value(one[0], inner=True)}: {_value(one[1], str(one[0]) if type(one[0]) is str else '', True)}"
+                           if kind is dict else _value(one, inner=True) for one in some)
+        return f"{kind.__name__} of {len(value)} ({inside}{', ...' if len(value) > 6 else ''})"[:400]
+    if kind.__module__ == "numpy" and kind.__name__ in ("ndarray", "memmap"):
+        return f"array {value.shape} {value.dtype}"
+    if kind.__module__ == "pathlib":
+        return repr(str(value))
+    return f"<{kind.__name__}>"
+
+
+def _values(tb) -> str:
+    lines = []
+    try:
+        frames = [frame for frame, _line in traceback.walk_tb(tb) if own_file(frame.f_code.co_filename)]
+        for frame in frames[::-1][:3]:
+            found = [f"{name} = {_value(value, name)}" for name, value in list(frame.f_locals.items())[:40]
+                     if not name.startswith("__") and type(value).__name__ not in ("module", "function", "type")]
+            if found:
+                lines.append(f"\n    values in {frame.f_code.co_name}: {'; '.join(found)}"[:3000])
+    except Exception as e:
+        lines.append(f"\n    values not readable ({type(e).__name__})")
+    return "".join(lines)
 
 
 def on_uncaught(listener) -> None:
@@ -193,7 +244,8 @@ def _uncaught(kind, exc, tb, where: str) -> None:
     place = (kind.__name__, last.tb_frame.f_code.co_filename, last.tb_lineno) if last else (kind.__name__, "", 0)
     times = _seen[place] = _seen.get(place, 0) + 1
     if times <= 3:
-        print(f"[UNCAUGHT] {where}\n" + "".join(traceback.format_exception(kind, exc, tb)).rstrip(), file=sys.stderr)
+        print(f"[UNCAUGHT] {where}\n" + "".join(traceback.format_exception(kind, exc, tb)).rstrip()
+              + (_values(tb) if times == 1 else ""), file=sys.stderr)
     elif str(times).strip("0") == "1":
         print(f"[UNCAUGHT] {times} times by now: {kind.__name__} ({os.path.basename(place[1])}:{place[2]})", file=sys.stderr)
     if times == 1 and not _ending:
@@ -260,6 +312,14 @@ def heartbeat() -> None:
     faulthandler.dump_traceback_later(_FROZEN_S, file=_native_fd)
 
 
+def _version() -> str:
+    try:
+        with open(os.path.join(getattr(sys, "_MEIPASS", "") or _APP, "version.txt"), encoding="utf-8") as f:
+            return f", version {f.read(60).strip().splitlines()[0]}"
+    except (OSError, IndexError, UnicodeError):
+        return ""
+
+
 def start() -> None:
     global _log
     if _log is not None:
@@ -276,7 +336,7 @@ def start() -> None:
             _log = _Log("")
         except Exception:
             return
-    _log.add(f"===== Session started {time.strftime('%Y-%m-%d %H:%M:%S')} =====\n")
+    _log.add(f"===== Session started {time.strftime('%Y-%m-%d %H:%M:%S')}{_version()} =====\n")
     sys.stdout = _Output(sys.stdout)
     sys.stderr = _Output(sys.stderr)
     _set_hooks()

@@ -543,7 +543,7 @@ class SetupWizard(DialogShell):
 
         note = QHBoxLayout()
         note.setSpacing(8)
-        note.addWidget(self._label("setup_wizard.beta", 12, color_key="text_secondary"), 1)
+        note.addWidget(self._label("setup_wizard.help_note", 12, color_key="text_secondary"), 1)
         report = _LinkButton()
         self._text(report.setText, "setup_wizard.report")
         report.clicked.connect(self._open_reports)

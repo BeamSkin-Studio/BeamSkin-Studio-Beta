@@ -160,7 +160,7 @@ def _grey(pixels):
     return wide.view(np.uint8).reshape(*wide.shape, 4)
 
 
-def load_rgba(data, cap: int):
+def load_rgba(data, cap: int, opaque: bool = False):
     import numpy as np
     view = memoryview(data)
     if len(view) < 148 or view[:4] != b"DDS ":
@@ -197,6 +197,8 @@ def load_rgba(data, cap: int):
     pixels = np.empty((height, width, 4) if depth == 4 else (height, width), np.uint8)
     if not _decode_into(pixels, mode, im.mode, args, config, blocks, row_bytes):
         return None
+    if opaque and depth == 4:
+        pixels[:, :, 3] = 255
     pixels = _shrunk(pixels, mode, cap)
     if depth == 1:
         return _grey(pixels)

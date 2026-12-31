@@ -7,9 +7,9 @@ from typing import Callable, Container, Optional
 
 import numpy as np
 
-from core.skin_maker import styles
+from core.skin_maker import depth, styles
 from core.skin_maker.compose import compose_list
-from core.skin_maker.layers import COLOR, AdjustLayer, GroupLayer, Layer, PixelLayer, VectorLayer
+from core.skin_maker.layers import COLOR, AdjustLayer, GroupLayer, Layer, PixelLayer, VectorLayer, bits_of_all
 from core.skin_maker.tiles import Surface, keys_in, make_cell
 from core.skin_maker.work import run_all
 
@@ -65,6 +65,7 @@ class Opened:
     guides: list = field(default_factory=list)
     flattened: set = field(default_factory=set)
     info: dict = field(default_factory=dict)
+    bits: int = 8
 
     def sort_out(self) -> "Opened":
         for layer in self.layers:
@@ -84,11 +85,11 @@ class Opened:
 
 
 def composed(layers: list, width: int, height: int, channel: str = COLOR) -> Surface:
-    out = Surface(width, height)
+    out = Surface(width, height, 4, bits_of_all(layers))
 
     def one(key):
         tile = compose_list(layers, key, 0, channel)
-        return None if tile is None else make_cell(tile if tile.flags.owndata else tile.copy())
+        return None if tile is None else make_cell(depth.with_bits(tile if tile.flags.owndata else tile.copy(), out.bits))
     keys = keys_in(out.rect)
     for key, cell in zip(keys, run_all(one, keys)):
         if cell is not None:

@@ -6,6 +6,7 @@ import numpy as np
 from PySide6.QtCore import QPointF, QRect, Qt
 from PySide6.QtGui import QPainterPath, QPainterPathStroker, QPolygonF, QTransform
 
+from core.skin_maker import depth
 from core.skin_maker import selection as sel
 from core.skin_maker.tiles import TILE, Surface, keys_in
 from gui.skin_maker.draw_tools import Pen
@@ -20,7 +21,7 @@ def _seen(tool, area: QRect, level: int) -> np.ndarray:
     document, layer = tool.document, tool.document.active
     if tool.value("all_layers") or layer is None or layer.kind != "pixels":
         return document.read(area, level, tool.session.channel)
-    return layer.surface.read(area, level)
+    return depth.as_bytes(layer.surface.read(area, level))
 
 
 class QuickSelect(SelectTool):

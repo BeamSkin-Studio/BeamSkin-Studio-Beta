@@ -49,6 +49,15 @@ def paintnet_folder() -> str:
     return ""
 
 
+def paintnet_effects() -> list:
+    folder = paintnet_folder()
+    documents = _registry("HKEY_CURRENT_USER", r"Software\Microsoft\Windows\CurrentVersion\Explorer\User Shell Folders", "Personal")
+    documents = os.path.expandvars(documents) if documents else os.path.join(os.path.expanduser("~"), "Documents")
+    places = [os.path.join(folder, "Effects")] if folder else []
+    places.append(os.path.join(documents, "paint.net App Files", "Effects"))
+    return [p for p in places if _WINDOWS and os.path.isdir(p)]
+
+
 def gimp_console() -> str:
     if not _WINDOWS:
         for name in ("gimp-console-3.2", "gimp-console-3.0", "gimp-console-3", "gimp-console"):

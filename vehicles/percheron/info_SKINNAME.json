@@ -1,20 +1,21 @@
 {
-  "Author": "Author",
-  "Brand": "Cherrier",
-  "Country": "France",
-  "Derby Class": "Heavy Truck",
-  "Description": "Description",
-  "Name": "Percheron",
-  "Type": "Truck",
-  "Region": "europe",
-  "Years": {
-    "max": 2004,
-    "min": 2000
-  },
-  "defaultPaintName1": "gris_argent",
-  "default_pc": "none",
-  "paintCollections": [
-    "percheron_basic",
-    "percheron_metallic"
-  ]
+  "Configuration": "SKIN NAME",
+  "Config Type": "Factory",
+  "Description": "DESCRIPTION",
+  "Body Style": "Fifth Wheel Truck",
+  "Drivetrain": "6x4",
+  "Transmission": "Manual",
+  "Fuel Type": "Diesel",
+  "Induction Type": "Turbo",
+  "Propulsion": "ICE",
+  "Power": 503,
+  "PowerPeakRPM": 1850,
+  "Torque": 2460,
+  "TorquePeakRPM": 1000,
+  "Weight": 9296,
+  "Weight/Power": 18.4811,
+  "Top Speed": 25.0089,
+  "Off-Road Score": 35,
+  "Value": 405000,
+  "Population": 45
 }

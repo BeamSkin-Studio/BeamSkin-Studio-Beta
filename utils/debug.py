@@ -5,12 +5,12 @@ import re
 from PySide6.QtCore import Qt, QTimer
 from PySide6.QtGui import QColor, QTextCharFormat, QTextCursor
 from PySide6.QtWidgets import (
-    QApplication, QCheckBox, QDialog, QHBoxLayout, QLabel, QPlainTextEdit, QPushButton, QVBoxLayout,
+    QApplication, QCheckBox, QDialog, QHBoxLayout, QLabel, QLineEdit, QPlainTextEdit, QPushButton, QVBoxLayout,
 )
 
 from utils import session_log
 
-_NORMAL, _BAD = QColor("#FF8C00"), QColor("#FF4444")
+_NORMAL, _BAD, _USER = QColor("#FF8C00"), QColor("#FF4444"), QColor("#6CB6FF")
 _PROBLEM = re.compile(r"\[(?:WARN|WARNING|ERROR|FATAL|CRITICAL|UNCAUGHT)\]|\[NOTICE\] error|Traceback|^\S+ (?:\([^)]*\) )? {2,}|\w+(?:Error|Exception): ")
 _AT_ONCE = 400_000
 
@@ -32,6 +32,10 @@ class _DebugWindow(QDialog):
                 border:none; border-radius:6px; padding:6px 14px;
             }}
             QPushButton:hover {{ background:{colors.get('card_hover', '#2a2a2a')}; }}
+            QLineEdit {{
+                background:{colors.get('card_bg', '#1e1e1e')}; color:{colors.get('text', '#ffffff')};
+                border:1px solid {colors.get('border', '#3a3a3a')}; border-radius:6px; padding:5px 8px;
+            }}
             QPlainTextEdit {{
                 background:#111111; color:#FF8C00; border:none; border-radius:8px; padding:8px;
                 font-family:Consolas; font-size:13px;
@@ -44,10 +48,20 @@ class _DebugWindow(QDialog):
         title.setStyleSheet("font-size:18px; font-weight:bold;")
         row.addWidget(title)
         row.addStretch()
+        self._find = QLineEdit()
+        self._find.setPlaceholderText("Only lines with\u2026")
+        self._find.setClearButtonEnabled(True)
+        self._find.setFixedWidth(200)
+        self._wait = QTimer(self)
+        self._wait.setSingleShot(True)
+        self._wait.setInterval(250)
+        self._wait.timeout.connect(self._from_the_start)
+        self._find.textChanged.connect(lambda _text: self._wait.start())
+        row.addWidget(self._find)
         self._only_problems = QCheckBox("Only problems")
         self._only_problems.toggled.connect(self._from_the_start)
         row.addWidget(self._only_problems)
-        for text, run in (("Copy All", self._copy), ("Clear", self._clear)):
+        for text, run in (("Copy All", self._copy), ("Clear", self._clear), ("Report a Problem", self._report)):
             button = QPushButton(text)
             button.setAutoDefault(False)
             button.clicked.connect(lambda _checked=False, r=run: r())
@@ -85,18 +99,24 @@ class _DebugWindow(QDialog):
         cursor.movePosition(QTextCursor.End)
         cursor.beginEditBlock()
         style = QTextCharFormat()
+        wanted = self._find.text().strip().lower()
         for line in new.splitlines():
             bad = bool(_PROBLEM.search(line))
-            if self._only_problems.isChecked() and not bad:
+            if (self._only_problems.isChecked() and not bad) or (wanted and wanted not in line.lower()):
                 continue
-            style.setForeground(_BAD if bad else _NORMAL)
+            style.setForeground(_BAD if bad else _USER if "[USER]" in line else _NORMAL)
             cursor.insertText(line + "\n", style)
         cursor.endEditBlock()
         if at_end:
             bar.setValue(bar.maximum())
 
     def _copy(self):
-        QApplication.clipboard().setText(self._text.toPlainText())
+        from core.problem_report import clean
+        QApplication.clipboard().setText(clean(self._text.toPlainText()))
+
+    def _report(self):
+        from gui.components.report_dialog import open_report
+        open_report(self)
 
     def _clear(self):
         self._first = self._position

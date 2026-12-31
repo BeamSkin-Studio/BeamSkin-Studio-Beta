@@ -13,6 +13,7 @@ from PySide6.QtWidgets import (
     QLabel, QLineEdit, QPushButton, QScrollArea, QSizePolicy, QVBoxLayout, QWidget,
 )
 
+from core import names
 from core.user_errors import describe_text as describe_error_text, unexplained
 from gui.components.dialog_kit import checkbox_qss
 from gui.state import state
@@ -368,6 +369,7 @@ class _ImportWorker(QThread):
                     kind           = getattr(item, "kind", "") or "",
                     mod_path       = getattr(item, "source_path", "") or "",
                     uv_map_paths   = getattr(item, "uv_map_paths", []),
+                    plan           = item.plan,
                 )
             else:
                 ok = process_custom_vehicle(
@@ -377,6 +379,7 @@ class _ImportWorker(QThread):
                     jbeam_path = item.jbeam_path,
                     image_path = item.image_path,
                     info_json_path = item.info_json_path,
+                    plan       = item.plan,
                 )
                 if ok:
                     _copy_uv_maps_to_images(item.carid, getattr(item, "uv_map_paths", []))
@@ -399,6 +402,12 @@ def _kind_text(kind: str) -> str:
 def _textures_text(single: bool) -> str:
     return (t("add_vehicles.one_texture_short", default="1 texture") if single
             else t("add_vehicles.two_textures_short", default="2 textures"))
+
+
+def _problem_text(problem: str) -> str:
+    return {"no_slot":      t("add_vehicles.problem_no_slot", default="This vehicle has no slot for skins (paint_design), so the game can’t show any on it."),
+            "not_readable": t("add_vehicles.problem_not_readable", default="This vehicle’s files are damaged and can’t be read."),
+            }.get(problem) or t("add_vehicles.problem_no_material", default="No paint was found that a skin could cover. Its materials may come from another mod.")
 
 
 class _ItemRow(QFrame):
@@ -460,8 +469,8 @@ class _ItemRow(QFrame):
     def _details_text(self) -> str:
         item = self.item
         if self.state == "missing":
-            if not item.json_path and not item.jbeam_path:
-                return t("add_vehicles.missing_both", default="The skin files (.materials.json and .jbeam) are missing in this mod.")
+            if item.plan is not None:
+                return _problem_text(item.plan.problem)
             if not item.json_path:
                 return t("add_vehicles.missing_json", default="The skin materials file (.materials.json) is missing in this mod.")
             return t("add_vehicles.missing_jbeam", default="The skin .jbeam file is missing in this mod.")
@@ -472,12 +481,21 @@ class _ItemRow(QFrame):
             parts = [item.carid]
         if getattr(item, "uv_map_paths", None):
             parts.append(t("add_vehicles.with_uv_map", default="with UV map"))
+        if self._from_paint():
+            parts.append(t("add_vehicles.from_paint", default="made from its paint"))
         return "  ·  ".join(parts)
+
+    def _from_paint(self) -> bool:
+        plan = getattr(self.item, "plan", None)
+        return plan is not None and plan.from_paint
 
     def _tip(self) -> str:
         item, lines = self.item, []
+        if self._from_paint():
+            lines.append(t("add_vehicles.from_paint_tip", default="This mod brings no skins to learn from, so its paint "
+                                                                  "was used. Check your first skin in the game."))
         if getattr(item, "kind", "") == "addon":
-            lines.append(t("add_vehicles.addon_tooltip", carid=_car_name(item.carid),
+            lines.append(t("add_vehicles.addon_tooltip", carid=getattr(item, "car_name", "") or _car_name(item.carid),
                            default="Adds a body to {carid}. Skins made for it also cover the add-on's own panels."))
             if getattr(item, "new_materials", None):
                 lines.append(t("add_vehicles.addon_materials", default="New skin materials: ") + ", ".join(item.new_materials))
@@ -941,7 +959,7 @@ class _ImportPanel(_Panel):
         for card in self.cards:
             for row in card.rows:
                 if row.state in ("added", "added_before") and not _is_added(row.item):
-                    if row.item.json_path:
+                    if getattr(row.item, "plan", None) is not None:
                         row.set_state("ready" if row.item.ready else "missing")
                     elif card.path not in again:
                         again.append(card.path)
@@ -1176,6 +1194,11 @@ class _ManualPanel(_Panel):
             if missing:
                 self._notify(t(f"add_vehicles.notification.{key}", default=default), "warning")
                 return
+        for text in (carid, name) if variant else (carid,):
+            why = names.id_problem(text)
+            if why:
+                self._notify(f"\u201c{text}\u201d: {why}", "warning")
+                return
         if _is_added(SimpleNamespace(carid=carid, suffix=name) if variant else SimpleNamespace(carid=carid)):
             self._notify(t("add_vehicles.notification.variant_already_exists", carid=carid, suffix=name,
                            default="The variant “{carid}/{suffix}” already exists.") if variant else
@@ -1185,6 +1208,11 @@ class _ManualPanel(_Panel):
         files = dict(json_path=self.json.text(), jbeam_path=self.jbeam.text(), image_path=self.image.text() or None)
         ok = False
         if _BACKEND_OK:
+            from core.skin_finder import find_in_files
+            plan = files["plan"] = find_in_files(carid, files["json_path"], files["jbeam_path"])
+            if plan.problem:
+                self._notify(_problem_text(plan.problem), "error")
+                return
             self.add_btn.setEnabled(False)
             uv = [self.uv.text()] if self.uv.text() else []
             if variant:

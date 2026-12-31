@@ -14,6 +14,7 @@ from core.skin_maker import programs
 from core.skin_maker.document import Document
 from core.skin_maker.foreign import composed
 from core.skin_maker.layers import GroupLayer, MaskLayer, PixelLayer
+from core.skin_maker.tiles import finer
 from core.user_errors import describe
 from gui.skin_maker.kit import L
 from gui.skin_maker.session import Cancelled
@@ -38,7 +39,7 @@ class OutsideCommands:
         path = os.path.join(folder, name + _FILES[kind])
         if isinstance(layer, MaskLayer):
             layer.solidify()
-        alone = Document(document.width, document.height)
+        alone = Document(document.width, document.height, bits=layer.bits)
         alone.root.children.clear()
         alone.root.add(PixelLayer(name, layer.surface.copy()))
         picture = alone.snapshot()
@@ -109,9 +110,10 @@ class OutsideCommands:
 
     @staticmethod
     def _put_pixels(document, layer, surface, label: str) -> None:
-        edit = document.edit(layer, label)
+        edit, coarse = document.edit(layer, label), surface.bits < layer.bits
         for key in {*layer.surface.cells, *surface.cells}:
-            edit.put(key, surface.cells.get(key))
+            old, new = layer.surface.cells.get(key), surface.cells.get(key)
+            edit.put(key, finer(new.array(), old.array()) if coarse and old is not None and new is not None else new)
         edit.commit()
 
     @staticmethod

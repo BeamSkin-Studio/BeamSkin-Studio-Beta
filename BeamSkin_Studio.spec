@@ -39,6 +39,12 @@ datas += [
     # The Skin Maker's 3D view (a page) and its icons
     ('gui/skin_maker/web',                  'gui/skin_maker/web'),
     ('gui/skin_maker/shaders',              'gui/skin_maker/shaders'),
+    # What runs plugins made for Paint.NET and Photoshop (Windows only)
+    ('core/skin_maker/addons',              'core/skin_maker/addons'),
+    # The Skin Maker's fast drawing (Windows only; without it Python does the work)
+    ('core/skin_maker/fast/fast64.dll',     'core/skin_maker/fast'),
+    # The part of the Testing page that runs inside BeamNG.drive
+    ('core/testing/bssTest.lua',            'core/testing'),
 ]
 datas = [d for d in datas if os.path.exists(d[0])]
 
@@ -118,6 +124,7 @@ hiddenimports = [
     'gui.tabs.about',
     'gui.tabs.add_vehicles_tab',
     'gui.tabs.online_tab',
+    'gui.tabs.testing_tab',
 
     'utils',
     'utils.debug',
@@ -261,7 +268,7 @@ exe = EXE(
     bootloader_ignore_signals=False,
     strip=False,
     upx=True,
-    upx_exclude=['addon_host32.exe', 'addon_host64.exe', 'paintnet_host.dll'],    # (they must stay as they are)
+    upx_exclude=['addon_host32.exe', 'addon_host64.exe', 'paintnet_host.dll', 'fast64.dll'],    # (they must stay as they are)
     runtime_tmpdir=None,
     console=False,          # No console window for the GUI app
     disable_windowed_traceback=False,

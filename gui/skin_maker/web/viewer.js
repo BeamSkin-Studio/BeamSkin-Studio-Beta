@@ -72,6 +72,7 @@ void layer(int bits, vec4 color, vec4 surface, sampler2D base, sampler2D mask, s
     if ((bits & BASE) != 0) {
         vec4 t = texture(base, (bits & BASE_UV1) != 0 ? vUv.zw : vUv.xy);
         if ((bits & LIVE) != 0) t = straight(t);
+        if ((bits & LIVE_PALETTE) != 0) t.rgb = mix(vec3(1.0), t.rgb, t.a);    // on white, as in the mod (core/base_map.py)
         c *= (bits & BASE_SRGB) != 0 ? linear(t.rgb) : t.rgb;
     }
     if ((bits & PALETTE) != 0 && uCutout.w > 0.5) {

@@ -17,10 +17,10 @@ os.chdir(script_dir)
 os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")
 
 try:
-    from core.settings import ensure_first_run_seed
-    ensure_first_run_seed()
+    from core.settings import prepare_data_folder
+    prepare_data_folder()
 except Exception as _e:
-    print(f"[WARNING] Could not seed first-run data: {_e}")
+    print(f"[WARNING] Could not prepare the data folder: {_e}")
 
 print(f"[DEBUG] Working directory: {os.getcwd()}")
 print(f"[DEBUG] Platform: {sys.platform}")
@@ -215,7 +215,11 @@ if __name__ == "__main__":
         check_connection(on_success=on_success, on_failure=on_failure)
 
     def _do_connection_check_bg():
-        from utils.connection import check_connection
+        try:
+            from utils.connection import check_connection
+        except ImportError:
+            print("[DEBUG] No Online page in this version")
+            return
 
         def on_success():
             print("[DEBUG] Server connection (bg): OK")

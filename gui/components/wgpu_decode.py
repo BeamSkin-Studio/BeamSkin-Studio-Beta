@@ -67,18 +67,18 @@ class BlockDecoder:
         if way is None:
             raise RuntimeError("the graphics card does not decode this")
         return self._open(way, image.kind, image.block_bytes, *image.size, image.blocks()[0],
-                          image.start, image.shrink, skip + image.halvings)
+                          image.start, image.shrink, skip + image.halvings, opaque=image.opaque)
 
     def _open(self, way: tuple, kind: str, block: int, width: int, height: int, data, start: int,
-              shrink: int, skip: int, read: bool = False):
-        gpu, maker, grey = self._gpu, self._maker, kind.startswith("bc4")
+              shrink: int, skip: int, read: bool = False, opaque: bool = False):
+        gpu, maker, grey = self._gpu, self._maker, 1 if kind.startswith("bc4") else 2 if opaque else 0
         data = memoryview(data)
 
         def put(space, first: int, rows: int, bands: int):
             offset = maker.numbers_of(width // shrink, rows, grey=grey, bands=bands)[2]
             rows *= shrink
             blocks, plan = self._source(space, way, kind, block, width, rows, width // shrink, rows // shrink,
-                                        offset, bands)
+                                        offset, bands, grey)
             at = start + first * shrink * width // 16 * block
             wgpu_raw.write_levels(gpu.device, blocks,
                                   [(width, rows, data[at:at + width * rows // 16 * block])], block)
@@ -93,8 +93,8 @@ class BlockDecoder:
         return texture
 
     def _source(self, space, way: tuple, kind: str, block: int, width: int, height: int, w: int, h: int,
-                offset: int, bands: int) -> tuple:
-        key = (kind, width, height, w, bands, width * height // 16 * block)
+                offset: int, bands: int, grey: int) -> tuple:
+        key = (kind, width, height, w, bands, grey, width * height // 16 * block)
         kept: OrderedDict = space.sources
         if key in kept:
             kept.move_to_end(key)

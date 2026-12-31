@@ -126,6 +126,7 @@ except ImportError:
     print("[DEBUG] generator: core.localization not available — using passthrough t()")
     def t(key, **kw): return key
 
+from core import names
 from core.user_errors import describe as describe_error, describe_text as describe_error_text
 
 
@@ -232,6 +233,7 @@ try:
 except ImportError:
     print("[DEBUG] generator: core.file_ops.generate_multi_skin_mod not available — generation disabled")
     generate_multi_skin_mod = None
+from core.mod_output import NotReplaced
 
 _CONFIG_TYPES = ["Factory", "Custom", "Police"]
 
@@ -526,7 +528,7 @@ def _make_cube_icon(color: str, size: int = 48) -> QIcon:
     return QIcon(pix)
 
 
-def _preview_texture_image(path: str, full_res: bool = False, data=None):
+def _preview_texture_image(path: str, full_res: bool = False, data=None, opaque: bool = False):
     cap = 16384 if full_res else 2048
     if _PIL_OK and path.lower().endswith((".dds", ".png")):
         _PILImage.MAX_IMAGE_PIXELS = None
@@ -536,7 +538,10 @@ def _preview_texture_image(path: str, full_res: bool = False, data=None):
             if file is None:
                 with open(path, "rb") as f:
                     file = f.read()
-            pixels = (png_pixels if bytes(file[:4]) == b"\x89PNG" else dds_compat).load_rgba(file, cap)
+            if bytes(file[:4]) == b"\x89PNG":
+                pixels = png_pixels.load_rgba(file, cap)
+            else:
+                pixels = dds_compat.load_rgba(file, cap, opaque)
         except Exception:
             pixels = None
         if pixels is not None:
@@ -562,6 +567,8 @@ def _preview_texture_image(path: str, full_res: bool = False, data=None):
             from core.model_preview.dds_compat import open_image as _open_dds, decoded as _decoded
             with _open_dds(path) as opened:
                 source = _decoded(opened)
+                if opaque:
+                    source = source.convert("RGB")
                 source.thumbnail((cap, cap), _PILImage.Resampling.LANCZOS)
                 rgba = source.convert("RGBA")
                 data = rgba.tobytes("raw", "RGBA")
@@ -582,12 +589,6 @@ def _split_project_key(key: str):
         base, suffix = key.split("__", 1)
         return base, suffix
     return key, ""
-
-
-_ILLEGAL_NAME_CHARS = set('\\/:*?"<>|')
-
-def _find_illegal_chars(name: str):
-    return sorted({c for c in name if c in _ILLEGAL_NAME_CHARS})
 
 
 class GeneratorTab(QWidget):
@@ -666,7 +667,7 @@ class GeneratorTab(QWidget):
         self._status_signal.connect(self._set_export_status)
         self._progress_signal.connect(self._progress_bar.setValue)
         self._done_signal.connect(self._on_generate_done)
-        self._notify_signal.connect(lambda m, k, d: self.show_notification(m, k, d))
+        self._notify_signal.connect(self._show_export_result)
         self._pending_generate_button = None
         print("[DEBUG] GeneratorTab.__init__: done, UI ready")
 
@@ -792,8 +793,11 @@ class GeneratorTab(QWidget):
                 print("[DEBUG] _on_generate_done: no topbar button and no pending_generate_button to re-enable")
         self._pending_generate_button = None
 
-        hide_delay = 2000 if success else 12000
-        QTimer.singleShot(hide_delay, lambda: self._export_overlay.setVisible(False))
+        self._export_overlay.setVisible(False)
+
+    def _show_export_result(self, msg: str, kind: str, duration: int):
+        self._export_overlay.setVisible(False)
+        self.show_notification(msg, kind, duration)
 
     def _fallback_notification(self, msg: str, kind: str = "info", duration: int = 3000):
         print(f"[{kind.upper()}] {msg}")
@@ -828,6 +832,11 @@ class GeneratorTab(QWidget):
                 entry.textChanged.connect(self._refresh_empty_state)
             except Exception as exc:
                 print(f"[DEBUG] set_sidebar_references: cannot watch {entry!r}: {exc}")
+        if hasattr(mod_name_entry, "show_problem"):
+            def look(text, entry=mod_name_entry):
+                entry.show_problem(names.problem(text) if text.strip() else "")
+            mod_name_entry.textChanged.connect(look)
+            look(mod_name_entry.text())
         if self.project_data.get("mod_name"):
             _set_entry(mod_name_entry, self.project_data["mod_name"])
         if self.project_data.get("author"):
@@ -1892,21 +1901,28 @@ class GeneratorTab(QWidget):
             self._load_preview(path or "", label)
 
     def _on_skin_name_changed(self, text: str) -> None:
-        bad = _find_illegal_chars(text.strip()) if text.strip() else []
-        if bad:
-            self._skin_name_hint.setText(
-                _tw("project.skin_name_invalid", "Not allowed in a skin name: {chars}",
-                    chars=" ".join(bad)))
-        self._skin_name_hint.setVisible(bool(bad))
+        why = self._skin_name_problem(text) if text.strip() else ""
+        self._skin_name_hint.setText(why)
+        self._skin_name_hint.setVisible(bool(why))
         self._update_ready_state()
+
+    def _skin_name_problem(self, name: str) -> str:
+        why = names.problem(name)
+        car = self.project_data["cars"].get(self.selected_car_for_skin) if self.selected_car_for_skin else None
+        if why or not car:
+            return why
+        others = [skin.get("name", "") for i, skin in enumerate(car.get("skins") or ())
+                  if not (self.editing_mode and i == self.selected_skin_index)]
+        other = names.same_folder(name, others)
+        return names.taken(name, other, car.get("display_name") or car.get("base_carid", "")) if other else ""
 
     def _missing_for_skin(self) -> List[str]:
         missing: List[str] = []
         name = self.skin_name_entry.text().strip()
         if not name:
             missing.append(_tw("project.need_skin_name", "skin name"))
-        elif _find_illegal_chars(name):
-            missing.append(_tw("project.need_valid_name", "a skin name without invalid characters"))
+        elif self._skin_name_problem(name):
+            missing.append(_tw("project.need_valid_name", "another skin name"))
         is_var = self._needs_double_layer() if self.selected_car_for_skin else False
         variant = self._selected_variant_label() if is_var else ""
         if self._colorable_toggle.isChecked():
@@ -2028,6 +2044,7 @@ class GeneratorTab(QWidget):
             strip.setVisible(False)
 
     def _build_guide_strip(self) -> QFrame:
+        from gui.widgets import ElidedLabel as StepLabel
         card = self._mk_card()
         col = QVBoxLayout(card)
         col.setContentsMargins(16, 12, 10, 12)
@@ -2042,7 +2059,7 @@ class GeneratorTab(QWidget):
             badge.setAlignment(Qt.AlignCenter)
             badge.setFont(font(11, "bold"))
             row.addWidget(badge, 0, Qt.AlignVCenter)
-            title = QLabel()
+            title = StepLabel()
             title.setFont(font(12, "bold"))
             self._remember_text(title, tk, td)
             row.addWidget(title, 0, Qt.AlignVCenter)
@@ -2294,7 +2311,7 @@ class GeneratorTab(QWidget):
         if show_variant_row:
             suffix_display = variant_label
             sub_lbl = QLabel(t("project.variant_type",
-                               default=f"Type: {suffix_display}",
+                               default="Type: {suffix}",
                                suffix=suffix_display))
             sub_lbl.setFont(font(10, "bold"))
             sub_txt = COLORS["accent_text"] if is_selected else COLORS["text_secondary"]
@@ -2617,7 +2634,7 @@ class GeneratorTab(QWidget):
             self.show_notification(t("project.notification.select_car"), "warning")
             return
 
-        skin_name = self.skin_name_entry.text().strip()
+        skin_name = names.clean(self.skin_name_entry.text())
         if not skin_name:
             print("[DEBUG] add_skin_to_selected_car: aborted — skin name is empty")
             self.show_notification(
@@ -2625,13 +2642,10 @@ class GeneratorTab(QWidget):
             )
             return
 
-        _bad = _find_illegal_chars(skin_name)
-        if _bad:
-            print(f"[DEBUG] add_skin_to_selected_car: aborted — illegal chars in skin name {skin_name!r}: {_bad}")
-            self.show_notification(
-                t("project.notification.invalid_skin_name", chars=" ".join(_bad)),
-                "error", 6000,
-            )
+        why = self._skin_name_problem(skin_name)
+        if why:
+            print(f"[DEBUG] add_skin_to_selected_car: aborted — skin name {skin_name!r}: {why}")
+            self.show_notification(why, "error", 6000)
             return
 
         is_colorable = self._colorable_toggle.isChecked()
@@ -2754,93 +2768,6 @@ class GeneratorTab(QWidget):
         self.project_data["cars"][self.selected_car_for_skin]["skins"].append(skin_data)
         self._mark_dirty()
         print(f"[DEBUG] add_skin_to_selected_car: skin {skin_name!r} added to {self.selected_car_for_skin!r}")
-        if state.testing_mode and len(self.project_data["cars"]) > 1:
-            print(f"[DEBUG] add_skin_to_selected_car: testing_mode broadcast starting "
-                  f"({len(self.project_data['cars']) - 1} other car(s) in project)")
-            broadcast_count = 0
-            for car_key, car_info in self.project_data["cars"].items():
-                if car_key == self.selected_car_for_skin:
-                    continue
-                target_suffix = car_info.get("variant_suffix", "")
-                target_base   = car_info.get("base_carid", car_key)
-                try:
-                    from core.config import is_single_layer_variant
-                except ImportError:
-                    print("[DEBUG] add_skin_to_selected_car: core.config.is_single_layer_variant not available — assuming double layer")
-                    def is_single_layer_variant(_c, _s): return False
-                target_is_variant = bool(target_suffix) and not is_single_layer_variant(target_base, target_suffix)
-                broadcast_skin = dict(skin_data)
-                if broadcast_skin.get("custom_layers"):
-                    broadcast_skin["custom_layers"] = [
-                        dict(layer) for layer in broadcast_skin["custom_layers"]
-                        if not layer.get("apply_to_glass")
-                    ]
-                if target_is_variant:
-                    if broadcast_skin.get("is_colorable"):
-                        if not broadcast_skin.get("data_map_path_2"):
-                            broadcast_skin["data_map_path_2"] = broadcast_skin.get("data_map_path", "")
-                        if not broadcast_skin.get("color_map_path_2"):
-                            broadcast_skin["color_map_path_2"] = broadcast_skin.get("color_map_path", "")
-                    else:
-                        if not broadcast_skin.get("dds_path_2"):
-                            broadcast_skin["dds_path_2"] = broadcast_skin.get("dds_path", "")
-                    if broadcast_skin.get("emissive_dds_path") and not broadcast_skin.get("emissive_dds_path_2"):
-                        broadcast_skin["emissive_dds_path_2"] = broadcast_skin["emissive_dds_path"]
-                    if broadcast_skin.get("custom_layers"):
-                        mirrored_layers = []
-                        for layer in broadcast_skin["custom_layers"]:
-                            layer = dict(layer)
-                            if layer.get("is_colorable"):
-                                if not layer.get("data_map_path_2"):
-                                    layer["data_map_path_2"] = layer.get("data_map_path", "")
-                                if not layer.get("color_map_path_2"):
-                                    layer["color_map_path_2"] = layer.get("color_map_path", "")
-                            else:
-                                if not layer.get("dds_path_2"):
-                                    layer["dds_path_2"] = layer.get("dds_path", "")
-                            if layer.get("opacity_map_path") and not layer.get("opacity_map_path_2"):
-                                layer["opacity_map_path_2"] = layer["opacity_map_path"]
-                            if layer.get("normal_map_path") and not layer.get("normal_map_path_2"):
-                                layer["normal_map_path_2"] = layer["normal_map_path"]
-                            for _dk in ("opacity_detail_map_path", "roughness_detail_map_path",
-                                        "metallic_detail_map_path"):
-                                if layer.get(_dk) and not layer.get(f"{_dk}_2"):
-                                    layer[f"{_dk}_2"] = layer[_dk]
-                            if layer.get("glowing") and layer.get("emissive_dds_path") and not layer.get("emissive_dds_path_2"):
-                                layer["emissive_dds_path_2"] = layer["emissive_dds_path"]
-                            mirrored_layers.append(layer)
-                        broadcast_skin["custom_layers"] = mirrored_layers
-                else:
-                    broadcast_skin.pop("dds_path_2",       None)
-                    broadcast_skin.pop("data_map_path_2",  None)
-                    broadcast_skin.pop("color_map_path_2", None)
-                    broadcast_skin.pop("emissive_dds_path_2", None)
-                    if broadcast_skin.get("custom_layers"):
-                        stripped_layers = []
-                        for layer in broadcast_skin["custom_layers"]:
-                            layer = dict(layer)
-                            for k in ("data_map_path_2", "color_map_path_2", "dds_path_2",
-                                      "opacity_map_path_2", "normal_map_path_2", "emissive_dds_path_2",
-                                      "opacity_detail_map_path_2", "roughness_detail_map_path_2",
-                                      "metallic_detail_map_path_2"):
-                                layer.pop(k, None)
-                            stripped_layers.append(layer)
-                        broadcast_skin["custom_layers"] = stripped_layers
-                existing_names = {s.get("name") for s in car_info["skins"]}
-                if broadcast_skin["name"] not in existing_names:
-                    car_info["skins"].append(broadcast_skin)
-                    broadcast_count += 1
-                else:
-                    print(f"[DEBUG] add_skin_to_selected_car: skipped broadcast to {car_key!r} — "
-                          f"skin name {skin_name!r} already exists there")
-            print(f"[DEBUG] add_skin_to_selected_car: testing_mode broadcast finished — "
-                  f"applied to {broadcast_count} other vehicle(s)")
-            if broadcast_count:
-                self.show_notification(
-                    f"[Testing] Skin '{skin_name}' also applied to "
-                    f"{broadcast_count} other vehicle(s) in project.",
-                    "info", 3500,
-                )
 
         self.show_notification(
             t("project.notification.added_skin", name=skin_name), "success"
@@ -3014,7 +2941,7 @@ class GeneratorTab(QWidget):
             self.cancel_skin_editing()
             return
 
-        skin_name    = self.skin_name_entry.text().strip()
+        skin_name    = names.clean(self.skin_name_entry.text())
         is_colorable = self._colorable_toggle.isChecked()
         is_var       = self._needs_double_layer()
         print(f"[DEBUG] update_skin: car={self.selected_car_for_skin!r} idx={self.selected_skin_index} "
@@ -3025,13 +2952,10 @@ class GeneratorTab(QWidget):
             self.show_notification(t("project.notification.skin_name_required"), "error")
             return
 
-        _bad = _find_illegal_chars(skin_name)
-        if _bad:
-            print(f"[DEBUG] update_skin: aborted — illegal chars in skin name {skin_name!r}: {_bad}")
-            self.show_notification(
-                t("project.notification.invalid_skin_name", chars=" ".join(_bad)),
-                "error", 6000,
-            )
+        why = self._skin_name_problem(skin_name)
+        if why:
+            print(f"[DEBUG] update_skin: aborted — skin name {skin_name!r}: {why}")
+            self.show_notification(why, "error", 6000)
             return
 
         skins = self.project_data["cars"][self.selected_car_for_skin]["skins"]
@@ -3595,26 +3519,9 @@ class GeneratorTab(QWidget):
         car_info = self.project_data["cars"].get(self.selected_car_for_skin, {})
         base = car_info.get("base_carid", self.selected_car_for_skin)
         variant_suffix = car_info.get("variant_suffix", "")
-        try:
-            from core.settings import get_vehicles_dir, get_bundle_path
-            roots = [get_vehicles_dir(), os.path.join(get_bundle_path(), "vehicles")]
-        except ImportError:
-            print("[DEBUG] _max_new_layers: core.settings vehicle dirs not available — using cwd/vehicles")
-            roots = [os.path.join(os.getcwd(), "vehicles")]
-
-        template_dir = None
-        target = f"skinname{variant_suffix.lower()}" if variant_suffix else "skinname"
-        for root in roots:
-            vp = os.path.join(root, base)
-            if os.path.isdir(vp):
-                for entry in os.listdir(vp):
-                    if entry.lower() == target and os.path.isdir(os.path.join(vp, entry)):
-                        template_dir = os.path.join(vp, entry)
-                        break
-            if template_dir:
-                break
-
-        if not template_dir:
+        from core.settings import find_template_dir
+        template_dir = find_template_dir(base, variant_suffix)
+        if not os.path.isdir(template_dir):
             fallback = max(0, 4 - 2 - used)
             print(f"[DEBUG] _max_new_layers: template dir not found for base={base!r} "
                   f"variant={variant_suffix!r} — using permissive fallback={fallback}")
@@ -5533,31 +5440,8 @@ class GeneratorTab(QWidget):
         import re
         print(f"[DEBUG] _load_material_structure: car_id={car_id!r} variant_suffix={variant_suffix!r}")
 
-        def _folder_matches_variant(folder_name: str, suffix: str) -> bool:
-            name_lower = folder_name.lower()
-            if "skinname" not in name_lower:
-                return False
-            remainder = name_lower.replace("skinname", "", 1)
-            return remainder == suffix.lower()
-
-        search_paths = []
-        try:
-            from core.settings import get_vehicles_dir, get_bundle_path
-            vehicle_roots = [get_vehicles_dir(), os.path.join(get_bundle_path(), "vehicles")]
-        except ImportError:
-            print("[DEBUG] _load_material_structure: core.settings vehicle dirs not available — using cwd/module-relative fallback")
-            vehicle_roots = [os.path.join(os.getcwd(), "vehicles"),
-                              os.path.join(os.path.dirname(os.path.abspath(__file__)), "vehicles")]
-
-        for base in vehicle_roots:
-            vp = os.path.join(base, car_id)
-            if os.path.exists(vp):
-                for item in os.listdir(vp):
-                    ip = os.path.join(vp, item)
-                    if os.path.isdir(ip) and _folder_matches_variant(item, variant_suffix):
-                        search_paths.append(ip)
-                if search_paths:
-                    break
+        from core.settings import find_template_dir
+        search_paths = [find_template_dir(car_id, variant_suffix)]
         try:
             from core.settings import get_beamng_install_path
             bp = get_beamng_install_path()
@@ -5619,46 +5503,21 @@ class GeneratorTab(QWidget):
 
 
     def _load_info_template_fields(self, car_id: str, variant_suffix: str = "") -> Dict[str, Any]:
-        import re
+        from core.window_parts import parse_sjson
         print(f"[DEBUG] _load_info_template_fields: car_id={car_id!r} variant_suffix={variant_suffix!r}")
 
-        def _folder_matches_variant(folder_name: str, suffix: str) -> bool:
-            name_lower = folder_name.lower()
-            if "skinname" not in name_lower:
-                return False
-            remainder = name_lower.replace("skinname", "", 1)
-            return remainder == suffix.lower()
-
-        search_paths = []
-        try:
-            from core.settings import get_vehicles_dir, get_bundle_path
-            vehicle_roots = [get_vehicles_dir(), os.path.join(get_bundle_path(), "vehicles")]
-        except ImportError:
-            print("[DEBUG] _load_info_template_fields: core.settings vehicle dirs not available — using cwd/module-relative fallback")
-            vehicle_roots = [os.path.join(os.getcwd(), "vehicles"),
-                              os.path.join(os.path.dirname(os.path.abspath(__file__)), "vehicles")]
-
-        first_car_dir = None
-        for base in vehicle_roots:
-            vp = os.path.join(base, car_id)
-            if os.path.exists(vp):
-                first_car_dir = first_car_dir or vp
-                for item in os.listdir(vp):
-                    ip = os.path.join(vp, item)
-                    if os.path.isdir(ip) and _folder_matches_variant(item, variant_suffix):
-                        search_paths.append(ip)
-                if search_paths:
-                    search_paths.append(vp)
-                    break
-        if not search_paths and first_car_dir:
-            search_paths.append(first_car_dir)
+        from core.settings import find_template_dir, vehicle_roots
+        template = find_template_dir(car_id, variant_suffix)
+        search_paths = [template, os.path.dirname(template)]
+        search_paths += [folder for folder in (os.path.join(root, car_id) for root in vehicle_roots(car_id, variant_suffix))
+                         if folder not in search_paths]
 
         for sp in search_paths:
             if not os.path.isdir(sp):
                 continue
 
             source_info = None
-            for fn in ["info.json", "info_template.json"]:
+            for fn in ["info.json", "info_template.json", f"info_skinname_{variant_suffix.lower()}.json"]:
                 p = os.path.join(sp, fn)
                 if os.path.exists(p):
                     source_info = p
@@ -5672,9 +5531,8 @@ class GeneratorTab(QWidget):
                 continue
 
             try:
-                with open(source_info, encoding="utf-8") as f:
-                    content = re.sub(r",(\s*[}\]])", r"\1", f.read())
-                data = json.loads(content)
+                with open(source_info, encoding="utf-8-sig") as f:
+                    data = parse_sjson(f.read())
                 if isinstance(data, dict):
                     print(f"[DEBUG] _load_info_template_fields: loaded {len(data)} field(s) from {source_info!r}")
                     return data
@@ -5736,8 +5594,18 @@ class GeneratorTab(QWidget):
         self.project_data["author"]   = author or "Unknown"
         try:
             print(f"[DEBUG] _write_project_to_path: writing JSON to {path!r}")
-            with open(path, "w", encoding="utf-8") as f:
-                json.dump(self.project_data, f, indent=2)
+            text = json.dumps(self.project_data, indent=2)
+            partial = f"{path}.partial"
+            try:
+                with open(partial, "w", encoding="utf-8") as f:
+                    f.write(text)
+                os.replace(partial, path)
+            except OSError as e:
+                print(f"[DEBUG] _write_project_to_path: writing into the file itself: {type(e).__name__}: {e}")
+                with open(path, "w", encoding="utf-8") as f:
+                    f.write(text)
+                if os.path.exists(partial):
+                    os.remove(partial)
             print("[DEBUG] _write_project_to_path: write successful")
             self._current_project_path = path
             self._project_dirty = False
@@ -5832,8 +5700,8 @@ class GeneratorTab(QWidget):
 
         if emptied:
             title_text = t("project.overwrite.title_emptied", default="Overwrite Project File?")
-            body_text = t("project.overwrite.message_emptied", default=(
-                f"This will overwrite:\n{os.path.basename(path)}\n\n"
+            body_text = t("project.overwrite.message_emptied", file=os.path.basename(path), default=(
+                "This will overwrite:\n{file}\n\n"
                 "All the original vehicles were removed from this loaded project — "
                 "if this has turned into something different, use \"Save As\" instead "
                 "to keep the original file intact."
@@ -5841,8 +5709,8 @@ class GeneratorTab(QWidget):
             icon_char = "⚠️"
         else:
             title_text = t("project.save_confirm.title", default="Save Project?")
-            body_text = t("project.save_confirm.message", default=(
-                f"This will save changes to:\n{os.path.basename(path)}"
+            body_text = t("project.save_confirm.message", file=os.path.basename(path), default=(
+                "This will save changes to:\n{file}"
             ))
             icon_char = "💾"
 
@@ -6182,8 +6050,8 @@ class GeneratorTab(QWidget):
             self.show_notification(t("project.notification.sidebar_error"), "error")
             return
 
-        mod_name = self.mod_name_entry_sidebar.text().strip()
-        author   = self.author_entry_sidebar.text().strip()
+        mod_name = names.clean(self.mod_name_entry_sidebar.text())
+        author   = names.clean(self.author_entry_sidebar.text())
 
         if not mod_name:
             print("[DEBUG] generate_mod: aborted — mod name is empty")
@@ -6196,6 +6064,12 @@ class GeneratorTab(QWidget):
         if not self.project_data["cars"]:
             print("[DEBUG] generate_mod: aborted — no vehicles in project")
             self.show_notification(t("project.notification.please_add_vehicle"), "error")
+            return
+        try:
+            names.check_project({**self.project_data, "mod_name": mod_name})
+        except names.NameProblem as e:
+            print(f"[DEBUG] generate_mod: aborted — {e}")
+            self.show_notification(e.user_message, "error", 9000)
             return
 
         missing = []
@@ -6300,14 +6174,15 @@ class GeneratorTab(QWidget):
 
         _san_mod_name  = _sanitize_mod_name(mod_name)
         _resolved_mods = output_path or _get_mods_path()
+        _overwrite     = False
 
         if _resolved_mods:
             if unpacked:
                 _conflict_path  = os.path.join(_resolved_mods, _san_mod_name)
-                _conflict_label = f"folder named '{_san_mod_name}'"
+                _conflict_label = _san_mod_name
             else:
                 _conflict_path  = os.path.join(_resolved_mods, f"{_san_mod_name}.zip")
-                _conflict_label = f"'{_san_mod_name}.zip'"
+                _conflict_label = f"{_san_mod_name}.zip"
 
             if os.path.exists(_conflict_path):
                 print(f"[DEBUG] generate_mod: output conflict detected at {_conflict_path!r}")
@@ -6315,8 +6190,8 @@ class GeneratorTab(QWidget):
                 _message = t("project.overwrite_dialog.message",
                              label=_conflict_label,
                              default=(
-                                 f"A mod {_conflict_label} already exists in the output folder.\n\n"
-                                 f"Do you want to overwrite it?"
+                                 "\u201c{label}\u201d already exists in the output folder.\n\n"
+                                 "Do you want to overwrite it?"
                              ))
                 try:
                     from gui.confirmation_dialog import askokcancel
@@ -6333,22 +6208,7 @@ class GeneratorTab(QWidget):
                 if not _confirmed:
                     print("[DEBUG] generate_mod: user declined overwrite — aborting")
                     return
-                try:
-                    if os.path.isdir(_conflict_path):
-                        import shutil as _shutil
-                        _shutil.rmtree(_conflict_path)
-                    else:
-                        os.remove(_conflict_path)
-                    print(f"[DEBUG] generate_mod: removed existing output: {_conflict_path}")
-                except Exception as _rm_err:
-                    print(f"[DEBUG] generate_mod: failed to remove existing output {_conflict_path!r}: {_rm_err}")
-                    self.show_notification(
-                        t("project.notification.overwrite_failed",
-                          error=describe_error(_rm_err),
-                          default=f"Could not remove existing mod: {_rm_err}"),
-                        "error", 5000,
-                    )
-                    return
+                _overwrite = True
 
         self.project_data["mod_name"] = mod_name
         self.project_data["author"]   = author
@@ -6378,8 +6238,8 @@ class GeneratorTab(QWidget):
             try:
                 def prog(v):
                     _update_progress(v)
-                    if   v < 0.3: _update_status(t("project.export_copying"))
-                    elif v < 0.7: _update_status(t("project.export_processing", count=total_skins))
+                    if   v < 0.05: _update_status(t("project.export_copying"))
+                    elif v < 0.3: _update_status(t("project.export_processing", count=total_skins))
                     else:
                         if unpacked:
                             _update_status(t("project.export_unpacking"))
@@ -6392,46 +6252,49 @@ class GeneratorTab(QWidget):
                         output_path=output_path,
                         progress_callback=prog,
                         unpacked=unpacked,
+                        overwrite=_overwrite,
                     )
                     _success = True
                     print("[DEBUG] generate_mod._thread_fn: generate_multi_skin_mod completed successfully")
-                    _update_status(t("project.export_complete"))
                     _notify_safe(
                         t("project.notification.multi_skin_mod").format(
                             mod_name=mod_name, total_skins=total_skins
                         ),
                         "success", 5000
                     )
+                    if output_mode != "custom":
+                        from core.self_check import after_export
+                        for text in after_export(self.project_data)[:3]:
+                            _notify_safe(text, "warning", 12000)
                 else:
                     print("[DEBUG] generate_mod._thread_fn: generate_multi_skin_mod is None — mod generation unavailable")
-                    _update_status(t("project.export_error"))
                     _notify_safe(
                         t("project.notification.mod_generation_unavailable"),
                         "error", 7000
                     )
+            except NotReplaced as exc:
+                print(f"[DEBUG] generate_mod._thread_fn: the mod that is there stays: {exc}")
+                import traceback; traceback.print_exc()
+                why = t("project.notification.overwrite_failed", error=describe_error(exc.reason),
+                        default="The existing mod couldn\u2019t be replaced. {error}")
+                _notify_safe(why, "error", 12000)
             except FileExistsError as exc:
                 print(f"[DEBUG] generate_mod._thread_fn: FileExistsError: {exc}")
                 import traceback; traceback.print_exc()
-                first_line = str(exc).split("\n")[0]
-                _update_status(f"Error: {first_line}")
                 _notify_safe(str(exc), "error", 9000)
             except FileNotFoundError as exc:
                 print(f"[DEBUG] generate_mod._thread_fn: FileNotFoundError: {exc}")
                 import traceback; traceback.print_exc()
                 if getattr(exc, "user_message", None):
                     why = exc.user_message
-                    _update_status(why)
                 else:
                     why = t("project.notification.file_not_found_hint", error=describe_error(exc))
-                    _update_status(t("project.notification.export_error_debug", error=why,
-                                     default="The mod couldn\u2019t be generated. {error}"))
                 _notify_safe(why, "error", 12000)
             except Exception as exc:
                 print(f"[DEBUG] generate_mod._thread_fn: unexpected {type(exc).__name__}: {exc}")
                 import traceback; traceback.print_exc()
                 msg = t("project.notification.export_error_debug",
                         type=type(exc).__name__, error=describe_error(exc))
-                _update_status(msg)
                 _notify_safe(msg, "error", 9000)
             finally:
                 print(f"[DEBUG] generate_mod._thread_fn: finished, success={_success}")
@@ -6542,6 +6405,8 @@ class GeneratorTab(QWidget):
         drop_hint = _tw("project.drop_or_browse", "Drop a file here or click to browse")
         for entry in getattr(self, "_file_entries", []):
             entry.setPlaceholderText(drop_hint)
+        if self._preview3d_btn is not None:
+            self._preview3d_btn.setText("  " + _tw("model_preview.window_title", "3D Preview"))
         self._sync_texture_mode_buttons()
         self._on_skin_name_changed(self.skin_name_entry.text())
 
@@ -6555,7 +6420,7 @@ class GeneratorTab(QWidget):
 
 
     def _build_preview3d_button(self, head: QHBoxLayout):
-        btn = _RestButton("  3D Preview")
+        btn = _RestButton("  " + _tw("model_preview.window_title", "3D Preview"))
         icon = _make_cube_icon(COLORS["accent_text"])
         muted_pm = _make_cube_icon(COLORS["text_muted"]).pixmap(QSize(20, 20))
         icon.addPixmap(muted_pm, QIcon.Disabled)
@@ -6722,8 +6587,8 @@ class GeneratorTab(QWidget):
             return cache[car]
         candidates: List[str] = []
         try:
-            from core.settings import get_vehicles_dir, get_bundle_path
-            vroots = [get_vehicles_dir(), os.path.join(get_bundle_path(), "vehicles")]
+            from core.settings import vehicle_roots
+            vroots = vehicle_roots(car)
         except Exception:
             vroots = []
         dirs: List[str] = []
@@ -7065,7 +6930,8 @@ class GeneratorTab(QWidget):
             panel.set_material_overrides(mat_props)
         if hasattr(panel, "set_custom_layers"):
             panel.set_custom_layers(layers, skin)
-        win.setWindowTitle(f"3D Preview - {carid}" if carid else "3D Preview")
+        title = _tw("model_preview.window_title", "3D Preview")
+        win.setWindowTitle(f"{title} - {carid}" if carid else title)
 
     def _mk_card(self) -> QFrame:
         f = QFrame()

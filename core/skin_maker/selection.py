@@ -9,6 +9,7 @@ import numpy as np
 from PySide6.QtCore import QPointF, QRect, QRectF, Qt
 from PySide6.QtGui import QPainter, QPainterPath
 
+from core.skin_maker import depth
 from core.skin_maker.effects import widened
 from core.skin_maker.tiles import TILE, Cell, Surface, _halve, empty, keys_in, painting, solid_cell, straight, tile_rect
 from core.skin_maker.work import run_all
@@ -65,13 +66,15 @@ def combine(old: Surface | None, new: Surface, mode: str) -> Surface | None:
         return inverted(new) if mode == SUBTRACT else new
     if mode == REPLACE:
         return new
-    out = Surface(new.width, new.height, 1)
+    bits = max(old.bits, new.bits)
+    old, new, full = old.with_bits(bits), new.with_bits(bits), 255 if bits == 8 else 65535
+    out = Surface(new.width, new.height, 1, bits)
     for key in set(old.cells) | set(new.cells):
         a, b = old.tile(key), new.tile(key)
         if mode == ADD:
             tile = b if a is None else a if b is None else np.maximum(a, b)
         elif mode == SUBTRACT:
-            tile = None if a is None else a if b is None else np.minimum(a, 255 - b)
+            tile = None if a is None else a if b is None else np.minimum(a, full - b)
         elif mode == INVERT:
             tile = b if a is None else a if b is None else np.where(a > b, a - b, b - a)
         else:
@@ -83,16 +86,16 @@ def combine(old: Surface | None, new: Surface, mode: str) -> Surface | None:
 
 
 def inverted(selection: Surface) -> Surface:
-    out = Surface(selection.width, selection.height, 1)
+    out, full = Surface(selection.width, selection.height, 1, selection.bits), 255 if selection.bits == 8 else 65535
     for key in keys_in(out.rect):
         cell = selection.cells.get(key)
-        out.put(key, solid_cell(255, 1) if cell is None else None if cell.solid == 255 else 255 - cell.array())
+        out.put(key, solid_cell(full, 1, out.bits) if cell is None else None if cell.full else full - cell.array())
     out._trim()
     return out
 
 
 def _changed(source: Surface, margin: int, fn: Callable, tiles: int = _BLOCK) -> Surface:
-    out = Surface(source.width, source.height, 1)
+    out = Surface(source.width, source.height, 1, source.bits)
     reach = -(-margin // TILE)
     wanted = set()
     for x, y in source.cells:
@@ -112,7 +115,7 @@ def _changed(source: Surface, margin: int, fn: Callable, tiles: int = _BLOCK) ->
 
     def work(place):
         block = QRect(place[0] * side, place[1] * side, side, side)
-        done = fn(source.read(block.adjusted(-margin, -margin, margin, margin)), block)
+        done = fn(depth.worked(source.read(block.adjusted(-margin, -margin, margin, margin))), block)
         for x, y in blocks[place]:
             px, py = margin + x * TILE - block.x(), margin + y * TILE - block.y()
             out.put((x, y), np.ascontiguousarray(done[py:py + TILE, px:px + TILE]).copy())
@@ -132,6 +135,8 @@ def feather(selection: Surface, radius: float) -> Surface:
         return selection
 
     def blur(texels, _block):
+        if texels.dtype != np.uint8:
+            return depth.blurred(texels, radius / 2)
         return np.asarray(Image.fromarray(texels).filter(ImageFilter.GaussianBlur(radius / 2)))
     return _changed(selection, int(radius * 1.5) + 2, blur)
 
@@ -180,8 +185,9 @@ def smooth(selection: Surface, radius: int) -> Surface:
     margin = radius + 2
 
     def most(texels, block):
-        near = Image.fromarray(_outside(texels, block, margin, selection.rect)).filter(ImageFilter.BoxBlur(radius))
-        return ((np.asarray(near, np.float32) - 127.5) * (radius + 0.5) + 127.5).clip(0, 255).astype(np.uint8)
+        near = _outside(texels, block, margin, selection.rect)
+        near = Image.fromarray(near).filter(ImageFilter.BoxBlur(radius)) if texels.dtype == np.uint8 else depth.blurred(near, radius, 1)
+        return ((np.asarray(near, np.float32) - 127.5) * (radius + 0.5) + 127.5).clip(0, 255).astype(texels.dtype)
     return _changed(selection, margin, most)
 
 
@@ -261,6 +267,13 @@ def spilled(area: Callable, starts: dict, width: int, height: int, progress: Cal
     return filled
 
 
+def _plain(cell_at: Callable) -> Callable:
+    def at(key):
+        cell = cell_at(key)
+        return cell if cell is None else cell.with_bits(8)
+    return at
+
+
 def _stored(out: Surface, key: tuple, found) -> None:
     out.put(key, solid_cell(255, 1) if found is True else found.view(np.uint8) * np.uint8(255))
 
@@ -271,7 +284,7 @@ def wand(cell_at: Callable, width: int, height: int, x: int, y: int, tolerance: 
     out = Surface(width, height, 1)
     if not (0 <= x < width and 0 <= y < height):
         return out
-    start = (x // TILE, y // TILE)
+    start, cell_at = (x // TILE, y // TILE), _plain(cell_at)
     cell = cell_at(start)
     color = np.zeros(4, np.uint8) if cell is None else cell.array()[y % TILE, x % TILE].copy()
     seen: dict = {}
@@ -312,7 +325,8 @@ def wand(cell_at: Callable, width: int, height: int, x: int, y: int, tolerance: 
 
 
 def alike(selection: Surface, cell_at: Callable, tolerance: int, contiguous: bool, progress: Callable = lambda done: None) -> Surface:
-    colors, clear = np.zeros((128, 128, 128), bool), False
+    colors, clear, cell_at, exact = np.zeros((128, 128, 128), bool), False, _plain(cell_at), selection
+    selection = selection.with_bits(8)
     for key, mask in selection.cells.items():
         cell = cell_at(key)
         if cell is None:
@@ -355,17 +369,17 @@ def alike(selection: Surface, cell_at: Callable, tolerance: int, contiguous: boo
             seen.clear()
             if not i % 64:
                 progress(i / len(keys))
-    return combine(selection, made, ADD)
+    return combine(exact, made, ADD)
 
 
 def without_holes(selection: Surface, progress: Callable = lambda done: None) -> Surface:
-    width, height = selection.width, selection.height
+    width, height, full = selection.width, selection.height, 255 if selection.bits == 8 else 65535
     seen: dict = {}
 
     def area(key):
         if key not in seen:
             cell = selection.cells.get(key)
-            found = True if cell is None else cell.solid < 128 if cell.solid is not None else cell.array() < 128
+            found = True if cell is None else cell.solid <= full // 2 if cell.solid is not None else cell.array() <= full // 2
             seen[key] = _within(found, key, width, height)
         return seen[key]
     starts = {}
@@ -379,13 +393,13 @@ def without_holes(selection: Surface, progress: Callable = lambda done: None) ->
         if seeds.any():
             starts[(x, y)] = seeds
     around = spilled(area, starts, width, height, progress)
-    out = Surface(width, height, 1)
+    out = Surface(width, height, 1, selection.bits)
     for key in keys_in(out.rect):
         free, old = around.get(key), selection.cells.get(key)
         if free is True:
             out.put(key, old)
             continue
-        made = np.full((TILE, TILE), 255, np.uint8)
+        made = np.full((TILE, TILE), full, depth.kind(out.bits))
         if free is not None:
             near = free.copy()
             near[1:] |= free[:-1]
@@ -403,15 +417,16 @@ def without_holes(selection: Surface, progress: Callable = lambda done: None) ->
 
 def by_color(cell_at: Callable, width: int, height: int, what, fuzziness: int, progress: Callable = lambda done: None,
              cancelled: Callable = lambda: False) -> Optional[Surface]:
-    out = Surface(width, height, 1)
+    out, bits = Surface(width, height, 1), set()
 
     def one(key):
         cell = cell_at(key)
         if cell is None:
             return None
+        bits.add(cell.bits)
         made = color_mask(cell.array()[:1, :1] if cell.solid is not None else cell.array(), what, fuzziness)
-        if cell.solid is not None and int(made[0, 0]):
-            made = np.full((TILE, TILE), made[0, 0], np.uint8)
+        if cell.solid is not None and made[0, 0]:
+            made = np.full((TILE, TILE), made[0, 0], made.dtype)
         elif not made.any():
             return None
         inside = _within(True, key, width, height)
@@ -420,20 +435,22 @@ def by_color(cell_at: Callable, width: int, height: int, what, fuzziness: int, p
         return made
     keys = keys_in(out.rect)
     found = run_all(one, keys, progress, cancelled)
+    out.bits = max(bits, default=8)
     for key, made in zip(keys, found or ()):
         out.put(key, made)
     return None if found is None else out
 
 
 def color_mask(texels: np.ndarray, what, fuzziness: int) -> np.ndarray:
-    alpha = texels[..., 3]
+    alpha, fine = depth.worked(texels[..., 3]), texels.dtype != np.uint8
     color = straight(texels)[..., :3]
     if isinstance(what, str):
         light = color.astype(np.float32) @ np.float32([0.3, 0.59, 0.11])
         near = {"highlights": light - (255 - 105), "shadows": 105 - light}.get(what, 80 - np.abs(light - 128))
         made = (near * 255 / max(1, fuzziness) + 127.5).clip(0, 255)
     else:
-        far = np.abs(color.astype(np.int16) - np.int16(what)).max(-1).astype(np.float32)
+        far = np.abs(color - np.float32(what)).max(-1) if fine else np.abs(color.astype(np.int16) - np.int16(what)).max(-1).astype(np.float32)
         half = fuzziness / 2
         made = (255 * (1 - (far - half) / (half + 1))).clip(0, 255)
-    return (made * (alpha / np.float32(255)) + 0.5).astype(np.uint8)
+    made = made * (alpha / np.float32(255))
+    return made.astype(np.float32) if fine else (made + 0.5).astype(np.uint8)

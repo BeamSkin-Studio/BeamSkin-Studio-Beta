@@ -146,6 +146,7 @@ class LoneBlocks(BlockTexture):
                          data, again, decode)
         self.channels = 4
         self.size, self.start, self.shrink, self.halvings = size, start, shrink, halvings
+        self.opaque = False
 
     def width(self) -> int:
         return self.size[0] // self.shrink >> self.halvings

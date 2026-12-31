@@ -1,18 +1,17 @@
 import os
 import re
 import shutil
+import tempfile
+import traceback
 from typing import Optional
 
 from utils.file_ops import (
-    create_vehicle_folders,
     delete_vehicle_folders,
-    edit_material_json,
-    edit_jbeam_material,
     edit_info_json,
     add_vehicle_to_json,
     remove_vehicle_from_json,
 )
-from core.settings import get_vehicles_dir, get_vehicle_previews_dir, skin_template_dir
+from core.settings import find_template_dir, get_vehicles_dir, get_vehicle_previews_dir, skin_template_dir
 
 try:
     from core.config import VEHICLE_IDS, is_rebadge_suffix
@@ -34,114 +33,93 @@ def _variant_already_exists(carid: str, variant_suffix: str) -> bool:
         print(f"[DEBUG] _variant_already_exists: {carid!r}+{variant_suffix!r} is a "
               f"registered rebadge -> True")
         return True
-    existing = skin_template_dir(carid, variant_suffix)
+    existing = find_template_dir(carid, variant_suffix)
     result = os.path.isdir(existing)
     print(f"[DEBUG] _variant_already_exists: checking {existing!r} -> {result}")
     return result
 
 
+def _plan_of(plan, carid: str, json_path: str, jbeam_path: str):
+    from core import skin_finder
+    if plan is None:
+        for path in (json_path, jbeam_path):
+            if not path or not os.path.isfile(path):
+                raise FileNotFoundError(f"file not found: {path!r}")
+        plan = skin_finder.find_in_files(carid, json_path, jbeam_path)
+    if plan.problem:
+        raise ValueError(f"no skins possible: {plan.problem}")
+    return plan
+
+
+def _build_template(plan, folder: str, part: str = "") -> None:
+    from core import skin_finder
+    parent = os.path.dirname(folder)
+    os.makedirs(parent, exist_ok=True)
+    draft = tempfile.mkdtemp(prefix="new_", dir=parent)
+    try:
+        skin_finder.write_template(plan, draft, f"{plan.carid}_skins.jbeam", part)
+        wrong = skin_finder.check_template(draft, plan)
+        if wrong:
+            raise ValueError(f"the template would not work: {wrong}")
+        if os.path.isdir(folder):
+            shutil.move(folder, os.path.join(tempfile.mkdtemp(prefix="old_", dir=parent), os.path.basename(folder)))
+        os.replace(draft, folder)
+    finally:
+        shutil.rmtree(draft, ignore_errors=True)
+        _remove_if_empty(parent)
+
+
+def _save_picture(image_path: Optional[str], carid: str, name: str) -> None:
+    if not image_path:
+        return
+    try:
+        folder = os.path.join(get_vehicle_previews_dir(), carid)
+        os.makedirs(folder, exist_ok=True)
+        target = os.path.join(folder, name)
+        if image_path.lower().endswith((".jpg", ".jpeg")):
+            shutil.copy2(image_path, target)
+            return
+        from PIL import Image
+        with Image.open(image_path) as image:
+            image = image.convert("RGBA")
+            ground = Image.new("RGBA", image.size, (32, 32, 32, 255))
+            Image.alpha_composite(ground, image).convert("RGB").save(target, quality=92)
+    except Exception as e:
+        print(f"[WARNING] Preview picture {image_path!r} not taken over: {type(e).__name__}: {e}")
+
+
 def process_custom_vehicle(
     carid: str,
     carname: str,
-    json_path: str,
-    jbeam_path: str,
+    json_path: Optional[str] = None,
+    jbeam_path: Optional[str] = None,
     image_path: Optional[str] = None,
-    info_json_path: Optional[str] = None
+    info_json_path: Optional[str] = None,
+    plan=None,
 ) -> bool:
-    print(f"[DEBUG] \n{'='*60}")
-    print(f"[DEBUG] PROCESSING VEHICLE: {carname} ({carid})")
-    print(f"[DEBUG] {'='*60}")
-    print(f"[DEBUG] process_custom_vehicle: json_path={json_path!r} jbeam_path={jbeam_path!r} "
-          f"image_path={image_path!r} info_json_path={info_json_path!r}")
-
+    print(f"[DEBUG] process_custom_vehicle: {carid!r} {carname!r} json={json_path!r} jbeam={jbeam_path!r} "
+          f"image={image_path!r} info={info_json_path!r} planned={plan is not None}")
     if _is_builtin_carid(carid):
         print(f"[ERROR] '{carid}' is a built-in vehicle that ships with the "
               f"program — refusing to overwrite it. Import as a variant "
               f"instead if you meant to add a body variant.")
         return False
-
+    built = False
     try:
-        if not os.path.exists(json_path):
-            print(f"[ERROR] JSON file not found: {json_path}")
-            return False
-
-        if not os.path.exists(jbeam_path):
-            print(f"[ERROR] JBEAM file not found: {jbeam_path}")
-            return False
-
-        if image_path:
-            if os.path.exists(image_path):
-                if not image_path.lower().endswith(('.jpg', '.jpeg')):
-                    print(f"[WARNING] Image is not a JPG, skipping: {image_path}")
-                    image_path = None
-            else:
-                print(f"[WARNING] Image file not found: {image_path}")
-                image_path = None
-
-        try:
-            create_vehicle_folders(carid)
-        except Exception as e:
-            print(f"[ERROR] Failed to create vehicle folders: {e}")
-            return False
-
-        car_folder = os.path.join(get_vehicles_dir(), carid)
-        skinname_folder = skin_template_dir(carid)
-        print(f"[DEBUG] process_custom_vehicle: car_folder={car_folder!r} "
-              f"skinname_folder={skinname_folder!r}")
-
-        if not os.path.exists(skinname_folder):
-            print(f"[ERROR] SKINNAME folder was not created: {skinname_folder}")
-            return False
-
-        try:
-            edit_material_json(json_path, skinname_folder, carid)
-        except Exception as e:
-            print(f"[ERROR] Failed to process JSON file: {e}")
-            import traceback
-            traceback.print_exc()
-            delete_vehicle_folders(carid)
-            return False
-
-        try:
-            edit_jbeam_material(jbeam_path, skinname_folder, carid)
-        except Exception as e:
-            print(f"[ERROR] Failed to process JBEAM file: {e}")
-            import traceback
-            traceback.print_exc()
-            delete_vehicle_folders(carid)
-            return False
-
-        try:
-            edit_info_json(info_json_path, car_folder)
-        except Exception as e:
-            print(f"[WARNING] Failed to create info_skinname.json: {e}")
-
-        if image_path:
-            try:
-                preview_folder = os.path.join(get_vehicle_previews_dir(), carid)
-                os.makedirs(preview_folder, exist_ok=True)
-                shutil.copy2(image_path, os.path.join(preview_folder, "default.jpg"))
-            except Exception as e:
-                print(f"[WARNING] Failed to copy preview image: {e}")
-
-        print(f"[DEBUG] ✓ SUCCESS: Vehicle {carid} processed successfully!")
-
-        try:
-            add_vehicle_to_json(carid, carname)
-        except Exception as e:
-            print(f"[WARNING] Failed to save to JSON: {e}")
-
-        return True
-
+        plan = _plan_of(plan, carid, json_path, jbeam_path)
+        _build_template(plan, skin_template_dir(carid))
+        built = True
+        edit_info_json(info_json_path, os.path.join(get_vehicles_dir(), carid))
+        _save_picture(image_path, carid, "default.jpg")
+        add_vehicle_to_json(carid, carname)
     except Exception as e:
-        print(f"[ERROR] Unexpected error processing vehicle files: {e}")
-        import traceback
+        print(f"[ERROR] {carid!r} was not added: {type(e).__name__}: {e}")
         traceback.print_exc()
-        try:
-            delete_vehicle_folders(carid)
-        except Exception as _exc:
-            print(f"[WARNING] process_custom_vehicle: {type(_exc).__name__}: {_exc}")
+        if built:
+            shutil.rmtree(skin_template_dir(carid), ignore_errors=True)
         return False
+    print(f"[DEBUG] ✓ SUCCESS: Vehicle {carid} processed successfully!")
+    return True
 
 
 def delete_custom_vehicle(carid: str) -> bool:
@@ -159,23 +137,11 @@ def delete_custom_vehicle(carid: str) -> bool:
         return False
 
 
-def _name_addon_skin_part(variant_folder: str, carid: str, suffix_lower: str) -> None:
-    for name in os.listdir(variant_folder):
-        if not name.lower().endswith(".jbeam"):
-            continue
-        path = os.path.join(variant_folder, name)
-        with open(path, "r", encoding="utf-8") as f:
-            text = f.read()
-        text = text.replace(f'"{carid}_skin_SKINNAME"', f'"{carid}_skin_{suffix_lower}_SKINNAME"')
-        with open(path, "w", encoding="utf-8") as f:
-            f.write(text)
-
-
 def process_custom_variant(
     carid: str,
     variant_suffix: str,
-    json_path: str,
-    jbeam_path: str,
+    json_path: Optional[str] = None,
+    jbeam_path: Optional[str] = None,
     image_path: Optional[str] = None,
     info_json_path: Optional[str] = None,
     single_layer: bool = False,
@@ -183,111 +149,44 @@ def process_custom_variant(
     kind: str = "",
     mod_path: str = "",
     uv_map_paths: Optional[list] = None,
+    plan=None,
 ) -> bool:
-    from utils.file_ops import (
-        create_variant_folders,
-        delete_variant_folders,
-        edit_material_json,
-        edit_jbeam_material,
-        edit_info_json,
-        add_variant_to_json,
-    )
+    from utils.file_ops import add_variant_to_json, delete_variant_folders
 
     suffix_upper = variant_suffix.upper()
     suffix_lower = variant_suffix.lower()
-
-    print(f"[DEBUG] {'='*60}")
-    print(f"[DEBUG] PROCESSING VARIANT: {carid} + {suffix_upper}")
-    print(f"[DEBUG] {'='*60}")
-    print(f"[DEBUG] process_custom_variant: json_path={json_path!r} jbeam_path={jbeam_path!r} "
-          f"image_path={image_path!r} info_json_path={info_json_path!r}")
+    print(f"[DEBUG] process_custom_variant: {carid!r}+{suffix_upper} json={json_path!r} jbeam={jbeam_path!r} "
+          f"image={image_path!r} info={info_json_path!r} planned={plan is not None}")
 
     if _variant_already_exists(carid, suffix_lower):
         print(f"[ERROR] '{carid}+{suffix_upper}' already exists (either a "
               f"built-in vehicle variant or a previously added one) — "
               f"refusing to overwrite it.")
         return False
-
+    built = False
     try:
-        if not os.path.exists(json_path):
-            print(f"[ERROR] JSON file not found: {json_path}")
-            return False
-        if not os.path.exists(jbeam_path):
-            print(f"[ERROR] JBEAM file not found: {jbeam_path}")
-            return False
-        if image_path and not os.path.exists(image_path):
-            print(f"[WARNING] Image file not found, skipping: {image_path}")
-            image_path = None
-
-        try:
-            create_variant_folders(carid, suffix_upper)
-        except Exception as e:
-            print(f"[ERROR] Failed to create variant folders: {e}")
-            return False
-
-        variant_folder = skin_template_dir(carid, suffix_upper)
-        if not os.path.exists(variant_folder):
-            print(f"[ERROR] Variant folder was not created: {variant_folder}")
-            return False
-        print(f"[DEBUG] process_custom_variant: variant_folder={variant_folder!r}")
-
-        try:
-            edit_material_json(json_path, variant_folder, carid)
-        except Exception as e:
-            print(f"[ERROR] Failed to process JSON file: {e}")
-            import traceback; traceback.print_exc()
-            delete_variant_folders(carid, suffix_upper)
-            return False
-
-        try:
-            edit_jbeam_material(jbeam_path, variant_folder, carid)
-            if kind == "addon":
-                _name_addon_skin_part(variant_folder, carid, suffix_lower)
-        except Exception as e:
-            print(f"[ERROR] Failed to process JBEAM file: {e}")
-            import traceback; traceback.print_exc()
-            delete_variant_folders(carid, suffix_upper)
-            return False
-
-        try:
-            car_folder = os.path.join(get_vehicles_dir(), carid)
-            edit_info_json(info_json_path, car_folder, output_name=f"info_skinname_{suffix_lower}.json")
-        except Exception as e:
-            print(f"[WARNING] Failed to create info_skinname_{suffix_lower}.json: {e}")
-
-        if image_path and image_path.lower().endswith(('.jpg', '.jpeg')):
-            try:
-                preview_folder = os.path.join(get_vehicle_previews_dir(), carid)
-                os.makedirs(preview_folder, exist_ok=True)
-                shutil.copy2(image_path, os.path.join(preview_folder, f"default_{suffix_lower}.jpg"))
-            except Exception as e:
-                print(f"[WARNING] Failed to copy preview image: {e}")
-
-        copied_uv_maps = _copy_variant_uv_maps(carid, uv_map_paths or [])
-
-        try:
-            add_variant_to_json(carid, suffix_lower, {
-                "single_layer": bool(single_layer) or None,
-                "label": label,
-                "kind": kind,
-                "mod": mod_path,
-                "uv_maps": copied_uv_maps,
-            })
-        except Exception as e:
-            print(f"[WARNING] Failed to save variant to JSON: {e}")
-
-        print(f"[DEBUG] ✓ SUCCESS: Variant {carid}+{suffix_upper} processed successfully!")
-        return True
-
+        plan = _plan_of(plan, carid, json_path, jbeam_path)
+        part = f"{carid}_skin_{suffix_lower}_SKINNAME" if kind == "addon" else ""
+        _build_template(plan, skin_template_dir(carid, suffix_upper), part)
+        built = True
+        edit_info_json(info_json_path, os.path.join(get_vehicles_dir(), carid),
+                       output_name=f"info_skinname_{suffix_lower}.json")
+        _save_picture(image_path, carid, f"default_{suffix_lower}.jpg")
+        add_variant_to_json(carid, suffix_lower, {
+            "single_layer": bool(single_layer) or None,
+            "label": label,
+            "kind": kind,
+            "mod": mod_path,
+            "uv_maps": _copy_variant_uv_maps(carid, uv_map_paths or []),
+        })
     except Exception as e:
-        print(f"[ERROR] Unexpected error processing variant: {e}")
-        import traceback; traceback.print_exc()
-        try:
-            from utils.file_ops import delete_variant_folders as _dvf
-            _dvf(carid, suffix_upper)
-        except Exception as _exc:
-            print(f"[WARNING] process_custom_variant: {type(_exc).__name__}: {_exc}")
+        print(f"[ERROR] {carid!r}+{suffix_upper} was not added: {type(e).__name__}: {e}")
+        traceback.print_exc()
+        if built:
+            delete_variant_folders(carid, suffix_upper)
         return False
+    print(f"[DEBUG] ✓ SUCCESS: Variant {carid}+{suffix_upper} processed successfully!")
+    return True
 
 
 _PREVIEW_EXTS = (".jpg", ".jpeg", ".png")

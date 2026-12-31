@@ -20,6 +20,9 @@ datas = [
     (os.path.join("core", "localization", "languages"),    os.path.join("core", "localization", "languages")),
     (os.path.join("gui", "skin_maker", "web"),              os.path.join("gui", "skin_maker", "web")),
     (os.path.join("gui", "skin_maker", "shaders"),          os.path.join("gui", "skin_maker", "shaders")),
+    (os.path.join("core", "skin_maker", "addons"),          os.path.join("core", "skin_maker", "addons")),
+    (os.path.join("core", "skin_maker", "fast", "fast64.dll"), os.path.join("core", "skin_maker", "fast")),
+    (os.path.join("core", "testing", "bssTest.lua"),        os.path.join("core", "testing")),
     (os.path.join("vehicles"),                              "vehicles"),
     ("beamskin_studio_exporter_mod",                        "beamskin_studio_exporter_mod"),
     ("version.txt",                                         "."),
@@ -33,6 +36,7 @@ datas = [d for d in datas if os.path.exists(d[0])]
 LOADED_BY_NAME = [
     "gui.tabs.generator", "gui.tabs.howto", "gui.tabs.car_list", "gui.tabs.uv_exporter",
     "gui.tabs.add_vehicles_tab", "gui.tabs.settings_tab", "gui.tabs.about",
+    "gui.tabs.testing_tab",
     "gui.components.model_preview_panel", "requests", "numpy", "deep_translator",
     "msgpack", "zstandard",
 ]
@@ -89,7 +93,7 @@ exe = EXE(
     bootloader_ignore_signals=False,
     strip=False,
     upx=True,
-    upx_exclude=['addon_host32.exe', 'addon_host64.exe', 'paintnet_host.dll'],    # (they must stay as they are)
+    upx_exclude=['addon_host32.exe', 'addon_host64.exe', 'paintnet_host.dll', 'fast64.dll'],    # (they must stay as they are)
     runtime_tmpdir=None,
     console=False,
     disable_windowed_traceback=False,

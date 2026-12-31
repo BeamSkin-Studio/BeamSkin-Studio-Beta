@@ -1,10 +1,13 @@
 from __future__ import annotations
 
 from functools import lru_cache
+from typing import Optional
 
 import numpy as np
 from PySide6.QtGui import QPainter
 
+from core.skin_maker import depth, fast
+from core.skin_maker.fast import wide
 from core.skin_maker.tiles import ATOP, OVER, draw, premultiplied, straight
 
 _LUMA = np.array([0.3, 0.59, 0.11], np.float32)
@@ -93,7 +96,7 @@ LINES = tuple(before for before, line in zip(list(_MENU), list(_MENU)[1:]) if _M
 def _dissolved(target: np.ndarray, source: np.ndarray, opacity: float, spot: tuple) -> None:
     from core.skin_maker.plugin_api import _hash
     y, x = np.indices(source.shape[:2])
-    there = _hash(x + spot[0], y + spot[1], 5) * 255 < source[..., 3] * opacity
+    there = _hash(x + spot[0], y + spot[1], 5) * 255 < depth.worked(source[..., 3]) * opacity
     color = straight(source)
     color[..., 3] = np.where(there, 255, 0)
     draw(target, premultiplied(color), OVER)
@@ -141,6 +144,25 @@ def _table(mode: str, fill: float) -> np.ndarray:
     else:
         made = MODES[mode][1](b, s)
     return (np.clip(made, 0, 1) * 255 + 0.5).astype(np.uint8).ravel()
+
+
+_QT_NUMBERS = {name: i for i, name in enumerate(("normal", "darken", "multiply", "color_burn", "lighten", "screen", "color_dodge", "add", "overlay",
+                                                 "soft_light", "hard_light", "difference", "exclusion"))}
+_OWN_NUMBERS = {name: 33 + i for i, name in enumerate(("hue", "saturation", "color", "luminosity", "darker_color", "lighter_color"))}
+
+
+@lru_cache(64)
+def fast_mode(mode: str, fill: float = 1.0) -> Optional[tuple]:
+    if mode not in MODES:
+        mode = "normal"
+    if mode == "dissolve" or 0 < fill < 1 and mode in _FILLED:
+        return None
+    number = _QT_NUMBERS.get(mode) or _OWN_NUMBERS.get(mode)
+    if number is not None or mode == "normal":
+        return number or 0, None
+    pairs = np.arange(1 << 16).reshape(256, 256)
+    below, above = (np.repeat(v.astype(np.uint8)[..., None], 4, -1) for v in (pairs >> 8, pairs & 255))
+    return 32, np.ascontiguousarray(_mixed(mode, below, above, 1.0)[..., 0]).ravel()
 
 
 def _planes(texels: np.ndarray) -> list:
@@ -212,6 +234,90 @@ def _by_numbers(target: np.ndarray, source: np.ndarray, mode: str, opacity: floa
     draw(target, premultiplied(made), OVER, opacity)
 
 
+_WIDE_NUMBERS = {**_QT_NUMBERS, **_OWN_NUMBERS,
+                 **{name: 64 + i for i, name in enumerate(("linear_burn", "vivid_light", "linear_light", "pin_light", "hard_mix", "subtract", "divide",
+                                                           "grain_extract", "grain_merge", "reflect", "glow", "negation", "xor"))}}
+
+
+def wide_mode(mode: str, fill: float = 1.0) -> Optional[tuple]:
+    if mode not in MODES:
+        mode = "normal"
+    if mode == "dissolve" or 0 < fill < 1 and mode in _FILLED:
+        return None
+    return _WIDE_NUMBERS[mode], None
+
+
+def _soft(d, s, da, sa):
+    twice, of = 2 * s, d / np.maximum(da, 1e-9)
+    more = np.where(4 * d <= da, ((16 * of - 12) * of + 3) * of, np.sqrt(of) - of)
+    return np.where(twice < sa, d * (sa + (twice - sa) * (1 - of)), d * sa + da * (twice - sa) * more)
+
+
+def _burnt(d, s, da, sa):
+    both, whole = s * da + d * sa, sa * da
+    made = np.where(s <= 0, d * sa, sa * (both - whole) / np.maximum(s, 1e-9))
+    return np.where(both < whole - 1e-7, 0, made)
+
+
+def _dodged(d, s, da, sa):
+    both, whole = s * da + d * sa, sa * da
+    made = np.where(sa <= s, 0, d * sa / np.maximum(1 - s / np.maximum(sa, 1e-9), 1e-9))
+    return np.where(whole + 1e-7 < both, whole, made)
+
+
+def _hard(d, s, da, sa, dark):
+    return np.where(dark, 2 * s * d, sa * da - 2 * (da - d) * (sa - s))
+
+
+_COVERED = {
+    "darken": lambda d, s, da, sa: np.minimum(s * da, d * sa),
+    "lighten": lambda d, s, da, sa: np.maximum(s * da, d * sa),
+    "multiply": lambda d, s, da, sa: s * d,
+    "screen": lambda d, s, da, sa: s * da + d * sa - s * d,
+    "overlay": lambda d, s, da, sa: _hard(d, s, da, sa, 2 * d < da),
+    "hard_light": lambda d, s, da, sa: _hard(d, s, da, sa, 2 * s < sa),
+    "difference": lambda d, s, da, sa: s * da + d * sa - 2 * np.minimum(s * da, d * sa),
+    "exclusion": lambda d, s, da, sa: s * da + d * sa - 2 * s * d,
+    "soft_light": _soft, "color_burn": _burnt, "color_dodge": _dodged,
+}
+
+
+def _in_full(mode: str, b: np.ndarray, s: np.ndarray) -> np.ndarray:
+    if mode in _TOGETHER:
+        planes = _TOGETHER[mode](*([v[..., i] * 255 for i in range(3)] for v in (b, s)))
+        return np.stack(planes, -1) / 255
+    if mode == "xor":
+        return (np.rint(b * 65535).astype(np.uint16) ^ np.rint(s * 65535).astype(np.uint16)) / np.float32(65535)
+    return MODES[mode][1](b, s)
+
+
+def _by_hand(target: np.ndarray, source: np.ndarray, mode: str, opacity: float, keep: bool) -> None:
+    d, s = target / np.float32(65535), source / np.float32(65535)
+    before = d[..., 3:].copy()
+    if keep:
+        d /= np.maximum(before, 1e-6)
+        d[..., 3] = 1
+    da, sa = d[..., 3:], s[..., 3:]
+    if mode == "add":
+        out = np.minimum(d + s, 1)
+    else:
+        if mode in _COVERED:
+            both = _COVERED[mode](d, s, da, sa)
+        else:
+            colors = [np.minimum((v / np.maximum(a, 1e-6))[..., 2::-1], 1) for v, a in ((d, da), (s, sa))]
+            both = np.zeros_like(d)
+            both[..., :3] = (sa * da * np.clip(_in_full(mode, *colors), 0, 1))[..., ::-1]
+        alpha = sa + da - sa * da
+        out = np.minimum(both + s * (1 - da) + d * (1 - sa), alpha)
+        out[..., 3:] = alpha
+    out = d + (out - d) * np.float32(opacity)
+    if keep:
+        out *= before
+        out[..., 3:] = before
+    there = source.any(-1)
+    target[there] = (np.clip(out[there], 0, 1) * np.float32(65535) + np.float32(0.5)).astype(np.uint16)
+
+
 def _by_parts(target: np.ndarray, source: np.ndarray, mix, opacity: float, bounded: bool = True) -> None:
     under, over = straight(target).astype(np.float32) / 255, straight(source).astype(np.float32) / 255
     cb, cs = under[..., :3], over[..., :3]
@@ -222,6 +328,9 @@ def _by_parts(target: np.ndarray, source: np.ndarray, mix, opacity: float, bound
     alpha = as_ + ab * (1 - as_)
     color = as_ * (1 - ab) * cs + as_ * ab * mixed + (1 - as_) * ab * cb
     out = np.concatenate([color / np.maximum(alpha, 1e-6), alpha], -1)
+    if target.dtype != np.uint8:
+        target[...] = premultiplied((out * 255).astype(np.float32))
+        return
     target[...] = premultiplied((out * 255 + 0.5).clip(0, 255).astype(np.uint8))
 
 
@@ -229,6 +338,13 @@ def blend(target: np.ndarray, source: np.ndarray, mode: str = "normal", opacity:
           keep_alpha: bool = False, spot: tuple = (0, 0), fill: float = 1.0) -> None:
     qt_mode = MODES.get(mode, MODES["normal"])[1]
     special = 0 < fill < 1 and mode in _FILLED
+    source = depth.like(source, target)
+    if target.dtype != np.uint8 and qt_mode is not OVER and (number := wide_mode(mode, fill)):
+        if fast.ON:
+            wide.blend(target, source, number[0], opacity * fill, keep_alpha)
+        else:
+            _by_hand(target, source, mode, opacity * fill, keep_alpha)
+        return
     if qt_mode is OVER and keep_alpha:
         draw(target, source, ATOP, opacity * fill)
         return
@@ -237,7 +353,9 @@ def blend(target: np.ndarray, source: np.ndarray, mode: str = "normal", opacity:
         solid = straight(target)
         solid[..., 3] = 255
         target[...] = premultiplied(solid)
-    if special:
+    if special and target.dtype != np.uint8:
+        _by_parts(target, source, _with_fill(mode, fill), opacity * fill, False)
+    elif special:
         _by_numbers(target, source, mode, opacity, fill)
     elif qt_mode == "dissolve":
         _dissolved(target, source, opacity * fill, spot)
@@ -247,5 +365,5 @@ def blend(target: np.ndarray, source: np.ndarray, mode: str = "normal", opacity:
         draw(target, source, qt_mode, opacity * fill)
     if keep_alpha:
         color = straight(target)
-        color[..., 3] = before
+        color[..., 3] = depth.worked(before)
         target[...] = premultiplied(color)

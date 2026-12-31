@@ -5,11 +5,12 @@ from dataclasses import dataclass
 
 import numpy as np
 
+from core.skin_maker import depth
 from core.skin_maker.blend import MODES, blend
 from core.skin_maker.effects import widened
 from core.skin_maker.filters import Param
 from core.skin_maker.gradients import position
-from core.skin_maker.tiles import TILE, premul_value
+from core.skin_maker.tiles import TILE, premul_value, solid_cell
 
 _KEPT = 512
 
@@ -128,6 +129,8 @@ def _numbers(color: str) -> tuple:
 
 def _tinted(color, alpha: np.ndarray) -> np.ndarray:
     r, g, b = color if isinstance(color, tuple) else _numbers(color)
+    if alpha.dtype != np.uint8:
+        return (alpha[..., None] * (np.float32([b, g, r, 255]) * np.float32(257 / 255)) + np.float32(0.5)).astype(np.uint16)
     weight = alpha.astype(np.uint32)
     out = np.empty((*alpha.shape, 4), np.uint8)
     for i, part in enumerate((b, g, r)):
@@ -137,26 +140,32 @@ def _tinted(color, alpha: np.ndarray) -> np.ndarray:
 
 
 def _covered(texels: np.ndarray, cover: np.ndarray) -> np.ndarray:
+    if cover.dtype != np.uint8:
+        return (depth.as_words(texels) * (cover[..., None] * np.float32(1 / 255)) + np.float32(0.5)).astype(np.uint16)
     return ((texels.astype(np.uint16) * cover[..., None] + 127) // 255).astype(np.uint8)
 
 
 def _spread(alpha: np.ndarray, by: float) -> np.ndarray:
-    return widened(np.minimum(alpha.astype(np.uint16) * 128, 255).astype(np.uint8), by) if by > 0 else alpha
+    if by <= 0:
+        return alpha
+    return widened(np.minimum(alpha.astype(np.uint16) * 128, 255).astype(np.uint8) if alpha.dtype == np.uint8 else np.minimum(alpha * 128, 255), by)
 
 
 def _ranged(cover: np.ndarray, s: dict) -> np.ndarray:
-    return np.minimum(cover * (100 / max(1, s["range"])), 255).astype(np.uint8)
+    return np.minimum(cover * (100 / max(1, s["range"])), 255).astype(cover.dtype)
 
 
 def _soft(alpha: np.ndarray, radius: float) -> np.ndarray:
     if radius <= 0.05:
         return alpha
+    if alpha.dtype != np.uint8:
+        return depth.blurred(alpha, radius)
     from PIL import Image, ImageFilter
     return np.asarray(Image.fromarray(np.ascontiguousarray(alpha), "L").filter(ImageFilter.GaussianBlur(radius)))
 
 
 def _shifted(alpha: np.ndarray, dx: float, dy: float, outside: int) -> np.ndarray:
-    out = np.full(alpha.shape, outside, np.uint8)
+    out = np.full(alpha.shape, outside, alpha.dtype)
     dx, dy = round(dx), round(dy)
     height, width = alpha.shape
     if abs(dx) < width and abs(dy) < height:
@@ -167,8 +176,8 @@ def _shifted(alpha: np.ndarray, dx: float, dy: float, outside: int) -> np.ndarra
 
 def _alpha_around(layer, key, level, channel, more: int, size: tuple) -> tuple:
     from core.skin_maker.compose import own_tile
-    side = TILE + 2 * more
-    out = np.zeros((side, side), np.uint8)
+    side, bits = TILE + 2 * more, layer.bits
+    out = np.zeros((side, side), np.uint8 if bits == 8 else np.float32)
     here, tiles = None, -(-more // TILE)
     last = ((size[0] - 1) >> level) // TILE, ((size[1] - 1) >> level) // TILE
     for dy in range(-tiles, tiles + 1):
@@ -177,13 +186,14 @@ def _alpha_around(layer, key, level, channel, more: int, size: tuple) -> tuple:
             if not (0 <= spot[0] <= last[0] and 0 <= spot[1] <= last[1]):
                 continue
             tile = own_tile(layer, spot, level, channel)
-            if not dx and not dy:
-                here = tile
             if tile is None:
                 continue
+            tile = depth.with_bits(tile, bits)
+            if not dx and not dy:
+                here = tile
             x, y = more + dx * TILE, more + dy * TILE
             x0, y0, x1, y1 = max(0, x), max(0, y), min(side, x + TILE), min(side, y + TILE)
-            out[y0:y1, x0:x1] = tile[y0 - y:y1 - y, x0 - x:x1 - x, 3]
+            out[y0:y1, x0:x1] = depth.worked(tile[y0 - y:y1 - y, x0 - x:x1 - x, 3])
     return here, out
 
 
@@ -215,6 +225,11 @@ def _gradient(layer, s: dict, key: tuple, level: int, more: float = 0) -> np.nda
     if s.get("stops") and s["stops"][0][1] == s["from"] and s["stops"][-1][1] == s["to"]:
         stops = s["stops"]
     parts = np.array([_numbers(color)[::-1] for _at, color in stops], np.float32)
+    if layer.bits > 8:
+        out = np.full((TILE, TILE, 4), 65535, np.uint16)
+        for i in range(3):
+            out[..., i] = np.interp(t, [at for at, _color in stops], parts[:, i]) * 257 + 0.5
+        return out
     out = np.full((TILE, TILE, 4), 255, np.uint8)
     for i in range(3):
         out[..., i] = np.interp(t, [at for at, _color in stops], parts[:, i]) + 0.5
@@ -231,7 +246,7 @@ def _bevel(alpha: np.ndarray, s: dict, scale: float) -> np.ndarray:
     lit = toward / np.sqrt(gx * gx + gy * gy + 1) - math.sin(up)
     lit = np.where(lit > 0, lit / max(0.05, 1 - math.sin(up)), lit / (1 + math.sin(up)))
     if s["soften"]:
-        lit = _soft((lit * 127 + 128).clip(0, 255).astype(np.uint8), s["soften"] * scale / 2).astype(np.float32) / 127 - 128 / 127
+        lit = _soft((lit * 127 + 128).clip(0, 255).astype(alpha.dtype), s["soften"] * scale / 2).astype(np.float32) / 127 - 128 / 127
     return lit
 
 
@@ -259,11 +274,12 @@ def _drawn(layer, clipped, key, level, channel) -> list:
     inner = alpha[middle]
     out = []
     solid = int(inner.min()) == 255
-    left = 255 - np.clip((inner.astype(np.int16) - 230) * 10, 0, 255).astype(np.uint16)
+    fine = alpha.dtype != np.uint8
+    left = 255 - (np.clip((inner - 230) * 10, 0, 255) if fine else np.clip((inner.astype(np.int16) - 230) * 10, 0, 255).astype(np.uint16))
 
     def under(cover: np.ndarray, s: dict, texels=None):
         if cover.any():
-            cover = (cover.astype(np.uint16) * left // 255).astype(np.uint8)
+            cover = cover * left / np.float32(255) if fine else (cover.astype(np.uint16) * left // 255).astype(np.uint8)
             out.append((_tinted(s["color"], cover) if texels is None else _covered(texels, cover), s["blend"], s["opacity"] / 100))
     stroke = settings(layer, "stroke") if "stroke" in names else None
     painted = None
@@ -306,13 +322,14 @@ def _drawn(layer, clipped, key, level, channel) -> list:
         inside(_gradient(layer, s, key, level), s["blend"], s["opacity"] / 100)
     if "color_overlay" in names:
         s = settings(layer, "color_overlay")
-        inside(np.full((TILE, TILE), premul_value((*_numbers(s["color"]), 255)), np.uint32).view(np.uint8).reshape(TILE, TILE, 4),
+        bits = layer.bits
+        inside(solid_cell(depth.color(premul_value((*_numbers(s["color"]), 255)), bits), 4, bits).array(),
                s["blend"], s["opacity"] / 100)
     if "satin" in names:
         s = settings(layer, "satin")
         turn, far = math.radians(s["angle"]), s["distance"] * scale
         dx, dy, soft = math.cos(turn) * far, -math.sin(turn) * far, _soft(alpha, s["size"] * scale / 2)
-        cover = np.abs(_shifted(soft, dx, dy, 0).astype(np.int16) - _shifted(soft, -dx, -dy, 0)).astype(np.uint8)[middle]
+        cover = np.abs(_shifted(soft, dx, dy, 0).astype(np.float32 if fine else np.int16) - _shifted(soft, -dx, -dy, 0)).astype(alpha.dtype)[middle]
         inside(_tinted(s["color"], 255 - cover if s["invert"] else cover), s["blend"], s["opacity"] / 100)
     if clipped and late:
         tile = with_clipped(tile, clipped, key, level, channel)
@@ -331,7 +348,7 @@ def _drawn(layer, clipped, key, level, channel) -> list:
         s = settings(layer, "bevel")
         lit = _bevel(alpha, s, scale)[middle]
         for color, part, mode, opacity in ((s["light"], lit, "screen", s["light_opacity"]), (s["dark"], -lit, "multiply", s["dark_opacity"])):
-            inside(_tinted(color, (np.clip(part, 0, 1) * 255).astype(np.uint8)), mode, opacity / 100)
+            inside(_tinted(color, (np.clip(part, 0, 1) * 255).astype(alpha.dtype)), mode, opacity / 100)
     if stroke is not None and stroke["position"] != "outside":
         wide = stroke["size"] * scale / (2 if stroke["position"] == "center" else 1)
         cover = 255 - widened(alpha, -wide)[middle]

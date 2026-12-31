@@ -10,6 +10,7 @@ from PySide6.QtGui import (QBrush, QColor, QCursor, QImage, QPainter, QPen, QPix
                            QTransform)
 from PySide6.QtWidgets import QApplication, QDockWidget, QWidget
 
+from core.skin_maker import depth, fast
 from core.skin_maker.layers import COLOR
 from core.skin_maker.tiles import TILE, image_of, painting
 from gui.skin_maker import pointers
@@ -20,6 +21,7 @@ from gui.skin_maker.tool_base import SpotTool
 from gui.skin_maker.uv_overlay import Template, paint_template
 
 _BUSY_S = 0.022
+_AT_ONCE = 48
 _LOW, _HIGH = 1 / 128, 64
 
 
@@ -39,9 +41,9 @@ def _only(texels: np.ndarray, parts: str) -> None:
 
 
 def _redden(texels: np.ndarray, value, color: tuple = (235, 30, 40), opacity: float = 0.5) -> None:
-    if value is not None and not isinstance(value, int):
-        value = value.reshape(value.shape[0], value.shape[1])
-    value = 0 if value is None else value
+    if value is not None and np.ndim(value):
+        value = depth.as_bytes(value).reshape(value.shape[0], value.shape[1])
+    value = 0 if value is None else value if np.ndim(value) else round(value)
     if isinstance(value, int):
         if value == 255:
             return
@@ -309,10 +311,14 @@ class Canvas(QWidget):
         started = perf_counter()
         channel = self.session.channel
         middle = self.to_picture(self.pointer or QPointF(self.width() / 2, self.height() / 2)) / size
-        for x, y in sorted(self._stale, key=lambda k: abs(k[0] + 0.5 - middle.x()) + abs(k[1] + 0.5 - middle.y())):
-            if perf_counter() - started > _BUSY_S:
-                return False
-            texels = document.tile((x, y), level, channel)
+        waiting = sorted(self._stale, key=lambda k: abs(k[0] + 0.5 - middle.x()) + abs(k[1] + 0.5 - middle.y()))
+        at_once, made = (_AT_ONCE if fast.ON else 1), []
+        for i, (x, y) in enumerate(waiting):
+            if not i % at_once:
+                if perf_counter() - started > _BUSY_S:
+                    return False
+                made = document.tiles(waiting[i:i + at_once], level, channel)
+            texels = made[i % at_once]
             part = self._view[(y - y0) * TILE:(y - y0 + 1) * TILE, (x - x0) * TILE:(x - x0 + 1) * TILE]
             part[...] = 0 if texels is None else texels
             if self.parts != "rgb" and channel == COLOR and self._show_mask_not():
@@ -336,30 +342,56 @@ class Canvas(QWidget):
             return
         document = self.document
         box = self.to_screen_rect(QRectF(document.rect))
+        under = not self.template_top and self.template_on and self.template is not None
+        if fast.ON and not under:
+            self._show_picture(ratio, box)
         with QPainter(self._base) as p:
             p.setClipRegion(self._base_dirty)
-            p.fillRect(self.rect(), self.backdrop)
-            p.setBrushOrigin(box.topLeft())
-            if self.session.channel == COLOR:
-                p.fillRect(box, self._checks)
-            else:
-                p.fillRect(box, QColor("#2b2b2b"))
-            if not self.template_top:
+            if not fast.ON or under:
+                p.fillRect(self.rect(), self.backdrop)
+                p.setBrushOrigin(box.topLeft())
+                if self.session.channel == COLOR:
+                    p.fillRect(box, self._checks)
+                else:
+                    p.fillRect(box, QColor("#2b2b2b"))
+                if under:
+                    self._paint_template(p, box)
+                size = TILE << self._level
+                area = QRectF(self._first[0] * size, self._first[1] * size, self._view.shape[1] << self._level,
+                              self._view.shape[0] << self._level)
+                p.save()
+                p.setClipRect(box, Qt.ClipOperation.IntersectClip)
+                p.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, self.scale * ratio < 2 and self.scale * ratio != 1)
+                p.drawImage(self.to_screen_rect(area), image_of(self._view))
+                p.restore()
+            if self.template_top and not fast.ON:
                 self._paint_template(p, box)
-            size = TILE << self._level
-            area = QRectF(self._first[0] * size, self._first[1] * size, self._view.shape[1] << self._level,
-                          self._view.shape[0] << self._level)
-            p.save()
-            p.setClipRect(box, Qt.ClipOperation.IntersectClip)
-            p.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, self.scale * ratio < 2 and self.scale * ratio != 1)
-            p.drawImage(self.to_screen_rect(area), image_of(self._view))
-            p.restore()
-            if self.template_top:
-                self._paint_template(p, box)
-            p.setPen(QPen(QColor(COLORS["border"]), 1))
-            p.setBrush(Qt.BrushStyle.NoBrush)
-            p.drawRect(box.adjusted(-0.5, -0.5, 0.5, 0.5))
+            if not fast.ON or under:
+                p.setPen(QPen(QColor(COLORS["border"]), 1))
+                p.setBrush(Qt.BrushStyle.NoBrush)
+                p.drawRect(box.adjusted(-0.5, -0.5, 0.5, 0.5))
         self._base_dirty = QRegion()
+
+    def _show_picture(self, ratio: float, box: QRectF) -> None:
+        base, document, level = self._base, self.document, self._level
+        screen = np.frombuffer(base.bits(), np.uint8).reshape(base.height(), base.bytesPerLine())
+        sharp, size = self.scale * ratio, 1 << level
+        left, top = self._first[0] * TILE, self._first[1] * TILE
+        view = self._view[:max(1, -(-document.height // size) - top), :max(1, -(-document.width // size) - left)]
+        ground = ((8 * ratio, 0xFFF4F4F4, 0xFFC9C9C9) if self.session.channel == COLOR else (0, 0xFF2B2B2B, 0xFF2B2B2B)) + (self.backdrop.rgb(),)
+        areas = [(max(0, math.floor(a.left() * ratio)), max(0, math.floor(a.top() * ratio)), min(base.width(), math.ceil((a.right() + 1) * ratio)),
+                  min(base.height(), math.ceil((a.bottom() + 1) * ratio)))
+                 for a in (list(self._base_dirty) if self._base_dirty.rectCount() <= 12 else [self._base_dirty.boundingRect()])]
+        for area in areas:
+            fast.show(screen, area, view, (self.origin.x() / size - left, self.origin.y() / size - top), 1 / (sharp * size),
+                      (box.left() * ratio, box.top() * ratio, box.right() * ratio, box.bottom() * ratio), sharp < 2 and sharp != 1, ground)
+        if self.template is not None and self.template_on:
+            self.template.show(screen, areas, self.rect(), box, ratio, self.template_color, self.template_opacity)
+        left, top, right, bottom = (math.ceil(v * ratio - 0.5) for v in (box.left(), box.top(), box.right(), box.bottom()))
+        pixels, line = screen[:, :base.width() * 4].view(np.uint32), max(1, round(ratio))
+        for x0, y0, x1, y1 in ((left - line, top - line, right + line, top), (left - line, bottom, right + line, bottom + line),
+                               (left - line, top, left, bottom), (right, top, right + line, bottom)):
+            pixels[max(y0, 0):max(y1, 0), max(x0, 0):max(x1, 0)] = QColor(COLORS["border"]).rgb()
 
     def _paint_template(self, p: QPainter, box: QRectF) -> None:
         if self.template is None or not self.template_on:
@@ -390,7 +422,7 @@ class Canvas(QWidget):
         if moving is not None:
             area = QRect(selection.bounds().x() >> level, selection.bounds().y() >> level,
                          (selection.bounds().width() >> level) + 2, (selection.bounds().height() >> level) + 2)
-            texels = selection.read(area, level)
+            texels = depth.as_bytes(selection.read(area, level))
             made = np.zeros((h, w), np.uint8)
             with painting(made) as p:
                 p.setTransform(QTransform.fromTranslate(area.x(), area.y()) * QTransform.fromScale(1 << level, 1 << level) * moving
@@ -401,7 +433,7 @@ class Canvas(QWidget):
         xs = np.floor(((np.arange(w) + 0.5) / ratio + box.left()) / self.scale + self.origin.x()).astype(int) >> level
         ys = np.floor(((np.arange(h) + 0.5) / ratio + box.top()) / self.scale + self.origin.y()).astype(int) >> level
         area = QRect(QPoint(int(xs[0]), int(ys[0])), QPoint(int(xs[-1]), int(ys[-1])))
-        mask = selection.read(area, level)
+        mask = depth.as_bytes(selection.read(area, level))
         mask = mask.reshape(mask.shape[0], mask.shape[1]) >= 128
         self._outline(mask[np.ix_(ys - area.top(), xs - area.left())], box)
 

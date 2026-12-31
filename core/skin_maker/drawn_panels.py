@@ -7,6 +7,7 @@ from typing import Callable, Optional
 import numpy as np
 from PySide6.QtCore import QRect
 
+from core.skin_maker import depth
 from core.skin_maker import selection as sel
 from core.skin_maker.islands import Panels, Spread, drawn_fill
 from core.skin_maker.tiles import TILE, Surface, keys_in, solid_cell
@@ -125,11 +126,11 @@ class DrawnPanels:
                 if cell is None:
                     continue
                 if cell.solid is not None:
-                    if cell.array()[0, 0, 3] > _SEEN:
+                    if depth.as_bytes(cell.array()[:1, :1])[0, 0, 3] > _SEEN:
                         drawn.put(key, solid_cell(255, 1))
                         all_, inner = all_ + (TILE - 4) ** 2, inner + (TILE - 4) ** 2
                     continue
-                seen = cell.array()[..., 3] > _SEEN
+                seen = depth.as_bytes(cell.array())[..., 3] > _SEEN
                 drawn.put(key, seen.view(np.uint8) * np.uint8(255))
                 middle = seen[2:-2, 2:-2]
                 all_ += int(np.count_nonzero(middle))

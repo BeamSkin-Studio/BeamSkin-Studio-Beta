@@ -1503,7 +1503,7 @@ _BLOCKS = """
 struct Picture {
     src: u32, src_pitch: u32, src_w: u32, src_h: u32,
     dst: u32, dst_pitch: u32, dst_w: u32, dst_h: u32,
-    grey: u32,                 // 1: the file has one channel
+    grey: u32,                 // 1: the file has one channel, 2: its transparency is not read
 };
 @group(0) @binding(0) var<storage, read_write> texels: array<u32>;
 @group(0) @binding(2) var<uniform> level: Picture;
@@ -1518,7 +1518,8 @@ fn word(c: vec4<u32>) -> u32 {
 }
 fn opened(at: vec2<u32>) -> vec4<u32> {
     let c = vec4<u32>(textureLoad(blocks, at, 0) * 255.0 + 0.5);
-    if (level.grey != 0u) { return vec4<u32>(c.rrr, 255u); }
+    if (level.grey == 1u) { return vec4<u32>(c.rrr, 255u); }
+    if (level.grey == 2u) { return vec4<u32>(c.rgb, 255u); }
     return c;
 }
 // the bottom row comes first in the preview's textures

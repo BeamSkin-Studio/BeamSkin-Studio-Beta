@@ -4,6 +4,7 @@ import os
 import threading
 import weakref
 from concurrent.futures import Future, ThreadPoolExecutor
+from functools import partial
 from typing import Callable
 
 from PySide6.QtCore import QObject, QRunnable, QThreadPool, Signal
@@ -83,8 +84,12 @@ def _prepare_material_chains(material, cap) -> None:
                 mip_cache.put(image)
 
 
-def drawn_image(path, full, load_image, cap, red=False):
-    from core.model_preview.block_texture import open_blocks, open_values
+def drawn_image(path, full, load_image, cap, red=False, opaque=False):
+    from core.model_preview.block_texture import LoneBlocks, open_blocks, open_values
+
+    takes_data = getattr(load_image, "takes_data", False)
+    if opaque and takes_data:
+        load_image = partial(load_image, opaque=True)
 
     def read():
         with open(path, "rb") as f:
@@ -92,7 +97,7 @@ def drawn_image(path, full, load_image, cap, red=False):
 
     dds = path.lower().endswith(".dds")
     if (not cap or not dds and not (red and path.lower().endswith(".png"))
-            or not getattr(load_image, "takes_data", False)):
+            or not takes_data):
         return load_image(path, full)
     try:
         data = read()
@@ -102,9 +107,25 @@ def drawn_image(path, full, load_image, cap, red=False):
     def decode():
         return _fit(load_image(path, full), cap)
     image = open_blocks(data, cap, read, decode, cap) if dds else open_values(data, cap, read, decode)
+    if opaque and isinstance(image, LoneBlocks):
+        image.opaque = True
     if image is None:
         image = load_image(path, full, data)
     return image if image is not None else load_image(path, full)
+
+
+def _on_white(image):
+    from PySide6.QtGui import QImage
+    from core.base_map import on_white
+    from core.model_preview.mip_cache import as_rgba
+    import numpy as np
+    if not isinstance(image, QImage):
+        return image
+    rgba = image if image.format() == QImage.Format_RGBA8888 else as_rgba(image)
+    width, height = rgba.width(), rgba.height()
+    white = on_white(np.frombuffer(rgba.constBits(), np.uint8).reshape(height, rgba.bytesPerLine())[:, :width * 4]
+                     .reshape(height, width, 4))
+    return image if white is None else QImage(white, width, height, width * 4, QImage.Format_RGBA8888)
 
 
 class UserPictures:
@@ -114,9 +135,9 @@ class UserPictures:
         self._open = weakref.WeakValueDictionary()
         self._coming: dict = {}
 
-    def get(self, path, full, cap, red=False):
-        stamp = _stamp(path)
-        key = (stamp or path, full, cap, red and path.lower().endswith(".png"))
+    def get(self, path, full, cap, red=False, base=False):
+        stamp, png = _stamp(path), path.lower().endswith(".png")
+        key = (stamp or path, full, cap, red and png, base and png)
         with self._lock:
             image, coming = self._open.get(key), self._coming.get(key)
             first = image is None and coming is None
@@ -127,10 +148,12 @@ class UserPictures:
         if not first:
             return coming.result()
         try:
-            image = drawn_image(path, full, self._load_image, cap, red)
+            image = drawn_image(path, full, self._load_image, cap, red, opaque=path.lower().endswith(".dds"))
             if image is None or image.isNull():
                 image = None
             else:
+                if base and png:
+                    image = _on_white(image)
                 from core.model_preview import mip_cache
                 mip_cache.put(image)
             coming.set_result(image)
@@ -146,7 +169,7 @@ class UserPictures:
 
 
 def _skin_image(path, full, pictures, cap):
-    image = pictures.get(path, full, cap)
+    image = pictures.get(path, full, cap, base=True)
     if getattr(image, "channels", 4) < 4:
         from core.model_preview import mip_cache
         image = image.picture()

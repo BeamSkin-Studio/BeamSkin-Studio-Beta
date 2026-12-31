@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from time import perf_counter
+from typing import Optional
 
 from PySide6.QtCore import QEvent, QPoint, QRect, QSize, Qt, Signal
 from PySide6.QtGui import QColor, QFont, QFontMetrics, QGuiApplication, QIcon, QPainter
@@ -102,10 +103,14 @@ class Documents(QTabBar):
         self._button(index)
         return index
 
-    def name(self, index: int, name: str, unsaved: bool) -> None:
-        self.setTabData(index, unsaved)
-        self.setTabText(index, ("• " if unsaved else "") + name)
-        self.setTabToolTip(index, name)
+    def name(self, index: int, name: str, unsaved: bool, text: Optional[str] = None) -> None:
+        text = ("• " if unsaved else "") + name if text is None else text
+        if self.tabData(index) != unsaved:
+            self.setTabData(index, unsaved)
+        if self.tabText(index) != text:
+            self.setTabText(index, text)
+        if self.tabToolTip(index) != name:
+            self.setTabToolTip(index, name)
 
     def _button(self, index: int) -> None:
         button = None

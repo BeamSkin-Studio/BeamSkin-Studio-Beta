@@ -13,6 +13,7 @@ from PySide6.QtCore import QPointF, QRect, Qt
 from PySide6.QtGui import QColor, QImage, QPainter, QPainterPath
 
 from core.skin_maker import gradients, styles
+from core.skin_maker import depth as deep
 from core.skin_maker.blend import MODES
 from core.skin_maker.foreign import INFO, info_from
 from core.skin_maker.layers import AdjustLayer, GroupLayer, Layer, MaskLayer, PixelLayer
@@ -252,7 +253,7 @@ def _filled(path: QPainterPath, width: int, height: int) -> np.ndarray:
     return np.frombuffer(image.constBits(), np.uint8).reshape(height, image.bytesPerLine())[:, :width].copy()
 
 
-def _gradient_fill(data, width: int, height: int, box=None) -> Surface:
+def _gradient_fill(data, width: int, height: int, box=None, bits: int = 8) -> Surface:
     r = _Reader(data)
     r.take(4)
     d = _descriptor(r)
@@ -273,9 +274,9 @@ def _gradient_fill(data, width: int, height: int, box=None) -> Surface:
     middle = QPointF(left + across * (0.5 + off.get("Hrzn", 0) / 100), top + down * (0.5 + off.get("Vrtc", 0) / 100))
     end = middle + QPointF(c * half, s * half)
     start = middle - QPointF(c * half, s * half) if form == "linear" else middle
-    surface, table = Surface(width, height), gradients.table(stops)
+    surface, table = Surface(width, height, 4, bits), gradients.table(stops)
     for key in keys_in(QRect(0, 0, width, height)):
-        surface.put(key, gradients.drawn(form, start, end, table, key, 0, grain=bool(d.get("Dthr"))))
+        surface.put(key, gradients.drawn(form, start, end, table, key, 0, grain=bool(d.get("Dthr")), bits=bits))
     return surface
 
 
@@ -427,24 +428,22 @@ def _plane(kind: int, data, width: int, height: int, depth: int, big: bool, coun
         return np.cumsum(out, 1, dtype=np.uint8) if kind == 3 else out
     if size == 2:
         out = np.frombuffer(raw, ">u2", width * height).reshape(height, width).astype(np.uint16)
-        if kind == 3:
-            out = np.cumsum(out, 1, dtype=np.uint16)
-        return ((out.astype(np.uint32) * 255 + 32767) // 65535).astype(np.uint8)
+        return np.cumsum(out, 1, dtype=np.uint16) if kind == 3 else out
     raise Damaged(f"{depth} bits")
 
 
-def _rgba(planes: dict, mode: int, shape: tuple, palette=None) -> np.ndarray:
-    out = np.empty((*shape, 4), np.uint8)
-    blank = np.zeros(shape, np.uint8)
-    out[..., 3] = planes.get(-1, 255)
+def _rgba(planes: dict, mode: int, shape: tuple, palette=None, bits: int = 8) -> np.ndarray:
+    out = np.empty((*shape, 4), deep.kind(bits))
+    blank, full = np.zeros(shape, out.dtype), 255 if bits == 8 else 65535
+    out[..., 3] = planes.get(-1, full)
     if mode == _GREY:
         out[..., :3] = planes.get(0, blank)[..., None]
     elif mode == _INDEXED:
         out[..., :3] = palette[planes.get(0, blank)]
     elif mode == _CMYK:
-        black = planes.get(3, blank + 255).astype(np.uint16)
+        black = planes.get(3, blank + out.dtype.type(full)).astype(np.uint16 if bits == 8 else np.uint32)
         for i in range(3):
-            out[..., i] = (planes.get(i, blank + 255) * black + 127) // 255
+            out[..., i] = (planes.get(i, blank + out.dtype.type(full)) * black + full // 2) // full
     else:
         for i in range(3):
             out[..., i] = planes.get(i, blank)
@@ -467,6 +466,7 @@ class PsdFile:
         self.left_out, self.layers, self._clear = 0, [], False
         self.more, self.paths, self.guides, self.flattened, self.info = [], [], [], set(), {}
         self._names, self._looks = [], []
+        self.bits = 16 if self.depth == 16 else 8
         if max(self.width, self.height) > MAX_SIDE:
             return
         colors = r.part(r.one("I"))
@@ -633,7 +633,7 @@ class PsdFile:
             from core.skin_maker.filters import FILTERS
             return AdjustLayer(one.name, adjust[0], {**FILTERS[adjust[0]].defaults(), **adjust[1]}, self.width, self.height)
         top, left, bottom, right = one.box
-        surface = Surface(self.width, self.height)
+        surface = Surface(self.width, self.height, 4, self.bits)
         shape = any(key in one.extras for key in (b"SoCo", b"GdFl", b"PtFl", b"vscg"))
         if shape and bottom > top and right > left:
             one.path = None
@@ -646,7 +646,7 @@ class PsdFile:
         elif b"GdFl" in one.extras:
             try:
                 box = None if one.path is None else one.path.boundingRect()
-                surface = _gradient_fill(one.extras[b"GdFl"], self.width, self.height, box)
+                surface = _gradient_fill(one.extras[b"GdFl"], self.width, self.height, box, self.bits)
             except (Damaged, KeyError, TypeError, ValueError, AttributeError) as e:
                 print(f"[WARNING] skin_maker: gradient of {one.name!a} not read: {type(e).__name__}: {e}")
                 return None
@@ -659,7 +659,7 @@ class PsdFile:
         for number, data in one.texels.items():
             if number >= -1 and len(data) > 2:
                 planes[number] = _plane(_Reader(data).one("H"), data[2:], shape[1], shape[0], self.depth, self.big)
-        return _rgba(planes, self.mode, shape)
+        return _rgba(planes, self.mode, shape, bits=self.bits)
 
     def _props(self, layer: Layer, one: _Record) -> None:
         layer.visible = not one.flags & 2
@@ -679,30 +679,42 @@ class PsdFile:
                 print(f"[WARNING] skin_maker: styles of {layer.name!a} not read: {type(e).__name__}: {e}")
         if one.mask is not None and -2 in one.texels:
             top, left, bottom, right, outside, flags = one.mask
-            surface = Surface(self.width, self.height)
+            surface = Surface(self.width, self.height, 4, self.bits)
             data, outside, plane = one.texels[-2], 255 if outside else 0, None
             if bottom > top and right > left and len(data) > 2:
                 plane = _plane(_Reader(data).one("H"), data[2:], right - left, bottom - top, self.depth, self.big)
-                if one.feather:
+                if one.feather and self.bits > 8:
+                    whole = np.full((self.height, self.width), outside, np.float32)
+                    x0, y0, x1, y1 = max(left, 0), max(top, 0), min(right, self.width), min(bottom, self.height)
+                    if x1 > x0 and y1 > y0:
+                        whole[y0:y1, x0:x1] = deep.fine(plane)[y0 - top:y1 - top, x0 - left:x1 - left]
+                    left, top, plane = 0, 0, deep.as_words(deep.blurred(whole, one.feather))
+                elif one.feather:
                     from PIL import Image, ImageFilter
                     whole = Image.new("L", (self.width, self.height), outside)
                     whole.paste(Image.fromarray(plane), (left, top))
                     left, top, plane = 0, 0, np.asarray(whole.filter(ImageFilter.GaussianBlur(one.feather)))
             if one.density < 1:
                 table = (255.5 - (255 - np.arange(256)) * one.density).astype(np.uint8)
-                outside, plane = int(table[outside]), None if plane is None else table[plane]
+                outside = int(table[outside])
+                if plane is not None:
+                    plane = table[plane] if self.bits == 8 else deep.as_words(255 - (255 - deep.fine(plane)) * np.float32(one.density))
             if plane is not None:
-                surface.write(np.dstack([plane, plane, plane, np.full_like(plane, 255)]), left, top)
+                surface.write(np.dstack([plane, plane, plane, np.full_like(plane, 255 if self.bits == 8 else 65535)]), left, top)
             layer.mask = MaskLayer(surface, outside, layer)
             layer.mask_on = not flags & 2
         if one.path is not None:
             cover = _filled(one.path, self.width, self.height)
             if layer.mask is not None and layer.mask_on:
                 old = layer.mask.surface.read(self.rect)
-                old = np.where(old[..., 3] > 0, old[..., 0], layer.mask.outside)
-                cover = ((cover.astype(np.uint16) * old + 127) // 255).astype(np.uint8)
-            surface = Surface(self.width, self.height)
-            surface.write(np.dstack([cover, cover, cover, np.full_like(cover, 255)]))
+                if self.bits > 8:
+                    old = np.where(old[..., 3] > 0, deep.fine(old[..., 0]), np.float32(layer.mask.outside))
+                    cover = deep.as_words(cover * old * np.float32(1 / 255))
+                else:
+                    old = np.where(old[..., 3] > 0, old[..., 0], layer.mask.outside)
+                    cover = ((cover.astype(np.uint16) * old + 127) // 255).astype(np.uint8)
+            surface = Surface(self.width, self.height, 4, self.bits)
+            surface.write(np.dstack([cover, cover, cover, np.full_like(cover, 255 if cover.dtype == np.uint8 else 65535)]))
             layer.mask, layer.mask_on = MaskLayer(surface, 0, layer), True
 
     def _whole(self, r: _Reader, seen: bool = True) -> Optional[PixelLayer]:
@@ -727,7 +739,7 @@ class PsdFile:
                 continue
             from core.skin_maker.foreign import ExtraChannel
             number = i - wanted - self._clear
-            surface = Surface(self.width, self.height, 1)
+            surface = Surface(self.width, self.height, 1, self.bits)
             surface.write(_plane(kind, data, self.width, self.height, self.depth, self.big, True))
             names = self._names[-(self.channels - wanted - self._clear):]
             color, opacity = self._looks[number] if number < len(self._looks) else ("#ff0000", 0.5)
@@ -735,9 +747,9 @@ class PsdFile:
                                           tuple(int(color[n:n + 2], 16) for n in (1, 3, 5)), opacity))
         if not seen:
             return None
-        texels = _rgba(planes, self.mode, shape, self.palette)
-        surface = Surface(self.width, self.height)
-        missing = 255 - texels[..., 3:]
+        texels = _rgba(planes, self.mode, shape, self.palette, self.bits)
+        surface = Surface(self.width, self.height, 4, self.bits)
+        missing = (255 if self.bits == 8 else 65535) - texels[..., 3:]
         texels = np.dstack([np.maximum(texels[..., 2::-1], missing) - missing, texels[..., 3]])
         surface.write(texels)
         return PixelLayer("Background", surface)

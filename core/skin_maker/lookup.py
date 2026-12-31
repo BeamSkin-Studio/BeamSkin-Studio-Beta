@@ -8,7 +8,7 @@ from typing import Optional
 
 import numpy as np
 
-from core.skin_maker import presets
+from core.skin_maker import depth, presets
 from core.skin_maker.filters import FILTERS, Filter, Param
 
 SIDE = 25
@@ -101,7 +101,7 @@ def _lookup(texels, v):
     made = applied(table, rgb)
     made = rgb + (made - rgb) * (v["amount"] / 100)
     out = texels.copy()
-    out[..., :3] = np.clip(made * 255 + 0.5, 0, 255)
+    out[..., :3] = np.clip(made * 255 + depth.half(out), 0, 255)
     return out
 
 

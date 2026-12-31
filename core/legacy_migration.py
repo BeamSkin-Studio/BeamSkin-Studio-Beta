@@ -7,7 +7,7 @@ import shutil
 from dataclasses import dataclass, field
 from typing import List
 
-from core.settings import get_install_dir, get_bundle_path
+from core.settings import get_install_dir, get_bundle_path, remove_shipped_copies
 
 _MIGRATED_MARKER = ".beamskin_migrated"
 
@@ -285,6 +285,7 @@ def migrate_all_legacy_data(legacy_data_dir: str, dest_data_dir: str) -> bool:
           f"{legacy_previews!r} -> {dest_previews!r}")
     if not _copy_tree_merge(legacy_previews, dest_previews):
         ok = False
+    remove_shipped_copies(dest_data_dir)
 
     print(f"[DEBUG] migrate_all_legacy_data: returning ok={ok}")
     return ok

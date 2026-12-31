@@ -5,7 +5,7 @@ import os
 import numpy as np
 from PySide6.QtCore import QRect, QRectF
 
-from core.skin_maker import brush_tips, presets
+from core.skin_maker import brush_tips, depth, presets
 from core.skin_maker.layers import GroupLayer
 from core.skin_maker.tiles import straight
 from gui.skin_maker import dialogs
@@ -97,14 +97,14 @@ class ViewCommands:
             texels = document.read(small, level)
         else:
             source = layer.to_surface() if layer.kind == "vector" else layer.surface
-            texels = source.read(small, level)
+            texels = depth.as_bytes(source.read(small, level))
         alpha = texels[..., 3].astype(np.float32)
         light = straight(texels)[..., :3].astype(np.float32) @ np.float32([0.3, 0.59, 0.11])
         coverage = alpha * (1 - light / 255)
         if coverage.max(initial=0) < 13:
             coverage = alpha
         if document.selection is not None:
-            coverage = coverage * (document.selection.read(small, level).reshape(coverage.shape) / np.float32(255))
+            coverage = coverage * (depth.as_bytes(document.selection.read(small, level)).reshape(coverage.shape) / np.float32(255))
         if coverage.max(initial=0) < 1:
             self.session.message.emit(L("There is nothing here to make a brush shape from."), "info")
             return

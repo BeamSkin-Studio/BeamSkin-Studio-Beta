@@ -11,6 +11,7 @@ from typing import Callable, Optional
 import numpy as np
 from PySide6.QtCore import QRect
 
+from core.skin_maker import depth
 from core.skin_maker.islands import Panels
 from core.skin_maker.tiles import MAX_SIDE, TILE, Surface, premultiplied
 
@@ -377,7 +378,7 @@ def shows(picture: Surface, lines: tuple) -> bool:
     spots = np.concatenate([edges[longest, :2] * (1 - t) + edges[longest, 2:] * t for t in (0.3, 0.5, 0.7)])
     level = max(0, math.ceil(math.log2(max(picture.width, picture.height) / 4096)))
     width, height = picture.size_at(level)
-    alpha = picture.read(QRect(0, 0, width, height), level)[..., 3]
+    alpha = depth.as_bytes(picture.read(QRect(0, 0, width, height), level))[..., 3]
     x, y = (spots[:, 0] * width).astype(int).clip(1, width - 2), (spots[:, 1] * height).astype(int).clip(1, height - 2)
     near = np.max([alpha[y + dy, x + dx] for dy in (-1, 0, 1) for dx in (-1, 0, 1)], 0)
     return bool((near > 100).mean() > 0.75)

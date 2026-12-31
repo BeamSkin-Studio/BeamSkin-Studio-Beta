@@ -8,6 +8,7 @@ import math
 import os
 import re
 import xml.etree.ElementTree as ET
+from collections import Counter
 
 _NS = "http://www.collada.org/2005/11/COLLADASchema"
 _PRIMITIVES = ("triangles", "polylist", "polygons")
@@ -92,8 +93,9 @@ def find_glass_parts(vfs, carid: str, meshes: set[str], prefixes=None) -> dict[s
     return found
 
 
-_CONTROLLER_NAME = "bssWindows"
-_WINDOW_CONTROLLER = """-- Written by BeamSkin Studio: hides window artwork whose window is not on this car.
+_CONTROLLER_NAME = "bssWindowPanes"
+_WINDOW_CONTROLLER = """-- Written by BeamSkin Studio: hides window artwork whose window is not on this vehicle, and the
+-- windows that have artwork in their place.
 local M = {}
 M.type = "auxiliary"
 
@@ -104,20 +106,42 @@ local function hide()
   if command then obj:queueGameEngineLua(command) end
 end
 
+local function place(window, f)
+  local p, r = type(f.pos) == "table" and f.pos or {}, type(f.rot) == "table" and f.rot or {}
+  local function n(value) return math.floor((tonumber(value) or 0) * 1000 + 0.5) end
+  return string.format("%s|%d|%d|%d|%d|%d|%d", window:lower(), n(p.x), n(p.y), n(p.z), n(r.x), n(r.y), n(r.z))
+end
+
 local function init()
-  local present, panes, calls = {}, {}, {}
+  local windows, panes, calls = {}, {}, {}
   for _, f in pairs(v.data.flexbodies or {}) do
     if type(f.mesh) == "string" then
+      local name = f.originalMesh or f.mesh
       if type(f.bssCovers) == "string" and f.bssCovers ~= "" then
-        panes[f.mesh] = f.bssCovers:lower()
+        local at = place(f.bssCovers, f)
+        local same = panes[name .. "|" .. at] or {at = at}
+        panes[name .. "|" .. at] = same
+        table.insert(same, f)
       else
-        present[(f.originalMesh or f.mesh):lower()] = true
+        local at = place(name, f)
+        windows[at] = windows[at] or {parts = {}, meshes = {}}
+        windows[at].parts[f.partOrigin or ""] = true
+        table.insert(windows[at].meshes, f.mesh)
       end
     end
   end
-  for mesh, window in pairs(panes) do
-    if not present[window] then
-      table.insert(calls, string.format("o:setMeshAlpha(0,%q,false)", mesh))
+  local function off(mesh) table.insert(calls, string.format("o:setMeshAlpha(0,%q,false)", mesh)) end
+  for _, same in pairs(panes) do
+    local window = windows[same.at]
+    local shown = window and same[1]
+    for _, f in ipairs(same) do
+      if window and window.parts[f.bssPart] then shown = f break end
+    end
+    for _, f in ipairs(same) do
+      if f ~= shown then off(f.mesh) end
+    end
+    if shown and shown.bssWhole then
+      for _, mesh in ipairs(window.meshes) do off(mesh) end
     end
   end
   command = #calls > 0 and string.format("local o=getObjectByID(%d) if o then %s end", obj:getId(), table.concat(calls, " ")) or nil
@@ -142,30 +166,27 @@ return M
 """
 
 
-def _additive_flexbodies(rows: list, panes: dict[str, tuple]) -> list:
+def _pane_rows(part_name: str, part: dict, places: list[dict], panes: dict[str, tuple],
+               whole: set[str]) -> list:
+    from core.model_preview.jbeam_reader import _row_options, _section_rows
+    from core.window_places import careful
+
     result = []
-    pending = []
-    sticky_base = None
-    for row in rows:
-        if isinstance(row, dict):
-            sticky_base = row.get("deformMaterialBase", sticky_base)
-            pending.append(row)
-        elif isinstance(row, list) and row and row[0] == "mesh":
-            result.append(row)
-        elif _row_mesh(row) in panes:
-            result.extend(pending)
-            pending = []
-            for pane in (name for name in panes[_row_mesh(row)] if name):
-                new_row = copy.deepcopy(row)
-                new_row[0] = pane
-                for extra in new_row[2:]:
-                    if isinstance(extra, dict) and "deformMaterialBase" in extra:
-                        extra["deformMaterialBase"] = pane
-                if sticky_base is not None:
-                    result.append({"deformMaterialBase": pane})
-                result.append({"bssCovers": row[0]})
-                result.append(new_row)
-    result.append({"bssCovers": ""})
+    for from_slots in places or [{}]:
+        for row in _section_rows(part["flexbodies"])[1:]:
+            options = {
+                key: careful(value) for key, value in {**from_slots, **_row_options(row)}.items()
+                if value != "" and key != "materialOverride"
+            }
+            for pane in panes.get(_row_mesh(row), ()):
+                own = {**options, "bssCovers": row[0], "bssPart": part_name}
+                if pane in whole:
+                    own["bssWhole"] = True
+                if "deformMaterialBase" in own:
+                    own["deformMaterialBase"] = pane
+                new = [pane, row[1] if len(row) > 1 else [], [], own]
+                if new not in result:
+                    result.append(new)
     return result
 
 
@@ -356,7 +377,7 @@ def _inward_copy(geometry, distance: float, symbols: set) -> bool:
     return True
 
 
-def _outward_copy(geometry, distance: float, symbols: set) -> bool:
+def _outward_copy(geometry, distance: float, symbols: set, whole: bool = False) -> bool:
     mesh = _direct(geometry, "mesh")[0]
     sources = {s.get("id"): s for s in _direct(mesh, "source")}
 
@@ -369,7 +390,7 @@ def _outward_copy(geometry, distance: float, symbols: set) -> bool:
             continue
         if primitive.get("material") in symbols:
             kept.append(primitive)
-        else:
+        elif not whole:
             mesh.remove(primitive)
     if not kept:
         return False
@@ -423,7 +444,8 @@ def _chain_scale(chain) -> float:
 
 
 def write_pane_dae(
-    dae: _Dae, target: dict, name: str, path: str, inside_name: str | None = None
+    dae: _Dae, target: dict, name: str, path: str, inside_name: str | None = None,
+    whole: bool = False,
 ) -> bool:
     ns = dae.root.tag[: -len("COLLADA")]
     node = dae.nodes[target["node_index"]]
@@ -468,19 +490,27 @@ def write_pane_dae(
             b.get("symbol") for b in _deep(instance, "instance_material")
             if (b.get("target") or "").lstrip("#") == target["material_id"]
         }
-        if not symbols:
+        if not symbols and not whole:
             continue
         geometry = copy.deepcopy(dae.geometries[instance.get("url").lstrip("#")])
         geometry.set("id", f"{name}-mesh{count}")
-        if not _outward_copy(geometry, lift, symbols):
+        is_glass = bool(symbols) and _outward_copy(geometry, lift, symbols, whole)
+        if not is_glass and not whole:
             continue
         library.append(geometry)
         new_instance = add(parent, "instance_geometry", url=f"#{name}-mesh{count}")
         common = add(add(new_instance, "bind_material"), "technique_common")
-        material(f"{name}-material", name)
-        for symbol in sorted(symbols):
-            add(common, "instance_material", symbol=symbol, target=f"#{name}-material")
-        outside_made = True
+        if is_glass:
+            material(f"{name}-material", name)
+            for symbol in sorted(symbols):
+                add(common, "instance_material", symbol=symbol, target=f"#{name}-material")
+        used = {p.get("material") for p in _direct(geometry, "mesh")[0] if _local(p.tag) in _PRIMITIVES}
+        for other in _deep(instance, "instance_material") if whole else ():
+            if other.get("symbol") in used - symbols:
+                original_id = (other.get("target") or "").lstrip("#")
+                material(original_id, dae.materials.get(original_id) or original_id)
+                add(common, "instance_material", symbol=other.get("symbol"), target=f"#{original_id}")
+        outside_made |= is_glass
     if not outside_made:
         raise ValueError(f"Window '{target['node_name']}' has no glass surface to copy.")
 
@@ -521,24 +551,100 @@ def write_pane_dae(
     return inside_made
 
 
+class WindowArtwork:
+
+    def __init__(self, carid: str, mod_name: str, folder: str):
+        self.carid, self.mod_name, self.folder = carid, mod_name, folder
+        self.panes: dict[str, dict] = {}
+        self.rows: list = []
+
+    def materials_for(self, skin: str) -> dict[str, dict]:
+        result = {}
+        for pane in self.panes.values():
+            own = self._own(pane["material"], skin)
+            result[pane["material"]] = {own: pane["definition"], **{
+                f"{own}.{look}": definition for look, definition in pane["looks"].items()}}
+            if pane.get("inside_material"):
+                result[pane["inside_material"]] = {
+                    self._own(pane["inside_material"], skin): pane["inside_definition"]}
+        return result
+
+    @staticmethod
+    def _own(material: str, skin: str) -> str:
+        return f"{material}_{_digest(skin)}"
+
+    def part_for(self, keys, skin: str) -> str:
+        keys = sorted(keys)
+        name = f"bss_window_{_digest(self.mod_name, self.carid, skin, *keys)}"
+        wanted = {self.panes[key].get(kind) for key in keys for kind in ("material", "inside_material")}
+        rows = []
+        for mesh, groups, stiff, options in (row for row in self.rows if row[0] in wanted):
+            own = self._own(mesh, skin)
+            options = {**options, "materialOverride": [[mesh, own]]}
+            if "deformMaterialBase" in options:
+                options["deformMaterialBase"] = own
+            rows.append([mesh, groups, stiff, options])
+        part = {
+            "information": {"name": ARTWORK_LABEL, "authors": "BeamSkin Studio", "value": 0},
+            "slotType": name,
+            "flexbodies": [["mesh", "[group]:", "nonFlexMaterials"], *rows],
+        }
+        with open(os.path.join(self.folder, f"{name}.jbeam"), "w", encoding="utf-8") as handle:
+            json.dump({name: part}, handle, indent=2, ensure_ascii=False)
+        return name
+
+
+ARTWORK_LABEL = "Window Artwork (BeamSkin)"
+
+
+def _looks(vfs, carid: str, materials: set[str]) -> dict[str, dict]:
+    from core.model_preview.skin_template import parse_json_lenient
+
+    names = {name.casefold(): name for name in materials}
+    entry = re.compile(r"(.+?)\.(skin_\w+\..+)", re.S)
+    found: dict[str, dict] = {name: {} for name in materials}
+    for prefix in (f"vehicles/{carid}/", "vehicles/common/"):
+        for path in vfs.files(prefix, "materials.json"):
+            text = vfs.read(path).decode("utf-8-sig", errors="replace")
+            if ".skin_" not in text or not any(name in text.casefold() for name in names):
+                continue
+            try:
+                data = parse_json_lenient(text)
+            except ValueError as exc:
+                print(f"[WARNING] _looks: {path!r}: {exc}")
+                continue
+            for name, definition in data.items() if isinstance(data, dict) else ():
+                match = entry.fullmatch(str(name))
+                if match and match[1].casefold() in names and isinstance(definition, dict) \
+                        and definition.get("Stages"):
+                    found[names[match[1].casefold()]].setdefault(match[2], definition)
+    return found
+
+
 def create_window_parts(
     carid: str, targets: dict[str, dict], mod_name: str, output_root: str,
     inside_keys: set[str] | None = None,
-) -> dict[str, dict]:
+) -> WindowArtwork:
     inside_keys = inside_keys or set()
     from core.file_ops import _create_vehicle_vfs, _load_glass_materials
+    from core.window_places import part_places
 
     windows, others = _load_glass_materials(carid)
     sources = {**others, **windows}
     folder = os.path.join(output_root, "vehicles", carid)
     os.makedirs(folder, exist_ok=True)
-    panes: dict[str, dict] = {}
+    artwork = WindowArtwork(carid, mod_name, folder)
     vfs = _create_vehicle_vfs(carid)
     try:
         meshes = {target["node_name"] for target in targets.values()}
         glass_parts = find_glass_parts(vfs, carid, meshes)
         in_parts = set().union(*(present for _, present in glass_parts.values()))
+        places = part_places(vfs, carid, glass_parts)
+        looks = _looks(vfs, carid, {target["source_material"] for target in targets.values()})
+        in_mesh = Counter((target["dae_path"], target["node_index"]) for target in targets.values())
         opened: dict = {}
+        by_mesh: dict[str, list[str]] = {}
+        whole_panes: set[str] = set()
         for key, target in sorted(targets.items()):
             mesh = target["node_name"]
             if mesh.casefold() not in in_parts:
@@ -546,7 +652,8 @@ def create_window_parts(
                     f"Window '{mesh}' is not part of a selectable glass part of "
                     f"'{carid}', so artwork cannot be limited to it."
                 )
-            source = sources.get(target["source_material"])
+            swapped = target["swapped"][0] if len(target["swapped"]) == 1 else ""
+            source = sources.get(swapped) or sources.get(target["source_material"])
             if not isinstance(source, dict):
                 raise FileNotFoundError(
                     f"Source glass material '{target['source_material']}' is no longer available."
@@ -554,9 +661,10 @@ def create_window_parts(
             name = f"bss_window_{_digest(mod_name, key)}"
             dae, found = _open_shape(vfs, target, opened)
             inside_name = f"{name}_in" if key in inside_keys else None
+            whole = in_mesh[target["dae_path"], target["node_index"]] == 1
             inside_made = write_pane_dae(
                 dae, found, name,
-                os.path.join(folder, f"{name}.dae"), inside_name,
+                os.path.join(folder, f"{name}.dae"), inside_name, whole,
             )
             if inside_name and not inside_made:
                 raise ValueError(
@@ -565,38 +673,35 @@ def create_window_parts(
             definition = copy.deepcopy(source)
             definition.pop("persistentId", None)
             definition["name"] = definition["mapTo"] = name
-            from PIL import Image
 
-            outside_clear = f"{name}_clear.data.png"
-            Image.new("L", (16, 16), 0).save(os.path.join(folder, outside_clear))
-            outside_stage = copy.deepcopy((definition.get("Stages") or [{}])[0])
-            outside_stage["opacityMap"] = f"vehicles/{carid}/{outside_clear}"
-            definition["Stages"] = [outside_stage, {}, {}, {}]
-            definition["activeLayers"] = 1
-            definition["translucent"] = True
-            definition["castShadows"] = False
-            materials_out = {name: definition}
-            pane = {"material": name, "definition": definition, "mesh": mesh}
-            if inside_name:
-                clear = f"{inside_name}_clear.data.png"
+            def clear_glass(pane_name: str) -> dict:
+                from PIL import Image
+
+                clear = f"{pane_name}_clear.data.png"
                 Image.new("L", (16, 16), 0).save(os.path.join(folder, clear))
-                inside_definition = copy.deepcopy(definition)
-                inside_definition.pop("doubleSided", None)
-                inside_definition["name"] = inside_definition["mapTo"] = inside_name
-                base_stage = copy.deepcopy((definition.get("Stages") or [{}])[0])
-                base_stage["opacityMap"] = f"vehicles/{carid}/{clear}"
-                inside_definition["Stages"] = [base_stage, {}, {}, {}]
-                inside_definition["activeLayers"] = 1
-                inside_definition["translucent"] = True
-                inside_definition["castShadows"] = False
-                materials_out[inside_name] = inside_definition
+                stage = copy.deepcopy((definition.get("Stages") or [{}])[0])
+                stage["opacityMap"] = f"vehicles/{carid}/{clear}"
+                result = {**copy.deepcopy(definition), "name": pane_name, "mapTo": pane_name,
+                          "Stages": [stage, {}, {}, {}], "activeLayers": 1,
+                          "translucent": True, "castShadows": False}
+                result.pop("doubleSided", None)
+                return result
+
+            if whole:
+                whole_panes.add(name)
+            materials_out = {name: definition if whole else clear_glass(name)}
+            pane = {"material": name, "definition": materials_out[name],
+                    "looks": looks[target["source_material"]] if whole and not swapped else {}}
+            if inside_name:
+                materials_out[inside_name] = clear_glass(inside_name)
                 pane["inside_material"] = inside_name
-                pane["inside_definition"] = inside_definition
+                pane["inside_definition"] = materials_out[inside_name]
             with open(
                 os.path.join(folder, f"{name}.materials.json"), "w", encoding="utf-8"
             ) as handle:
-                json.dump(materials_out, handle, indent=2)
-            panes[key] = pane
+                json.dump(materials_out, handle, indent=2, ensure_ascii=False)
+            artwork.panes[key] = pane
+            by_mesh.setdefault(mesh.casefold(), []).extend(filter(None, (name, inside_name)))
     finally:
         vfs.close()
 
@@ -605,46 +710,20 @@ def create_window_parts(
     with open(os.path.join(controllers, f"{_CONTROLLER_NAME}.lua"), "w", encoding="utf-8") as handle:
         handle.write(_WINDOW_CONTROLLER)
 
-    by_mesh = {
-        pane["mesh"].casefold(): (pane["material"], pane.get("inside_material"))
-        for pane in panes.values()
-    }
-    part_by_mesh: dict[str, tuple[str, str]] = {}
-    for part_name, (part, present) in glass_parts.items():
-        replaced = {mesh: by_mesh[mesh] for mesh in present if mesh in by_mesh}
-        if not replaced:
-            continue
-        information = part.get("information") if isinstance(part.get("information"), dict) else {}
-        label = f"{information.get('name') or part_name} (BeamSkin)"
-        new_part = f"bss_window_{_digest(mod_name, carid, part_name)}"
-        clone = {
-            "information": {
-                "name": label,
-                "authors": information.get("authors") or "BeamSkin Studio",
-                "value": 0,
-            },
-            "slotType": new_part,
-            "flexbodies": _additive_flexbodies(part["flexbodies"], replaced),
-        }
-        with open(os.path.join(folder, f"{new_part}.jbeam"), "w", encoding="utf-8") as handle:
-            json.dump({new_part: clone}, handle, indent=2)
-        for mesh in replaced:
-            part_by_mesh.setdefault(mesh, (new_part, label))
-        print(f"[INFO] Glass part '{part_name}' -> artwork part '{new_part}' ({label})")
-    for pane in panes.values():
-        mesh = pane["mesh"].casefold()
-        if mesh in part_by_mesh:
-            pane["part"], pane["part_label"] = part_by_mesh[mesh]
-    return panes
+    usable = set().union(*(glass_parts[name][1] for name in glass_parts if places[name]))
+    for part_name, (part, present) in sorted(glass_parts.items()):
+        if places[part_name] or present - usable:
+            artwork.rows += _pane_rows(part_name, part, places[part_name], by_mesh, whole_panes)
+    print(f"[INFO] Window artwork for {carid!r}: {len(artwork.panes)} windows, "
+          f"{len(glass_parts)} parts, {len(artwork.rows)} panes")
+    return artwork
 
 
-def add_window_slots(skin_folder: str, parts: dict[str, str]) -> int:
-    if not parts:
-        return 0
-    rows = [["name", "allowTypes", "denyTypes", "default", "description"]]
-    rows += [[name, [name], [], name, label] for name, label in sorted(parts.items())]
+def add_window_slot(skin_folder: str, part: str) -> int:
+    rows = [["name", "allowTypes", "denyTypes", "default", "description"],
+            [part, [part], [], part, ARTWORK_LABEL]]
     controller = [["fileName", "name"],
-                  [_CONTROLLER_NAME, f"{_CONTROLLER_NAME}_{_digest(*sorted(parts))}"]]
+                  [_CONTROLLER_NAME, f"{_CONTROLLER_NAME}_{_digest(part)}"]]
     changed = 0
     for root_dir, _, files in os.walk(skin_folder):
         for file in files:
@@ -665,17 +744,17 @@ def add_window_slots(skin_folder: str, parts: dict[str, str]) -> int:
                 content = content[: match.start()] + text + content[match.start():]
             else:
                 data = parse_sjson(content)
-                for part in data.values():
-                    if isinstance(part, dict) and (part.get("slotType") == "paint_design"
-                                                   or part.get("globalSkin") or part.get("skinName")):
-                        part.setdefault("controller", controller)
-                        existing = part.get("slots2")
+                for body in data.values():
+                    if isinstance(body, dict) and (body.get("slotType") == "paint_design"
+                                                   or body.get("globalSkin") or body.get("skinName")):
+                        body.setdefault("controller", controller)
+                        existing = body.get("slots2")
                         if not isinstance(existing, list) or not existing:
-                            part["slots2"] = rows
+                            body["slots2"] = rows
                         else:
                             known = {r[0] for r in existing[1:] if isinstance(r, list) and r}
                             existing.extend(r for r in rows[1:] if r[0] not in known)
-                content = json.dumps(data, indent=2)
+                content = json.dumps(data, indent=2, ensure_ascii=False)
             with open(path, "w", encoding="utf-8") as handle:
                 handle.write(content)
             changed += 1

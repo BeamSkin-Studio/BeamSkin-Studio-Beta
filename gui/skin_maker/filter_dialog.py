@@ -10,7 +10,7 @@ from PySide6.QtGui import QColor, QLinearGradient, QPainter, QPainterPath, QPen,
 from PySide6.QtWidgets import (QComboBox, QDoubleSpinBox, QHBoxLayout, QLabel, QProgressBar, QPushButton, QSpinBox,
                                QVBoxLayout, QWidget)
 
-from core.skin_maker import plugins, presets
+from core.skin_maker import depth, plugins, presets
 from core.skin_maker.filters import FILTERS, STRAIGHT_LINE, curve_row
 from core.skin_maker.ops import FilterOp, Progressive
 from core.skin_maker.tiles import image_of, tile_rect
@@ -301,7 +301,7 @@ class SettingsDialog(LiveDialog):
         raise NotImplementedError
 
     def _texels(self, area: QRect, level: int) -> np.ndarray:
-        return self.layer.surface.read(area, level)
+        return depth.as_bytes(self.layer.surface.read(area, level))
 
     def _make(self) -> None:
         column = QVBoxLayout(self)

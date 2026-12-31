@@ -275,9 +275,22 @@ class LabelledEntry(QWidget):
         """)
         self.entry.textChanged.connect(self.textChanged)
         layout.addWidget(self.entry)
+        self._problem = None
 
     def text(self) -> str:
         return self.entry.text()
+
+    def show_problem(self, text: str):
+        if self._problem is None:
+            if not text:
+                return
+            self._problem = QLabel(self)
+            self._problem.setFont(font(10))
+            self._problem.setWordWrap(True)
+            self._problem.setStyleSheet(f"color:{COLORS['error']};background:transparent;border:none;")
+            self.layout().addWidget(self._problem)
+        self._problem.setText(text)
+        self._problem.setVisible(bool(text))
 
     def set_text(self, t: str):
         self.entry.setText(t)

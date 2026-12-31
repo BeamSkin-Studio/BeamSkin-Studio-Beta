@@ -2,7 +2,8 @@ from __future__ import annotations
 
 import numpy as np
 
-from core.skin_maker.filters import FILTERS, Filter, Param, Place, _same_for_all
+from core.skin_maker import depth
+from core.skin_maker.filters import FILTERS, Filter, Param, Place, _same_for_all, every, grey_of
 from core.skin_maker.tiles import straight
 
 _X = np.arange(256, dtype=np.float64)
@@ -15,7 +16,7 @@ def _rgb(texels: np.ndarray) -> np.ndarray:
 
 def _with(texels: np.ndarray, rgb: np.ndarray) -> np.ndarray:
     out = texels.copy()
-    out[..., :3] = np.clip(rgb * 255 + 0.5, 0, 255)
+    out[..., :3] = np.clip(rgb * 255 + depth.half(out), 0, 255)
     return out
 
 
@@ -37,12 +38,12 @@ def from_linear(v):
 
 
 def _exposure(v):
-    light = np.maximum((_X / 255) ** 2.2 * 2.0 ** v["exposure"] + v["offset"], 0) ** (1 / max(0.01, v["gamma"]))
+    light = np.maximum((every() / 255) ** 2.2 * 2.0 ** v["exposure"] + v["offset"], 0) ** (1 / max(0.01, v["gamma"]))
     return _same_for_all(light ** (1 / 2.2) * 255)
 
 
 def _solarize(_v):
-    return _same_for_all(np.minimum(_X, 255 - _X))
+    return _same_for_all(np.minimum(every(), 255 - every()))
 
 
 def _vibrance(texels, v):
@@ -132,8 +133,7 @@ def _channel_mixer(texels, v):
 
 def _threshold(texels, v):
     out = texels.copy()
-    luma = (texels[..., :3].astype(np.uint32) @ np.array([77, 150, 29], np.uint32) + 128) >> 8
-    out[..., :3] = np.where(luma >= v["level"], 255, 0)[..., None]
+    out[..., :3] = np.where(grey_of(texels) >= v["level"] - (0.5 if texels.dtype != np.uint8 else 0), 255, 0)[..., None]
     return out
 
 
@@ -205,9 +205,11 @@ def _shadows_highlights(texels, v):
     luma = rgb @ _LUMA
 
     def near(values):
+        if texels.dtype != np.uint8:
+            return depth.blurred(values, v["radius"] / 2)
         made = Image.fromarray(values.astype(np.uint8)).filter(ImageFilter.GaussianBlur(v["radius"] / 2))
         return np.asarray(made, np.float32)
-    around = near(luma * alpha + 0.5) / np.maximum(near(alpha), 1)
+    around = near(luma * alpha + depth.half(texels)) / np.maximum(near(alpha), 1)
     around = np.clip(np.where(near(alpha) < 1, luma, around), 0, 1)
     dark, bright = np.clip(1 - around * 2, 0, 1), np.clip(around * 2 - 1, 0, 1)
     lift, press = 2 ** (-1.6 * v["shadows"] / 100 * dark ** 0.7), 2 ** (-1.6 * v["highlights"] / 100 * bright ** 0.7)
@@ -221,21 +223,24 @@ def _color_to_alpha(texels, v):
     away = (np.abs(rgb - color) / np.maximum(room, 1e-6)).max(-1)
     low, high = v["low"] / 100, max(v["high"], v["low"] + 0.01) / 100
     alpha = np.clip((away - low) / (high - low), 0, 1)
-    out = texels.copy()
+    out, half = texels.copy(), depth.half(texels)
     made = (rgb - color) / np.maximum(alpha, 1e-6)[..., None] + color
-    out[..., :3] = np.clip(np.where(alpha[..., None] > 0, made, rgb) * 255 + 0.5, 0, 255)
-    out[..., 3] = texels[..., 3] * alpha + 0.5
+    out[..., :3] = np.clip(np.where(alpha[..., None] > 0, made, rgb) * 255 + half, 0, 255)
+    out[..., 3] = texels[..., 3] * alpha + half
     return out
 
 
 def _looked_up(place: Place, make) -> np.ndarray:
     def table():
         found = place.chosen()
-        return np.clip(np.asarray(make(found), np.float64) + 0.5, 0, 255).astype(np.uint8) if len(found) else None
+        if not len(found):
+            return None
+        made = np.asarray(make(found), np.float64)
+        return np.clip(made, 0, 255) if place.fine else np.clip(made + 0.5, 0, 255).astype(np.uint8)
     tables, out = place.once("table", table), straight(place.texels())
     if tables is not None:
         for i in range(3):
-            out[..., i] = tables[i][out[..., i]]
+            out[..., i] = np.interp(out[..., i], _X, tables[i]) if place.fine else tables[i][out[..., i]]
     return out
 
 

@@ -8,6 +8,7 @@ from PySide6.QtGui import QColor, QKeySequence, QPainter, QPixmap, QShortcut
 from PySide6.QtWidgets import (QFrame, QHBoxLayout, QLabel, QListWidget, QMenu, QPlainTextEdit, QPushButton, QScrollArea, QSizePolicy,
                                QToolButton, QVBoxLayout, QWidget, QWidgetAction)
 
+from core.skin_maker import depth
 from core.skin_maker.tiles import image_of
 from gui.skin_maker.fields import FlatButton, NumberField, dim_label, field_for, main_window, tool_button
 from gui.skin_maker.color_icons import look
@@ -33,7 +34,7 @@ def thumbnail(texels, width: int, height: int, size: QSize, checks: bool = False
                 q.fillRect(8, 8, 8, 8, QColor("#bfbfbf"))
             p.drawTiledPixmap(area, made_of)
         if texels is not None:
-            p.drawImage(area, image_of(np.ascontiguousarray(texels[:height, :width])))
+            p.drawImage(area, image_of(np.ascontiguousarray(depth.as_bytes(texels[:height, :width]))))
     return made
 
 

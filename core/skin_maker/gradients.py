@@ -86,13 +86,19 @@ def _grain(key: tuple) -> np.ndarray:
     return 52.9829189 * ((0.06711056 * x + 0.00583715 * y) % 1) % 1
 
 
-def drawn(form: str, start, end, colors: np.ndarray, key: tuple, level: int, repeat: str = "none", grain: bool = True) -> np.ndarray:
+def drawn(form: str, start, end, colors: np.ndarray, key: tuple, level: int, repeat: str = "none", grain: bool = True, bits: int = 8) -> np.ndarray:
     dx, dy = end.x() - start.x(), end.y() - start.y()
     far = max(1e-4, dx * dx + dy * dy)
     size = 1 << level
     x = ((np.arange(TILE, dtype=np.float32) + 0.5) + key[0] * TILE) * size - np.float32(start.x())
     y = (((np.arange(TILE, dtype=np.float32) + 0.5) + key[1] * TILE) * size - np.float32(start.y()))[:, None]
     t = _repeated(position(form, (x * dx + y * dy) / far, (y * dx - x * dy) / far), repeat)
+    if bits > 8:
+        t = t * (_STEPS - 1)
+        low = t.astype(np.int32)
+        below = colors[low]
+        made = below + (colors[np.minimum(low + 1, _STEPS - 1)] - below) * (t - low)[..., None].astype(np.float32)
+        return (made * np.float32(257) + np.float32(0.5)).astype(np.uint16)
     made = colors[(t * (_STEPS - 1) + 0.5).astype(np.int32)]
     return (made + (_grain(key)[..., None] if grain and not level else 0.5)).clip(0, 255).astype(np.uint8)
 

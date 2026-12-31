@@ -42,4 +42,46 @@
     "order_simset": 0,
     "version": 1.5
   },
+  "moonhawk_nosecone_alt.skin.SKINNAME" : {
+    "name" : "moonhawk_nosecone_alt.skin.SKINNAME",
+    "mapTo" : "moonhawk_nosecone_alt.skin.SKINNAME",
+    "class" : "Material",
+    "persistentId" : "dfd50e5f-ff98-4a32-a746-b13084edc8f5",
+    "Stages": [
+      {
+        "ambientOcclusionMap": "/vehicles/moonhawk/moonhawk_nosecone_alt_ao.data.png",
+        "baseColorMap": "/vehicles/moonhawk/moonhawk_nosecone_alt_b.color.png",
+        "metallicMap": "/vehicles/moonhawk/moonhawk_nosecone_alt_m.data.png",
+        "metallicFactor": 1,
+        "normalMap": "/vehicles/moonhawk/moonhawk_nosecone_alt_n.normal.png",
+        "roughnessMap": "/vehicles/moonhawk/moonhawk_nosecone_alt_r.data.png",
+        "useAnisotropic": true
+      },
+      {
+        "roughnessFactor": 0.15,
+        "ambientOcclusionMap": "/vehicles/moonhawk/moonhawk_nosecone_alt_ao.data.png",
+        "useAnisotropic": true,
+        "diffuseMapUseUV": 1,
+        "clearCoatFactor": 1,
+        "clearCoatRoughnessFactor": 0.05,
+        "metallicFactor": 0,
+        "clearCoatMap": "/vehicles/moonhawk/moonhawk_nosecone_alt_c.data.png",
+        "normalMap": "/vehicles/moonhawk/moonhawk_nosecone_alt_n.normal.png",
+        "opacityMap": "/vehicles/moonhawk/moonhawk_nosecone_alt_c.data.png",
+        "baseColorMap": "vehicles/moonhawk/SKINNAME/moonhawk_skin_SKINNAME.dds",
+        "detailNormalMap": "/vehicles/common/orange_peel_n.normal.png",
+        "detailNormalMapStrength": 0.3,
+        "detailScale": [
+          32,
+          32
+        ]
+      }
+    ],
+    "activeLayers": 2,
+    "dynamicCubemap": true,
+    "materialTag0": "beamng",
+    "materialTag1": "vehicle",
+    "order_simset": 0,
+    "version": 1.5
+  }
 }

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import struct
+import zlib
 from concurrent.futures import ThreadPoolExecutor
 from typing import Callable, Iterable, Optional
 from xml.sax.saxutils import escape
@@ -9,10 +10,11 @@ import numpy as np
 from PySide6.QtCore import QRect
 from PySide6.QtGui import QPainterPath
 
-from core.skin_maker import styles
+from core.skin_maker import depth, styles
 from core.skin_maker.filters import FILTERS
 from core.skin_maker.foreign import INFO, Plainer, TooMuch, info_text, packed_rows, with_paint_areas
 from core.skin_maker.layers import AdjustLayer, GroupLayer, Layer, MaskLayer, VectorLayer
+from core.skin_maker.png import _both
 from core.skin_maker.psd import _FORMS, _LONG_MODES, _MODES, _WIDE
 from core.skin_maker.shapes import is_line
 from core.skin_maker.tiles import straight
@@ -335,6 +337,21 @@ def _shape(layer: VectorLayer, width: int, height: int) -> Optional[list]:
     return [(b"SoCo", _numbered("null", {"Clr ": _color(s["fill"])})), (b"vmsk", struct.pack(">II", 3, 0) + _full_path(path, width, height))]
 
 
+def _squeezed(plane: np.ndarray) -> tuple:
+    steps = plane.copy()
+    steps[:, 1:] -= plane[:, :-1]
+    data = steps.astype(">u2").tobytes()
+    packer = zlib.compressobj(3, zlib.DEFLATED, -15)
+    return packer.compress(data) + packer.flush(zlib.Z_SYNC_FLUSH), zlib.adler32(data), len(data)
+
+
+def _zipped(parts: list) -> bytes:
+    check = 1
+    for _data, one, size in parts:
+        check = _both(check, one, size)
+    return b"\0\3\x78\x5e" + b"".join(part[0] for part in parts) + b"\3\0" + struct.pack(">I", check)
+
+
 def _block(key: bytes, data: bytes, big: bool) -> bytes:
     data += b"\0" * (-len(data) % 4)
     return (b"8BIM" + key + struct.pack(">Q" if big and key in _WIDE else ">I", len(data))) + data
@@ -349,7 +366,7 @@ def _resource(number: int, data: bytes, name: str = "") -> bytes:
 class _Writer:
     def __init__(self, picture, big: bool, progress: Callable):
         self.picture, self.big, self.progress = picture, big, progress
-        self.width, self.height = picture.width, picture.height
+        self.width, self.height, self.bits = picture.width, picture.height, picture.bits
         self.pool = ThreadPoolExecutor(WORKERS, thread_name_prefix="psd")
         self.number = 0
 
@@ -358,18 +375,30 @@ class _Writer:
             raise TooMuch("rows")
         return np.asarray(sizes, ">u4" if self.big else ">u2").tobytes()
 
+    def _packed(self, plane: np.ndarray) -> tuple:
+        plane = depth.with_bits(plane, self.bits)
+        return packed_rows(plane if self.bits == 8 else plane.astype(">u2").view(np.uint8))
+
     def _plane(self, plane: np.ndarray) -> bytes:
+        if self.bits > 8:
+            words = depth.as_words(plane)
+            return _zipped(list(self.pool.map(_squeezed, (words[top:top + _BAND] for top in range(0, len(words), _BAND)))))
         sizes, rows = packed_rows(plane)
         return b"\0\1" + self._counts(sizes) + rows
 
     def _planes(self, surface, box: QRect) -> list:
         def band(top):
             texels = straight(surface.read(QRect(box.left(), box.top() + top, box.width(), min(_BAND, box.height() - top))))
+            if self.bits > 8:
+                texels = depth.as_words(texels)
+                return [_squeezed(texels[..., i]) for i in (3, 0, 1, 2)]
             return [packed_rows(texels[..., i]) for i in (3, 0, 1, 2)]
         return self._joined(self.pool.map(band, range(0, box.height(), _BAND)))
 
     def _joined(self, bands) -> list:
         bands = list(bands)
+        if self.bits > 8:
+            return [_zipped([band[i] for band in bands]) for i in range(len(bands[0]))]
         return [b"\0\1" + self._counts(np.concatenate([band[i][0] for band in bands])) + b"".join(band[i][1] for band in bands)
                 for i in range(len(bands[0]))]
 
@@ -401,14 +430,14 @@ class _Writer:
         if box.isEmpty():
             plane, box = b"\0\0", QRect(0, 0, 0, 0)
         else:
-            values = np.full((box.height(), box.width()), outside, np.uint8)
+            values = np.full((box.height(), box.width()), outside, np.uint8 if self.bits == 8 else np.float32)
             from core.skin_maker.tiles import TILE, keys_in
             for key in keys_in(box):
                 value = mask.value(key, 0)
                 spot = QRect(key[0] * TILE, key[1] * TILE, TILE, TILE).intersected(box)
                 part = np.s_[spot.top() - box.top():spot.bottom() - box.top() + 1, spot.left() - box.left():spot.right() - box.left() + 1]
                 y, x = spot.top() - key[1] * TILE, spot.left() - key[0] * TILE
-                values[part] = value if isinstance(value, int) else value[y:y + spot.height(), x:x + spot.width()]
+                values[part] = value if np.ndim(value) == 0 else value[y:y + spot.height(), x:x + spot.width()]
             plane = self._plane(values)
         return (struct.pack(">4iBB", box.top(), box.left(), box.top() + box.height(), box.left() + box.width(), 255 if outside == 255 else 0, 0 if on else 2)
                 + b"\0\0", plane)
@@ -486,16 +515,16 @@ class _Writer:
         sizes, rows = [[] for _ in range(4)], [[] for _ in range(4)]
 
         def made(top):
-            band = self.picture.rows(top, min(_BAND, self.height - top))
-            texels = band[..., 2::-1] + (255 - band[..., 3:])
-            return [packed_rows(plane) for plane in (texels[..., 0], texels[..., 1], texels[..., 2], band[..., 3])]
+            band = self.picture.rows(top, min(_BAND, self.height - top), fine=True)
+            texels = band[..., 2::-1] + ((255 if self.bits == 8 else 65535) - band[..., 3:])
+            return [self._packed(plane) for plane in (texels[..., 0], texels[..., 1], texels[..., 2], band[..., 3])]
         for n, planes in enumerate(self.pool.map(made, range(0, self.height, _BAND))):
             for i, (size, data) in enumerate(planes):
                 sizes[i].append(size)
                 rows[i].append(data)
             self.progress(0.75 + 0.2 * min(1.0, (n + 1) * _BAND / self.height))
         for channel in channels:
-            size, data = packed_rows(channel.surface.read(QRect(0, 0, self.width, self.height)))
+            size, data = self._packed(channel.surface.read(QRect(0, 0, self.width, self.height)))
             sizes.append([size])
             rows.append([data])
         f.write(b"\0\1" + b"".join(self._counts(np.concatenate(part)) for part in sizes))
@@ -506,7 +535,7 @@ class _Writer:
     def write(self, f, layers: list) -> None:
         self.done, self.count = 0, sum(1 + (len(list(layer.walk())) if isinstance(layer, GroupLayer) else 0) for layer in layers)
         channels = getattr(self.picture, "channels", ())
-        f.write(b"8BPS" + struct.pack(">H6xHIIHH", 2 if self.big else 1, 4 + len(channels), self.height, self.width, 8, 3) + struct.pack(">I", 0))
+        f.write(b"8BPS" + struct.pack(">H6xHIIHH", 2 if self.big else 1, 4 + len(channels), self.height, self.width, self.bits, 3) + struct.pack(">I", 0))
         resources = self._resources()
         f.write(struct.pack(">I", len(resources)) + resources)
         long = "Q" if self.big else "I"
@@ -514,6 +543,19 @@ class _Writer:
         inner = struct.pack(">h", -len(records)) + b"".join(head for head, _texels in records)
         length = len(inner) + sum(len(texels) for _head, texels in records)
         fill = -length % 4
+        if self.bits > 8:
+            inner = b"8BIMMt16" + struct.pack(">" + long, 0) + b"8BIMLr16" + struct.pack(">" + long, length + fill) + inner
+            whole = struct.calcsize(">" + long) + 4 + len(inner) + sum(len(texels) for _head, texels in records) + fill
+            if not self.big and whole > _MOST - (1 << 26):
+                raise TooMuch("file")
+            f.write(struct.pack(">" + long, whole) + struct.pack(">" + long, 0) + struct.pack(">I", 0) + inner)
+            for _head, texels in records:
+                f.write(texels)
+            f.write(b"\0" * fill)
+            self.merged(f)
+            if not self.big and f.tell() > _MOST:
+                raise TooMuch("file")
+            return
         whole = struct.calcsize(">" + long) + length + fill + 4
         if not self.big and whole > _MOST - (1 << 26):
             raise TooMuch("file")

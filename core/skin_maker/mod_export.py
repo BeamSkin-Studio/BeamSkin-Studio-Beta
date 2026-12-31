@@ -8,6 +8,7 @@ import tempfile
 from dataclasses import dataclass, field
 from typing import Callable, Optional
 
+from core.skin_maker import dds
 from core.skin_maker.layers import COLOR, PALETTE
 from core.skin_maker.vehicle import MAIN, SECOND, two_skins
 
@@ -131,7 +132,7 @@ def export_size(width: int, height: int) -> tuple:
     return _power(width), _power(height)
 
 
-def update(target: Target, snapshots: dict, progress: Callable = lambda done: None) -> list:
+def update(target: Target, snapshots: dict, progress: Callable = lambda done: None, speed: str = dds.MEDIUM) -> list:
     from core.skin_maker.formats import write_picture
     if not os.path.isdir(target.folder):
         raise ExportError("gone", target.folder)
@@ -148,7 +149,9 @@ def update(target: Target, snapshots: dict, progress: Callable = lambda done: No
         raise ExportError("gone", target.folder)
     for i, (path, snapshot, channel) in enumerate(jobs):
         size = export_size(snapshot.width, snapshot.height)
-        write_picture(path, snapshot, channel, size, progress=lambda done, i=i: progress((i + done) / len(jobs)))
+        write_picture(path, snapshot, channel, size, dds.Options(speed=speed) if path.lower().endswith(".dds") else None,
+                      matte=(255, 255, 255) if snapshot.colorable and channel == COLOR else None,
+                      progress=lambda done, i=i: progress((i + done) / len(jobs)))
     return [job[0] for job in jobs]
 
 
@@ -197,12 +200,10 @@ def _point_at_second(folder: str, carid: str, variant: str) -> None:
 
 
 def create(mod_name: str, skin_name: str, author: str, carid: str, variant: str, snapshots: dict,
-           mods_folder: str = "", progress: Callable = lambda done: None, display_name: str = "") -> Target:
+           mods_folder: str = "", progress: Callable = lambda done: None, display_name: str = "", speed: str = dds.MEDIUM) -> Target:
     from core import file_ops
     colorable = any(s.colorable for s in snapshots.values())
     mod = file_ops.sanitize_mod_name(mod_name)
-    if not mod or mod in (".", "..") or re.search(r'[\\/:*?"<>|]', mod):
-        raise ValueError(f"'{mod_name}' cannot be the name of a mod.")
     with tempfile.TemporaryDirectory(prefix="bss_live_") as work:
         skin = {"name": skin_name, "is_colorable": colorable}
         for key, white in (("dds_path", True), ("dds_path_2", True)) if not colorable else (
@@ -214,7 +215,8 @@ def create(mod_name: str, skin_name: str, author: str, carid: str, variant: str,
             "base_carid": carid, "variant_suffix": variant, "display_name": display_name or carid,
             "skins": [skin]}}}
         try:
-            made = file_ops.generate_multi_skin_mod(project, os.path.join(work, "out"), None, True)
+            made = file_ops.generate_multi_skin_mod(project, os.path.join(work, "out"), None, True,
+                                                    goes_into=os.path.join(unpacked_folder(mods_folder), mod))
         except file_ops.MissingTemplateError as e:
             raise ExportError("no_template", str(e)) from e
         car = os.path.join(made, "vehicles", carid)
@@ -232,7 +234,8 @@ def create(mod_name: str, skin_name: str, author: str, carid: str, variant: str,
         final = os.path.join(unpacked_folder(mods_folder), mod, os.path.relpath(staged.folder, made))
         if os.path.exists(final):
             raise ExportError("exists", final)
-        update(staged, snapshots, lambda done: progress(done * 0.95))
+        file_ops.name_rules.check_paths(final, os.listdir(staged.folder), False)
+        update(staged, snapshots, lambda done: progress(done * 0.95), speed)
         os.makedirs(os.path.dirname(final), exist_ok=True)
         partial = os.path.join(unpacked_folder(mods_folder), f".{mod}.partial")
         shutil.rmtree(partial, ignore_errors=True)

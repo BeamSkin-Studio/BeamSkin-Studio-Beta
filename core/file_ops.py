@@ -6,39 +6,41 @@ import shutil
 import sys
 import tempfile
 import zipfile
+import contextlib
 import getpass
 import re
 import json
 import copy
+import hashlib
+import threading
 from typing import Optional
 
+from core import mod_output
+from core import base_map
+from core import names as name_rules
 from core.color_dds import copy_texture
 from core.config import is_variant_material, material_match_prefix
-from core.settings import skin_template_dir
+from core.settings import find_template_dir
 from core.skin_stages import skin_stage_index, uses_second_uv
 from core.colorable_ops import (
     generate_colorable_skin,
     generate_colorable_skin_variant,
     sanitize_skin_id,
     sanitize_folder_name,
+    skin_id_of,
+    with_carid,
+    with_names,
+    FOLDER_SIGN,
     _apply_skin_reference_regexes,
 )
-
-try:
-    from core.settings import get_vehicles_dir
-except ImportError as _exc:
-    print(f"[DEBUG] _pipe_tmp.py: import failed ({_exc}), using fallback")
-    def get_vehicles_dir():
-        return os.path.join(os.path.expanduser('~'), 'BeamSkinStudio', 'vehicles')
-
 
 _copied_file_cache: dict[str, dict[str, str]] = {}
 _window_material_cache: dict[tuple, tuple[dict, dict]] = {}
 _window_material_file_cache: dict[tuple, Optional[dict]] = {}
 
 
-def _copy_dedup(src: str, dest_folder: str, dest_filename: str, color: bool = False) -> str:
-    src_key = os.path.normcase(os.path.abspath(src)), color or dest_filename.endswith(".color.png")
+def _copy_dedup(src: str, dest_folder: str, dest_filename: str, color: bool = False, base: bool = False) -> str:
+    src_key = os.path.normcase(os.path.abspath(src)), "base" if base else color or dest_filename.endswith(".color.png")
     folder_cache = _copied_file_cache.setdefault(dest_folder, {})
 
     existing_fn = folder_cache.get(src_key)
@@ -49,7 +51,10 @@ def _copy_dedup(src: str, dest_folder: str, dest_filename: str, color: bool = Fa
                   f"{existing_fn} (skipped duplicate copy as {dest_filename})")
             return existing_fn
 
-    copy_texture(src, os.path.join(dest_folder, dest_filename), color)
+    if base:
+        base_map.place(src, os.path.join(dest_folder, dest_filename))
+    else:
+        copy_texture(src, os.path.join(dest_folder, dest_filename), color)
     folder_cache[src_key] = dest_filename
     return dest_filename
 
@@ -62,7 +67,7 @@ def _reset_copy_dedup_cache(dest_folder: Optional[str] = None) -> None:
 
 
 def sanitize_mod_name(name: str) -> str:
-    result = name.strip().replace(" ", "_")
+    result = name_rules.clean(name).replace(" ", "_")
     print(f"[DEBUG] sanitize_mod_name: {name!r} -> {result!r}")
     return result
 
@@ -92,30 +97,6 @@ def get_beamng_mods_path():
     return default
 
 
-def _get_vehicle_roots() -> list:
-    try:
-        from core.settings import get_bundle_path
-    except ImportError as _exc:
-        print(f"[WARNING] _get_vehicle_roots: {type(_exc).__name__}: {_exc}")
-        def get_bundle_path():
-            return os.getcwd()
-    roots = [get_vehicles_dir(), os.path.join(get_bundle_path(), "vehicles")]
-    print(f"[DEBUG] _get_vehicle_roots: {roots}")
-    return roots
-
-
-def _find_normal_template(base_carid: str) -> str:
-    print(f"[DEBUG] _find_normal_template: base_carid={base_carid!r}")
-    for root in _get_vehicle_roots():
-        candidate = skin_template_dir(base_carid, vehicles_dir=root)
-        if os.path.isdir(candidate):
-            print(f"[DEBUG] _find_normal_template: found {candidate!r}")
-            return candidate
-    fallback = os.path.join(_get_vehicle_roots()[0], base_carid, "SKINNAME")
-    print(f"[DEBUG] _find_normal_template: not found in any root, fallback={fallback!r}")
-    return fallback
-
-
 class MissingTemplateError(FileNotFoundError):
 
     def __init__(self, base_carid: str, variant_suffix: str = "", expected: str = "",
@@ -131,11 +112,7 @@ class MissingTemplateError(FileNotFoundError):
 
 
 def car_template_path(car_key: str, car_info: dict) -> str:
-    base_carid = car_info.get("base_carid", car_key)
-    variant_suffix = car_info.get("variant_suffix", "")
-    if variant_suffix:
-        return _find_variant_template(base_carid, variant_suffix)
-    return _find_normal_template(base_carid)
+    return find_template_dir(car_info.get("base_carid", car_key), car_info.get("variant_suffix", "") or "")
 
 
 def missing_templates(project_data: dict) -> list:
@@ -169,42 +146,6 @@ def missing_templates_message(gone: list) -> str:
              default="These vehicles can\u2019t be generated because BeamSkin Studio no longer has "
                      "their templates:\n{vehicles}\nAdd them again in Add Vehicles, or remove them "
                      "from the project.")
-
-
-def _find_variant_template(base_carid: str, variant_suffix: str) -> str:
-    target_lower = f"skinname{variant_suffix.lower()}"
-    print(f"[DEBUG] _find_variant_template: base_carid={base_carid!r} "
-          f"variant_suffix={variant_suffix!r} target_lower={target_lower!r}")
-
-    for root in _get_vehicle_roots():
-        vehicles_dir = os.path.join(root, base_carid)
-        if os.path.isdir(vehicles_dir):
-            for entry in os.listdir(vehicles_dir):
-                if entry.lower() == target_lower and os.path.isdir(
-                    os.path.join(vehicles_dir, entry)
-                ):
-                    found = os.path.join(vehicles_dir, entry)
-                    print(f"[DEBUG] Found variant template: {found}")
-                    return found
-
-    fallback = os.path.join(
-        _get_vehicle_roots()[0], base_carid, f"SKINNAME{variant_suffix.upper()}"
-    )
-    print(f"[DEBUG] Variant template fallback: {fallback}")
-    return fallback
-
-
-def zip_folder(source_dir, zip_path):
-    print(f"[DEBUG] zip_folder: source_dir={source_dir!r} zip_path={zip_path!r}")
-    file_count = 0
-    with zipfile.ZipFile(zip_path, "w", zipfile.ZIP_DEFLATED) as zipf:
-        for root_dir, _, files in os.walk(source_dir):
-            for file in files:
-                full_path = os.path.join(root_dir, file)
-                rel_path  = os.path.relpath(full_path, source_dir)
-                zipf.write(full_path, rel_path)
-                file_count += 1
-    print(f"[DEBUG] zip_folder: wrote {file_count} file(s) to {zip_path!r}")
 
 
 import datetime as _dt
@@ -323,42 +264,27 @@ def process_dds_files_in_mod(temp_mod_root):
 
 
 def update_info_json_fields(json_path, config_type, config_name, extra_fields=None):
+    from core.window_parts import parse_sjson
     print(f"[DEBUG] update_info_json_fields: json_path={json_path!r} config_type={config_type!r} "
           f"config_name={config_name!r} extra_fields={list((extra_fields or {}).keys())}")
+    data = {}
+    if os.path.isfile(json_path):
+        try:
+            with open(json_path, "r", encoding="utf-8-sig") as f:
+                read = parse_sjson(f.read())
+            if isinstance(read, dict):
+                data = read
+            else:
+                print(f"[WARNING]   {os.path.basename(json_path)} holds no fields")
+        except Exception as e:
+            print(f"[WARNING]   can't read {os.path.basename(json_path)}, writing a new one: {e}")
     try:
-        with open(json_path, "r", encoding="utf-8") as f:
-            content = f.read()
-
-        for pattern, value, label in [
-            (r'("Config Type"\s*:\s*")[^"]*(")',   config_type, "Config Type"),
-            (r'("Configuration"\s*:\s*")[^"]*(")', config_name, "Configuration"),
-        ]:
-            if re.search(pattern, content):
-                content = re.sub(pattern, rf'\g<1>{value}\g<2>', content)
-                print(f"[DEBUG]   ✓ Set {label} to: {value}")
-            else:
-                print(f"[WARNING]   '{label}' key not found in {os.path.basename(json_path)}")
-
-        for key, value in (extra_fields or {}).items():
-            esc_key = re.escape(key)
-            if isinstance(value, str):
-                pattern = rf'("{esc_key}"\s*:\s*")[^"]*(")'
-                if re.search(pattern, content):
-                    content = re.sub(pattern, rf'\g<1>{value}\g<2>', content)
-                    print(f"[DEBUG]   ✓ Set {key} to: {value!r}")
-                else:
-                    print(f"[WARNING]   '{key}' key not found in {os.path.basename(json_path)}")
-            else:
-                pattern = rf'("{esc_key}"\s*:\s*)-?\d+(?:\.\d+)?'
-                if re.search(pattern, content):
-                    content = re.sub(pattern, rf'\g<1>{value}', content)
-                    print(f"[DEBUG]   ✓ Set {key} to: {value}")
-                else:
-                    print(f"[WARNING]   '{key}' key not found in {os.path.basename(json_path)}")
-
+        data.update(extra_fields or {})
+        data["Configuration"] = config_name
+        data["Config Type"] = config_type
         with open(json_path, "w", encoding="utf-8") as f:
-            f.write(content)
-        print(f"[DEBUG] update_info_json_fields: write successful to {json_path!r}")
+            json.dump(data, f, indent=2, ensure_ascii=False)
+        print(f"[DEBUG] update_info_json_fields: wrote {len(data)} fields to {json_path!r}")
         return True
     except Exception as e:
         print(f"[ERROR] update_info_json_fields: {e}")
@@ -385,11 +311,121 @@ def _generated_skin_parts(skin_folder):
         for part_name, part in (data.items() if isinstance(data, dict) else ()):
             if isinstance(part, dict) and (part.get("globalSkin") or part.get("skinName")):
                 slot = part.get("slotType")
-                if isinstance(slot, list) or part.get("skinType") == "paint_design":
+                information = part.get("information")
+                if isinstance(information, dict) and isinstance(information.get("slot"), str):
+                    slot = information["slot"]
+                elif isinstance(slot, list) or part.get("skinType") == "paint_design" and not str(
+                        slot).startswith(("skin_design_", "paint_design_")):
                     slot = "paint_design"
                 if isinstance(slot, str):
                     parts.setdefault(slot, part_name)
     return parts
+
+
+_SKIN_PART = re.compile(rb'"(\w*_skin_[\w\-]*)"\s*:')
+
+
+def _names_of_the_game(base_carid):
+    try:
+        from core.model_preview.variants import added_mod_roots, default_roots
+        from core.model_preview.vehicle_fs import VehicleFS
+        folder = f"vehicles/{base_carid}/"
+        vfs = VehicleFS(default_roots(base_carid, extra_roots=added_mod_roots(base_carid)))
+        try:
+            parts = set()
+            for raw in vfs.read_many(vfs.files(folder, ".jbeam")):
+                parts.update(_SKIN_PART.findall(raw or b""))
+            configs = {os.path.basename(path)[:-3].lower() for path in vfs.files(folder, ".pc")}
+        finally:
+            vfs.close()
+        return {part.decode("ascii", "replace") for part in parts}, configs
+    except Exception as e:
+        print(f"[WARNING] _names_of_the_game: {base_carid}: {type(e).__name__}: {e}")
+        return set(), set()
+
+
+def _free_name(name, body, is_taken):
+    endings = ["", body.capitalize()] if body else [""]
+    number = 1
+    while True:
+        for ending in endings:
+            if not is_taken(name + ending):
+                return name + ending
+        number += 1
+        endings = [str(number)]
+
+
+def _skin_files(skin_folder, *endings):
+    for root, _folders, names in os.walk(skin_folder):
+        for name in names:
+            if name.lower().endswith(endings):
+                yield os.path.join(root, name)
+
+
+def _skin_part_names(folder):
+    names = set()
+    for path in _skin_files(folder, ".jbeam"):
+        with open(path, "rb") as f:
+            names.update(name.decode("ascii", "replace") for name in _SKIN_PART.findall(f.read()))
+    return names
+
+
+def _separate_skin_parts(skin_folder, body, of_game, of_mod):
+    from core.window_parts import parse_sjson
+    texts, names = {}, []
+    for path in _skin_files(skin_folder, ".jbeam"):
+        with open(path, "r", encoding="utf-8") as f:
+            texts[path] = f.read()
+        try:
+            data = parse_sjson(texts[path])
+        except Exception as e:
+            print(f"[DEBUG] _separate_skin_parts: {os.path.basename(path)}: {type(e).__name__}: {e}")
+            continue
+        names += [name for name, part in (data.items() if isinstance(data, dict) else ())
+                  if isinstance(part, dict) and ("globalSkin" in part or "skinName" in part)]
+    for name in names:
+        free = _free_name(name, body, lambda n: n in of_game or n.lower() in of_mod)
+        of_mod.add(free.lower())
+        if free == name:
+            continue
+        print(f"[DEBUG] _separate_skin_parts: the vehicle has a part {name!r}, this one is {free!r}")
+        for path, text in texts.items():
+            changed = text.replace(f'"{name}"', f'"{free}"')
+            if changed != text:
+                texts[path] = changed
+                with open(path, "w", encoding="utf-8") as f:
+                    f.write(changed)
+
+
+def _own_skin_name(skin_folder, skin_id, own):
+    of_part = re.compile(r'("(?:globalSkin|skinName)"\s*:\s*")([^"]*)(")')
+    of_material = re.compile(r'("[^"/]*\.skin[^"./]*\.)' + re.escape(skin_id) + '(")', re.IGNORECASE)
+    parts, materials = {}, {}
+    for path in _skin_files(skin_folder, ".jbeam", "materials.json"):
+        with open(path, "r", encoding="utf-8") as f:
+            (parts if path.lower().endswith(".jbeam") else materials)[path] = f.read()
+    said = {name.lower() for text in parts.values() for _before, name, _after in of_part.findall(text)}
+    if said != {skin_id.lower()} or not any(of_material.search(text) for text in materials.values()):
+        print(f"[WARNING] _own_skin_name: {os.path.basename(skin_folder)} keeps {skin_id!r}, its parts say {sorted(said)}")
+        return False
+    for path, text in {**parts, **materials}.items():
+        changed = of_material.sub(lambda m: m.group(1) + own + m.group(2), text)
+        if path in parts:
+            changed = of_part.sub(lambda m: m.group(1) + own + m.group(3), changed)
+        if changed != text:
+            with open(path, "w", encoding="utf-8") as f:
+                f.write(changed)
+    return True
+
+
+def _painted_materials(skin_folder):
+    names = set()
+    if os.path.isdir(skin_folder):
+        for name in os.listdir(skin_folder):
+            if name.lower().endswith("materials.json"):
+                with open(os.path.join(skin_folder, name), "r", encoding="utf-8", errors="replace") as f:
+                    names.update(re.findall(r'"name"\s*:\s*"([^".]+)\.skin(?:_\w+)?\.', f.read()))
+    return {name.lower() for name in names}
 
 
 def _fix_pc_paint_design(pc_path, base_carid, skin_name, skin_folder=""):
@@ -413,6 +449,12 @@ def _fix_pc_paint_design(pc_path, base_carid, skin_name, skin_folder=""):
             content = f'{content[:start.end()]}\n    "{slot}": "{expected}"{comma}{content[start.end():]}'
             print(f"[DEBUG]   added {slot}: {expected!r}")
 
+        painted = _painted_materials(skin_folder) - {base_carid.lower()} if skin_folder else set()
+        for slot, livery in re.findall(r'"(skin_\w+)"\s*:\s*"([^"]+)"', content):
+            if slot not in parts and any(slot.lower().endswith(f"_{base}") for base in painted):
+                content = re.sub(r'("' + re.escape(slot) + r'"\s*:\s*")[^"]*(")', r'\g<1>\g<2>', content)
+                print(f"[DEBUG]   {slot}: took out {livery!r}, it covers this skin")
+
         if content != before:
             with open(pc_path, "w", encoding="utf-8") as f:
                 f.write(content)
@@ -420,7 +462,16 @@ def _fix_pc_paint_design(pc_path, base_carid, skin_name, skin_folder=""):
         print(f"[ERROR] _fix_pc_paint_design: {e}")
 
 
-def process_skin_config_data(skin_data, base_carid, skin_name, temp_mod_root, template_path):
+def config_file_name(skin_folder, of_game=(), of_mod=()):
+    name = skin_folder.replace("/", "_")
+    name = re.sub(r"(?<=.)pc", "pC", name)
+    if name.lower() not in of_game:
+        return name
+    taken = {*of_game, *(folder.replace("/", "_") for folder in of_mod)}
+    return _free_name(f"{name}_Skin", "", lambda n: n.lower() in taken)
+
+
+def process_skin_config_data(skin_data, base_carid, skin_name, temp_mod_root, template_path, of_game=(), of_mod=()):
     if "config_data" not in skin_data:
         print(f"[DEBUG] process_skin_config_data: no config_data for {skin_name!r}, skipping")
         return True
@@ -446,7 +497,7 @@ def process_skin_config_data(skin_data, base_carid, skin_name, temp_mod_root, te
     try:
         vehicle_root = os.path.join(temp_mod_root, "vehicles", base_carid)
         os.makedirs(vehicle_root, exist_ok=True)
-        file_name = skin_name.replace("/", "_")
+        file_name = config_file_name(skin_name, of_game, of_mod)
 
         if pc_path:
             dest_pc_path = os.path.join(vehicle_root, f"{file_name}.pc")
@@ -472,13 +523,13 @@ def process_skin_config_data(skin_data, base_carid, skin_name, temp_mod_root, te
         print(f"[DEBUG] process_skin_config_data: vehicle_template_root={vehicle_template_root!r} "
               f"source_info={source_info!r}")
 
-        if not source_info:
-            print(f"[ERROR] No info.json template in {vehicle_template_root}")
-            return False
-
         dest_info = os.path.join(vehicle_root, f"info_{file_name}.json")
-        shutil.copy2(source_info, dest_info)
-        update_info_json_fields(dest_info, config_type, config_name, cd.get("info_data"))
+        if source_info:
+            shutil.copy2(source_info, dest_info)
+        else:
+            print(f"[DEBUG]   no info template in {vehicle_template_root!r}")
+        if not update_info_json_fields(dest_info, config_type, config_name, cd.get("info_data")):
+            return False
         print("[DEBUG] ===== Config data complete =====")
         return True
 
@@ -561,7 +612,7 @@ def process_material_properties(skin_data, base_carid, skin_id, dest_skin_folder
 
             if modified:
                 with open(mat_file, "w", encoding="utf-8") as f:
-                    json.dump(mat_data, f, indent=2)
+                    json.dump(mat_data, f, indent=2, ensure_ascii=False)
                 print(f"[DEBUG]   Saved {os.path.basename(mat_file)}")
 
         print("[DEBUG] ===== Material properties complete =====")
@@ -598,14 +649,12 @@ def process_jbeam_files(folder_path, dds_identifier, skin_display_name, author,
             file_path = os.path.join(root_dir, file)
             print(f"[DEBUG] process_jbeam_files: processing {file_path!r}")
             with open(file_path, "r", encoding="utf-8") as f:
-                content = f.read()
+                content = with_carid(f.read(), carid) if carid else f.read()
 
-            content = re.sub(r'("authors"\s*:\s*")[^"]*(")', rf'\g<1>{author}\g<2>', content)
-            content = re.sub(r'("name"\s*:\s*")[^"]*(")', rf'\g<1>{skin_display_name}\g<2>', content)
             if dds_prefix:
                 infix_opt = rf'((?:{re.escape(key_infix)}_)?)' if key_infix else '()'
                 content = re.sub(
-                    rf'"({re.escape(dds_prefix)}_skin_){infix_opt}\w*"',
+                    rf'"({re.escape(dds_prefix)}_skin_){infix_opt}\w*"(?=\s*:)',
                     lambda m: f'"{m.group(1)}{m.group(2)}{dds_identifier}"',
                     content,
                     flags=re.IGNORECASE,
@@ -622,8 +671,7 @@ def process_jbeam_files(folder_path, dds_identifier, skin_display_name, author,
             content = re.sub(r'("name"\s*:\s*"[^"]*_extra\.skin\.)[^"]+"', _extra_name, content)
             content = re.sub(r'("mapTo"\s*:\s*"[^"]*_extra\.skin\.)[^"]+"',_extra_name, content)
 
-            if carid:
-                content = re.sub(r'(?<![a-zA-Z0-9])carid', carid, content, flags=re.IGNORECASE)
+            content = with_names(content, author, skin_display_name)
 
             with open(file_path, "w", encoding="utf-8") as f:
                 f.write(content)
@@ -645,7 +693,8 @@ def process_json_files(folder_path, vehicle_id, skin_folder_name, dds_filename, 
             print(f"[DEBUG] process_json_files: processing {file_path!r}")
             try:
                 with open(file_path, "r", encoding="utf-8") as f:
-                    data = json.loads(re.sub(r",(\s*[}\]])", r"\1", f.read()))
+                    raw = with_carid(f.read(), vehicle_id)
+                data = json.loads(re.sub(r",(\s*[}\]])", r"\1", raw))
 
                 for mat_key, mat_data in data.items():
                     if not isinstance(mat_data, dict):
@@ -654,21 +703,20 @@ def process_json_files(folder_path, vehicle_id, skin_folder_name, dds_filename, 
                     index = skin_stage_index(stages)
                     if index < len(stages) and "baseColorMap" in stages[index]:
                         old = stages[index]["baseColorMap"]
-                        new = f"vehicles/{vehicle_id}/{skin_folder_name}/{dds_filename}"
+                        new = f"vehicles/{vehicle_id}/{FOLDER_SIGN}/{dds_filename}"
                         stages[index]["baseColorMap"] = new
                         print(f"[DEBUG] Stage {index} baseColorMap [{mat_key}]: {old} → {new}")
 
-                content = json.dumps(data, indent=2)
+                content = json.dumps(data, indent=2, ensure_ascii=False)
             except json.JSONDecodeError as e:
                 print(f"[DEBUG] process_json_files: JSON parse failed for {file_path!r}: {e}, "
                       f"falling back to raw text substitution")
-                with open(file_path, "r", encoding="utf-8") as f:
-                    content = f.read()
+                content = raw
 
             content = _apply_skin_reference_regexes(content, dds_identifier)
-            content = re.sub(r'/SKINNAME/', f'/{skin_folder_name}/', content, flags=re.IGNORECASE)
+            content = re.sub(r'/SKINNAME/', f'/{FOLDER_SIGN}/', content, flags=re.IGNORECASE)
             content = re.sub(r'_skin_SKINNAME(\.\w+)', f'_skin_{dds_identifier}\\1', content, flags=re.IGNORECASE)
-            content = re.sub(r'(?<![a-zA-Z0-9])carid', vehicle_id, content, flags=re.IGNORECASE)
+            content = content.replace(FOLDER_SIGN, skin_folder_name)
 
             with open(file_path, "w", encoding="utf-8") as f:
                 f.write(content)
@@ -686,8 +734,8 @@ def process_json_files_variant_dds(
     variant_suffix="",
 ):
     car_folder   = car_skin_folder_name or skin_folder_name
-    car_dds_path = f"vehicles/{vehicle_id}/{car_folder}/{car_dds_filename}"
-    var_dds_path = f"vehicles/{vehicle_id}/{skin_folder_name}/{var_dds_filename}"
+    car_dds_path = f"vehicles/{vehicle_id}/{FOLDER_SIGN if car_folder == skin_folder_name else car_folder}/{car_dds_filename}"
+    var_dds_path = f"vehicles/{vehicle_id}/{FOLDER_SIGN}/{var_dds_filename}"
 
     print(f"[DEBUG] process_json_files_variant_dds: folder_path={folder_path!r} "
           f"vehicle_id={vehicle_id!r} skin_folder_name={skin_folder_name!r} "
@@ -701,7 +749,7 @@ def process_json_files_variant_dds(
             print(f"[DEBUG] process_json_files_variant_dds: {file_path}")
 
             with open(file_path, "r", encoding="utf-8") as f:
-                raw = f.read()
+                raw = with_carid(f.read(), vehicle_id)
             raw_clean = re.sub(r",(\s*[}\]])", r"\1", raw)
 
             try:
@@ -725,14 +773,14 @@ def process_json_files_variant_dds(
                     stages[1]["baseColorMap"] = dds_path
                     print(f"[DEBUG]   '{mat_key}' ({label}) Stage[1].baseColorMap: {old} → {dds_path}")
 
-                content = json.dumps(data, indent=2)
+                content = json.dumps(data, indent=2, ensure_ascii=False)
             else:
                 content = raw
 
             content = _apply_skin_reference_regexes(content, dds_identifier)
-            content = re.sub(r'/SKINNAME/', f'/{skin_folder_name}/', content, flags=re.IGNORECASE)
+            content = re.sub(r'/SKINNAME/', f'/{FOLDER_SIGN}/', content, flags=re.IGNORECASE)
             content = re.sub(r'_skin_SKINNAME(\.\w+)', f'_skin_{dds_identifier}\\1', content, flags=re.IGNORECASE)
-            content = re.sub(r'(?<![a-zA-Z0-9])carid', vehicle_id, content, flags=re.IGNORECASE)
+            content = content.replace(FOLDER_SIGN, skin_folder_name)
 
             with open(file_path, "w", encoding="utf-8") as f:
                 f.write(content)
@@ -911,7 +959,7 @@ def _copy_layer_textures(layer: dict, layer_idx: int, base_carid: str,
             return None, None, is_colorable
         dm_fn = f"{prefix}_b.color.png"
         pm_fn = f"{prefix}_cp.color.png"
-        dm_fn = _copy_dedup(dm_src, dest_skin_folder, dm_fn)
+        dm_fn = _copy_dedup(dm_src, dest_skin_folder, dm_fn, base=True)
         pm_fn = _copy_dedup(pm_src, dest_skin_folder, pm_fn)
         ref_body = (_dest_ref(dm_fn), _dest_ref(pm_fn))
         print(f"[DEBUG] _copy_layer_textures: colorable ref_body={ref_body}")
@@ -923,7 +971,7 @@ def _copy_layer_textures(layer: dict, layer_idx: int, base_carid: str,
             if dm_src_2 and pm_src_2:
                 dm_fn_2 = f"{prefix}_{variant_suffix}_b.color.png"
                 pm_fn_2 = f"{prefix}_{variant_suffix}_cp.color.png"
-                dm_fn_2 = _copy_dedup(dm_src_2, dest_skin_folder, dm_fn_2)
+                dm_fn_2 = _copy_dedup(dm_src_2, dest_skin_folder, dm_fn_2, base=True)
                 pm_fn_2 = _copy_dedup(pm_src_2, dest_skin_folder, pm_fn_2)
                 ref_variant = (_dest_ref(dm_fn_2), _dest_ref(pm_fn_2))
                 print(f"[DEBUG] _copy_layer_textures: colorable ref_variant={ref_variant}")
@@ -1141,14 +1189,34 @@ def _is_generated_window_split_mod(root: str, base_carid: str) -> bool:
         return False
 
 
+_without_mods_folder = threading.local()
+
+
+@contextlib.contextmanager
+def without_mods_folder():
+    _without_mods_folder.on = True
+    try:
+        yield
+    finally:
+        _without_mods_folder.on = False
+
+
 def _installed_vehicle_mod_roots(mods_folder: str, base_carid: str) -> list[str]:
-    if not mods_folder or not os.path.isdir(mods_folder):
+    if not mods_folder or not os.path.isdir(mods_folder) or getattr(_without_mods_folder, "on", False):
         return []
 
     roots: list[str] = []
     seen: set[str] = set()
+    links = mod_output.current()
+    replaced = links.replaces if links else ""
+
+    def goes(root: str) -> bool:
+        return (bool(replaced) and os.path.basename(root).casefold() == os.path.basename(replaced).casefold()
+                and os.path.samefile(root, replaced))
 
     def add_root(root: str) -> None:
+        if goes(root):
+            return
         if _is_generated_window_split_mod(root, base_carid):
             print(f"[DEBUG] _installed_vehicle_mod_roots: skipping generated window-split mod {root!r}")
             return
@@ -1175,6 +1243,8 @@ def _installed_vehicle_mod_roots(mods_folder: str, base_carid: str) -> list[str]
                 add_root(entry.path)
             continue
         if not entry.is_file(follow_symlinks=False) or not entry.name.casefold().endswith(".zip"):
+            continue
+        if goes(entry.path):
             continue
         try:
             if not zipfile.is_zipfile(entry.path):
@@ -1252,8 +1322,8 @@ def _load_window_materials(base_carid: str) -> dict[str, dict]:
 
 def _load_glass_materials(base_carid: str) -> tuple[dict[str, dict], dict[str, dict]]:
     from core.window_targets import (
-        _names_window, breaking_window_materials, is_translucent, is_window_material,
-        shape_meshes, vehicle_shapes,
+        _names_window, borrowed_windows, breaking_window_materials, is_translucent,
+        is_window_material, shape_meshes, vehicle_shapes,
     )
 
     try:
@@ -1263,6 +1333,7 @@ def _load_glass_materials(base_carid: str) -> tuple[dict[str, dict], dict[str, d
         return {}, {}
     try:
         dae_paths = vehicle_shapes(vfs, base_carid)
+        borrowed = borrowed_windows(vfs, base_carid)
         jbeam_paths = vfs.files(f"vehicles/{base_carid}/", ".jbeam")
         material_paths = [
             path for path in vfs.files("vehicles/", "materials.json")
@@ -1274,7 +1345,7 @@ def _load_glass_materials(base_carid: str) -> tuple[dict[str, dict], dict[str, d
                 os.path.normcase(os.path.abspath(root))
                 for root in vfs.roots
             ),
-            tuple(vfs.stamps(dae_paths + material_paths + jbeam_paths)),
+            tuple(vfs.stamps([*dae_paths, *borrowed, *material_paths, *jbeam_paths])),
         )
         if cache_key in _window_material_cache:
             return _window_material_cache[cache_key]
@@ -1288,6 +1359,12 @@ def _load_glass_materials(base_carid: str) -> tuple[dict[str, dict], dict[str, d
                 candidates.setdefault(mesh["material"].casefold(), set()).add(
                     (mesh["node_name"], mesh["parents"])
                 )
+        for vpath, names in borrowed.items():
+            for mesh in shape_meshes(vfs, vpath):
+                if mesh["node_name"].casefold() in names:
+                    candidates.setdefault(mesh["material"].casefold(), set()).add(
+                        (mesh["node_name"], mesh["parents"])
+                    )
         breaking = breaking_window_materials(
             (vfs.read(path).decode("utf-8-sig", errors="replace") for path in jbeam_paths),
             base_carid,
@@ -1404,13 +1481,11 @@ def _skin_material_ending(mat_data: dict) -> str:
     return "skin"
 
 
-def _window_skin_material(source_name: str, source_definition: dict,
-                          skin_id: str, ending: str = "skin") -> tuple[str, dict]:
-    material_name = f"{source_name}.{ending}.{skin_id}"
+def _window_skin_material(material_name: str, source_definition: dict) -> dict:
     definition = copy.deepcopy(source_definition)
-    definition["name"] = material_name
-    definition["mapTo"] = material_name
-    return material_name, definition
+    definition.pop("persistentId", None)
+    definition["name"] = definition["mapTo"] = material_name
+    return definition
 
 
 def _active_stage_count(material: dict) -> int:
@@ -1546,10 +1621,10 @@ def _inject_custom_layers(
     dest_skin_folder,
     variant_suffix="",
     window_target_materials=None,
-    window_material_overrides=None,
     window_inside_materials=None,
     skin_id="",
     all_window_materials=None,
+    pane_materials=None,
 ):
     layers = skin_data.get("custom_layers") or []
     if not layers:
@@ -1592,8 +1667,9 @@ def _inject_custom_layers(
         dict(_load_window_materials(base_carid)) if window_layer_indexes else {}
     )
     window_target_materials = window_target_materials or {}
-    if window_layer_indexes and window_material_overrides:
-        window_materials.update(window_material_overrides)
+    pane_materials = pane_materials or {}
+    if window_layer_indexes:
+        window_materials.update(dict.fromkeys(pane_materials))
     if window_layer_indexes and not window_materials:
         raise FileNotFoundError(
             f"No compatible window material found for '{base_carid}'. "
@@ -1788,19 +1864,22 @@ def _inject_custom_layers(
                     return source_name in all_window_materials
                 return not key or window_target_materials.get(key) == source_name
 
-            for source_name, source_definition in window_materials.items():
+            versions = [
+                (source_name, material_name, definition)
+                for source_name, source_definition in window_materials.items()
+                for material_name, definition in pane_materials.get(
+                    source_name, {f"{source_name}.{ending}.{skin_id}": source_definition}).items()
+            ]
+            for source_name, material_name, definition in versions:
                 material_layer_indexes = [
                     idx for idx in window_layer_indexes
                     if _uses_material(layers[idx], source_name)
                 ]
                 if not material_layer_indexes:
                     continue
-                material_name = f"{source_name}.{ending}.{skin_id}"
                 material = mat_data.get(material_name)
                 if not isinstance(material, dict):
-                    material_name, material = _window_skin_material(
-                        source_name, source_definition, skin_id, ending
-                    )
+                    material = _window_skin_material(material_name, definition)
                 stages = material.get("Stages")
                 if not isinstance(stages, list) or not stages:
                     print(f"[WARNING] _inject_custom_layers: window material {material_name!r} has no stages")
@@ -1858,7 +1937,7 @@ def _inject_custom_layers(
 
         if modified:
             with open(mat_file, "w", encoding="utf-8") as fh:
-                json.dump(mat_data, fh, indent=2)
+                json.dump(mat_data, fh, indent=2, ensure_ascii=False)
             print(f"[DEBUG]   Saved {os.path.basename(mat_file)}")
 
     if window_layer_indexes and not set(window_layer_indexes).issubset(applied_window_layers):
@@ -1984,7 +2063,7 @@ def apply_emissive_glow(skin_data, base_carid, skin_folder, dest_skin_folder, va
 
         if modified:
             with open(mat_file, "w", encoding="utf-8") as fh:
-                json.dump(mat_data, fh, indent=2)
+                json.dump(mat_data, fh, indent=2, ensure_ascii=False)
             print(f"[DEBUG]   Saved {os.path.basename(mat_file)}")
 
     if failed_files:
@@ -1997,13 +2076,18 @@ def apply_emissive_glow(skin_data, base_carid, skin_folder, dest_skin_folder, va
     return True
 
 
-def generate_mod(
-    mod_name, vehicle_id, skin_display_name, dds_path,
+def generate_mod(*args, **kwargs):
+    with mod_output.links() as textures:
+        return _generate_mod(textures, *args, **kwargs)
+
+
+def _generate_mod(
+    textures, mod_name, vehicle_id, skin_display_name, dds_path,
     output_path=None, progress_callback=None, author=None,
 ):
     print(f"\n{'='*60}\nSINGLE SKIN MOD GENERATION\n{'='*60}")
     mod_name      = sanitize_mod_name(mod_name)
-    template_path = _find_normal_template(vehicle_id)
+    template_path = find_template_dir(vehicle_id)
     print(f"[DEBUG] generate_mod: mod_name={mod_name!r} vehicle_id={vehicle_id!r} "
           f"skin_display_name={skin_display_name!r} dds_path={dds_path!r} "
           f"template_path={template_path!r}")
@@ -2036,7 +2120,7 @@ def generate_mod(
         mods_path = output_path or get_beamng_mods_path()
         os.makedirs(mods_path, exist_ok=True)
         zip_path = os.path.join(mods_path, f"{mod_name}.zip")
-        zip_folder(temp_dir, zip_path)
+        mod_output.pack(temp_dir, zip_path, textures)
         print(f"[DEBUG] generate_mod: complete, zip_path={zip_path!r}")
         if progress_callback: progress_callback(1.0)
         return zip_path
@@ -2046,9 +2130,20 @@ def generate_mod(
             print(f"[DEBUG] generate_mod: removed temp_dir {temp_dir!r}")
 
 
-def generate_multi_skin_mod(project_data, output_path=None, progress_callback=None, unpacked=False):
+def generate_multi_skin_mod(project_data, output_path=None, progress_callback=None, unpacked=False, overwrite=False,
+                            goes_into=""):
+    with mod_output.links() as textures:
+        return _generate_multi_skin_mod(textures, project_data, output_path, progress_callback, unpacked, overwrite,
+                                        goes_into)
+
+
+_SKINS_DONE = 0.3
+
+
+def _generate_multi_skin_mod(textures, project_data, output_path, progress_callback, unpacked, overwrite, goes_into):
     print(f"\n{'='*60}\nMULTI-SKIN MOD GENERATION\n{'='*60}")
 
+    name_rules.check_project(project_data)
     mod_name    = sanitize_mod_name(project_data["mod_name"])
     author      = project_data.get("author", "Unknown")
     cars        = project_data["cars"]
@@ -2058,8 +2153,15 @@ def generate_multi_skin_mod(project_data, output_path=None, progress_callback=No
     print(f"Mod:    {mod_name}")
     print(f"Author: {author}")
     print(f"Cars:   {total_cars}   Skins: {total_skins}")
-    print(f"[DEBUG] generate_multi_skin_mod: unpacked={unpacked} output_path={output_path!r} "
+    print(f"[DEBUG] generate_multi_skin_mod: unpacked={unpacked} overwrite={overwrite} output_path={output_path!r} "
           f"car_instance_ids={list(cars.keys())}")
+
+    there = os.path.join(output_path or get_beamng_mods_path(), mod_name if unpacked else f"{mod_name}.zip")
+    name_rules.check_paths(there, (), not unpacked)
+    if overwrite:
+        if os.path.lexists(there):
+            mod_output.check_replaceable(there)
+            textures.replaces = there
 
     try:
         from core.config import is_rebadge_suffix as _dup_is_rebadge_suffix
@@ -2079,15 +2181,16 @@ def generate_multi_skin_mod(project_data, output_path=None, progress_callback=No
                 folder = f"{_vsuffix.lower()}/{sanitize_folder_name(skin['name'])}"
             else:
                 folder = sanitize_folder_name(skin["name"]) + (_vsuffix if _vsuffix else "")
-            if folder in seen_folders:
+            key = folder.lower()
+            if key in seen_folders:
                 raise ValueError(
                     f"Vehicle '{base_carid}' has two skins that produce the same "
                     f"folder name '{folder}':\n"
-                    f"  • {seen_folders[folder]!r}\n"
+                    f"  • {seen_folders[key]!r}\n"
                     f"  • {skin['name']!r}\n\n"
                     f"Please give each skin a unique name."
                 )
-            seen_folders[folder] = skin["name"]
+            seen_folders[key] = skin["name"]
 
     temp_dir = tempfile.mkdtemp()
     print(f"Temp:   {temp_dir}")
@@ -2098,6 +2201,7 @@ def generate_multi_skin_mod(project_data, output_path=None, progress_callback=No
         window_keys_by_carid: dict[str, set[str]] = {}
         all_windows_carids: set[str] = set()
         inside_keys_by_carid: dict[str, set[str]] = {}
+        names_by_carid: dict[str, tuple] = {}
         for car_instance_id, car_info in cars.items():
             base_carid = car_info.get("base_carid", car_instance_id)
             for skin in car_info.get("skins", []):
@@ -2138,18 +2242,18 @@ def generate_multi_skin_mod(project_data, output_path=None, progress_callback=No
 
         own_panes_by_carid: dict[str, set[str]] = {}
         for base_carid in all_windows_carids:
-            from core.window_targets import windows_beside_lamps
+            from core.window_targets import windows_needing_panes
 
-            windows = windows_beside_lamps(base_carid)
+            windows = windows_needing_panes(base_carid, base_carid in window_targets_by_carid)
             if windows:
                 own_panes_by_carid[base_carid] = set(windows)
                 window_targets_by_carid.setdefault(base_carid, {}).update(windows)
 
-        window_panes_by_carid = {}
+        window_artwork_by_carid = {}
         for base_carid, targets in window_targets_by_carid.items():
             from core.window_parts import create_window_parts
 
-            window_panes_by_carid[base_carid] = create_window_parts(
+            window_artwork_by_carid[base_carid] = create_window_parts(
                 base_carid, targets, mod_name, temp_dir,
                 inside_keys=inside_keys_by_carid.get(base_carid, set()),
             )
@@ -2188,10 +2292,7 @@ def generate_multi_skin_mod(project_data, output_path=None, progress_callback=No
                   f"{f' [{variant_suffix}]' if is_variant else ''}"
                   f" ({len(skins)} skins) ---")
 
-            if is_variant:
-                template_path = _find_variant_template(base_carid, variant_suffix)
-            else:
-                template_path = _find_normal_template(base_carid)
+            template_path = find_template_dir(base_carid, variant_suffix if is_variant else "")
 
             if not os.path.exists(template_path):
                 raise MissingTemplateError(base_carid, variant_suffix, template_path,
@@ -2208,9 +2309,14 @@ def generate_multi_skin_mod(project_data, output_path=None, progress_callback=No
             except ImportError:
                 addon_id_suffix = ""
 
+            if base_carid not in names_by_carid:
+                there = _skin_part_names(os.path.join(goes_into, "vehicles", base_carid)) if goes_into else ()
+                names_by_carid[base_carid] = (*_names_of_the_game(base_carid), {name.lower() for name in there})
+            game_parts, game_configs, mod_parts = names_by_carid[base_carid]
+
             for skin_idx, skin in enumerate(skins):
                 skin_name    = skin["name"]
-                skin_id      = sanitize_skin_id(skin_name) + addon_id_suffix
+                skin_id      = skin_id_of(skin_name) + addon_id_suffix
                 if is_rebadge:
                     skin_folder = f"{variant_suffix.lower()}/{sanitize_folder_name(skin_name)}"
                 else:
@@ -2295,10 +2401,13 @@ def generate_multi_skin_mod(project_data, output_path=None, progress_callback=No
                             dds_filename, dds_identifier,
                         )
 
+                _separate_skin_parts(dest_skin_folder, variant_suffix, game_parts, mod_parts)
+
                 if "config_data" in skin:
                     print("  → Config data...")
                     ok = process_skin_config_data(
-                        skin, base_carid, skin_folder, temp_dir, template_path
+                        skin, base_carid, skin_folder, temp_dir, template_path,
+                        game_configs, seen_folders_by_carid[base_carid],
                     )
                     if not ok:
                         print(f"  [WARNING] Config data failed for {skin_folder}")
@@ -2323,7 +2432,9 @@ def generate_multi_skin_mod(project_data, output_path=None, progress_callback=No
 
                 if skin.get("custom_layers"):
                     print("  → Custom layers...")
-                    panes = window_panes_by_carid.get(base_carid, {})
+                    artwork = window_artwork_by_carid.get(base_carid)
+                    panes = artwork.panes if artwork else {}
+                    artwork_id = f"{skin_folder}/{skin_id}"
                     ok = _inject_custom_layers(
                         skin, base_carid, skin_folder, dest_skin_folder,
                         variant_suffix=variant_suffix, skin_id=skin_id,
@@ -2337,37 +2448,30 @@ def generate_multi_skin_mod(project_data, output_path=None, progress_callback=No
                             key: pane["inside_material"]
                             for key, pane in panes.items() if pane.get("inside_material")
                         },
-                        window_material_overrides={
-                            **{pane["material"]: pane["definition"]
-                               for pane in panes.values()},
-                            **{pane["inside_material"]: pane["inside_definition"]
-                               for pane in panes.values() if pane.get("inside_material")},
-                        },
+                        pane_materials=artwork.materials_for(artwork_id) if artwork else {},
                     )
                     if not ok:
                         print(f"  [WARNING] Custom layer injection failed for {skin_folder}")
-                    window_parts_for_skin = {
-                        panes[layer["glass_target"]]["part"]: panes[layer["glass_target"]]["part_label"]
-                        for layer in skin["custom_layers"]
-                        if layer.get("apply_to_glass")
-                        and layer.get("glass_target") in panes
-                        and panes[layer["glass_target"]].get("part")
+                    covered = {
+                        layer["glass_target"] for layer in skin["custom_layers"]
+                        if layer.get("apply_to_glass") and layer.get("glass_target") in panes
                     }
                     if any(layer.get("apply_to_glass") and not layer.get("glass_target")
                            for layer in skin["custom_layers"]):
-                        for key in own_panes_by_carid.get(base_carid, ()):
-                            if panes[key].get("part"):
-                                window_parts_for_skin[panes[key]["part"]] = panes[key]["part_label"]
-                    if window_parts_for_skin:
-                        from core.window_parts import add_window_slots
+                        covered |= own_panes_by_carid.get(base_carid, set())
+                    if covered:
+                        from core.window_parts import add_window_slot
 
-                        add_window_slots(dest_skin_folder, window_parts_for_skin)
+                        add_window_slot(dest_skin_folder, artwork.part_for(covered, artwork_id))
+
+                which = f"{author}|{mod_name}|{base_carid}|{skin_folder}".encode("utf-8")
+                _own_skin_name(dest_skin_folder, skin_id, f"{skin_id}_{hashlib.sha256(which).hexdigest()[:10]}")
 
                 _write_bss_watermark(dest_skin_folder, mod_name, author)
 
                 processed_skins += 1
                 if progress_callback:
-                    progress_callback(0.1 + (processed_skins / total_skins) * 0.75)
+                    progress_callback((processed_skins / total_skins) * _SKINS_DONE)
 
         print(f"[DEBUG] generate_multi_skin_mod: all {processed_skins}/{total_skins} skin(s) processed")
 
@@ -2398,20 +2502,23 @@ def generate_multi_skin_mod(project_data, output_path=None, progress_callback=No
         print(f"[DEBUG] generate_multi_skin_mod: dds_renamed={len(dds_results['renamed'])} "
               f"dds_already_correct={len(dds_results['already_correct'])} "
               f"dds_errors={len(dds_results['errors'])}")
-        if progress_callback:
-            progress_callback(0.9)
+        def written(part):
+            if progress_callback:
+                progress_callback(_SKINS_DONE + part * (1 - _SKINS_DONE))
 
         mods_path = output_path or get_beamng_mods_path()
         os.makedirs(mods_path, exist_ok=True)
 
         if unpacked:
             dest_folder = os.path.join(mods_path, mod_name)
-            if os.path.exists(dest_folder):
+            if os.path.exists(dest_folder) and not overwrite:
                 raise FileExistsError(
                     f"A mod folder named '{mod_name}' already exists.\n"
                     f"Please choose a different name or delete the existing folder."
                 )
-            shutil.copytree(temp_dir, dest_folder)
+            name_rules.check_paths(dest_folder, (os.path.relpath(os.path.join(root, name), temp_dir)
+                                            for root, _folders, files in os.walk(temp_dir) for name in files), False)
+            mod_output.write_folder(temp_dir, dest_folder, textures, written)
             if progress_callback:
                 progress_callback(1.0)
             print("\n✓ Multi-skin mod created (unpacked)!")
@@ -2421,7 +2528,7 @@ def generate_multi_skin_mod(project_data, output_path=None, progress_callback=No
             return dest_folder
         else:
             zip_path = os.path.join(mods_path, f"{mod_name}.zip")
-            if os.path.exists(zip_path):
+            if os.path.exists(zip_path) and not overwrite:
                 raise FileExistsError(
                     f"A mod named '{mod_name}.zip' already exists.\n"
                     f"Please choose a different name or delete the existing file."
@@ -2430,7 +2537,7 @@ def generate_multi_skin_mod(project_data, output_path=None, progress_callback=No
             for root, _, files in os.walk(temp_dir):
                 for file in files:
                     print(f"[DEBUG]   {os.path.relpath(os.path.join(root, file), temp_dir)}")
-            zip_folder(temp_dir, zip_path)
+            mod_output.pack(temp_dir, zip_path, textures, written)
             if progress_callback:
                 progress_callback(1.0)
             print("\n✓ Multi-skin mod created!")

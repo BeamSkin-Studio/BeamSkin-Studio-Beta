@@ -166,12 +166,11 @@ def _format_version_string(raw: str) -> str:
     if len(parts) >= 3:
         major, minor, patch = parts[0], parts[1], parts[2]
         if len(parts) >= 4:
-            try:
+            if parts[3].strip().isdigit():
                 build  = int(parts[3])
                 status = "Beta" if build == 0 else f"Build {build}"
-            except ValueError as _exc:
-                print(f"[WARNING] _format_version_string: {type(_exc).__name__}: {_exc}")
-                status = parts[3].capitalize()
+            else:
+                status = parts[3].strip().capitalize()
         else:
             status = "Stable"
         result = f"{major}.{minor}.{patch}.{status}"
@@ -241,6 +240,7 @@ CURRENT_VERSION = read_version()
 _app_instance      = None
 _colors            = None
 _pending_signaller = None
+newest_release     = ""
 
 def set_app_instance(app, colors):
     global _app_instance, _colors
@@ -2047,6 +2047,8 @@ def _check_for_updates_impl(on_done=None, ignore_skip: bool = False):
             latest, _zip_url = fetch_latest_release()
             log.debug("Remote: %s  zip: %s", latest, _zip_url)
             if is_newer_version(latest, CURRENT_VERSION):
+                global newest_release
+                newest_release = latest
                 log.debug("UPDATE AVAILABLE: %s → %s", CURRENT_VERSION, latest)
                 log.debug("========== UPDATE CHECK COMPLETE ==========")
                 signaller.update_available.emit(latest)

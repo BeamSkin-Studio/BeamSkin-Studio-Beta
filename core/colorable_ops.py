@@ -1,19 +1,21 @@
 
 from __future__ import annotations
 
+import hashlib
 import os
 import shutil
 import json
 import re
 
+from core import base_map, mod_output
 from core.config import is_variant_material, material_match_prefix
 from core.skin_stages import skin_stage_index, uses_second_uv
 
 _copied_file_cache: dict[str, dict[str, str]] = {}
 
 
-def _copy_dedup(src: str, dest_folder: str, dest_filename: str) -> str:
-    src_key = os.path.normcase(os.path.abspath(src))
+def _copy_dedup(src: str, dest_folder: str, dest_filename: str, base: bool = False) -> str:
+    src_key = os.path.normcase(os.path.abspath(src)) + ("|base" if base else "")
     folder_cache = _copied_file_cache.setdefault(dest_folder, {})
 
     existing_fn = folder_cache.get(src_key)
@@ -24,7 +26,7 @@ def _copy_dedup(src: str, dest_folder: str, dest_filename: str) -> str:
                   f"{existing_fn} (skipped duplicate copy as {dest_filename})")
             return existing_fn
 
-    shutil.copy2(src, os.path.join(dest_folder, dest_filename))
+    (base_map if base else mod_output).place(src, os.path.join(dest_folder, dest_filename))
     folder_cache[src_key] = dest_filename
     print(f"[DEBUG] _copy_dedup: copied {src!r} -> {os.path.join(dest_folder, dest_filename)!r}")
     return dest_filename
@@ -38,11 +40,37 @@ def reset_copy_dedup_cache(dest_folder: str | None = None) -> None:
         _copied_file_cache.pop(dest_folder, None)
 
 
+FOLDER_SIGN = "\ue000"
+_CARID = re.compile(r"(?<![a-zA-Z0-9])carid", re.IGNORECASE)
+
+
+def with_carid(content: str, vehicle_id: str) -> str:
+    return _CARID.sub(lambda _m: vehicle_id, content)
+
+
+def with_names(content: str, author, skin_name, plain_names: bool = True) -> str:
+    def quoted(text):
+        return json.dumps(str(text), ensure_ascii=False)[1:-1]
+    if author:
+        content = re.sub(r'("authors"\s*:\s*")[^"]*(")', lambda m: m.group(1) + quoted(author) + m.group(2), content)
+    if skin_name:
+        which = r'("name"\s*:\s*")[^"]*(")' if plain_names else r'("name"\s*:\s*")(?![^"]*\.skin\.)[^"]*(")'
+        content = re.sub(which, lambda m: m.group(1) + quoted(skin_name) + m.group(2), content)
+    return content
+
+
 def sanitize_skin_id(name: str) -> str:
     name = name.replace(" ", "")
     result = re.sub(r"[^a-zA-Z0-9\-]", "", name)
     print(f"[DEBUG] sanitize_skin_id: -> {result!r}")
     return result
+
+
+def skin_id_of(name: str) -> str:
+    found = sanitize_skin_id(name)
+    if not found or (not re.search("[A-Za-z]", found) and any(c.isalpha() for c in name)):
+        found = f"Skin{found}n{hashlib.sha256(name.encode('utf-8', 'replace')).hexdigest()[:6]}"
+    return found
 
 
 _ILLEGAL_WIN_CHARS = re.compile(r'[\\/:*?"<>|]')
@@ -51,7 +79,7 @@ def sanitize_folder_name(name: str) -> str:
     name = name.replace(" ", "_")
     name = _ILLEGAL_WIN_CHARS.sub("", name)
     name = re.sub(r"_+", "_", name)
-    result = name.strip("_")
+    result = re.sub(r"\.(pc|json|jbeam|dds|png|jpe?g|dae|cdae|lua|zip)$", r"_\1", name.strip("_"), flags=re.I)
     print(f"[DEBUG] sanitize_folder_name: -> {result!r}")
     return result
 
@@ -64,7 +92,7 @@ def _copy_texture_files(data_map_source, color_map_source, dest_folder, skin_id)
     color_map_fn = f"{skin_id}_cp.color.png"
 
     if data_map_source and os.path.exists(data_map_source):
-        data_map_fn = _copy_dedup(data_map_source, dest_folder, data_map_fn)
+        data_map_fn = _copy_dedup(data_map_source, dest_folder, data_map_fn, base=True)
         print(f"[DEBUG] Copied data map: {data_map_source} -> {os.path.join(dest_folder, data_map_fn)}")
     else:
         print(f"[WARNING] data map source not found: {data_map_source}")
@@ -93,7 +121,7 @@ def _copy_texture_files_variant(
     var_palette_fn = f"{skin_id}_{variant_suffix}_cp.color.png"
 
     if data_map_source and os.path.exists(data_map_source):
-        car_data_fn = _copy_dedup(data_map_source, dest_folder, car_data_fn)
+        car_data_fn = _copy_dedup(data_map_source, dest_folder, car_data_fn, base=True)
         print(f"[DEBUG] Copied car body – data map: {car_data_fn}")
     else:
         print(f"[WARNING] Source not found for car body – data map: {data_map_source}")
@@ -105,7 +133,7 @@ def _copy_texture_files_variant(
         print(f"[WARNING] Source not found for car body – palette map: {color_map_source}")
 
     if data_map_source_2 and os.path.exists(data_map_source_2):
-        var_data_fn = _copy_dedup(data_map_source_2, dest_folder, var_data_fn)
+        var_data_fn = _copy_dedup(data_map_source_2, dest_folder, var_data_fn, base=True)
         print(f"[DEBUG] Copied {variant_suffix} body – data map: {var_data_fn}")
     else:
         print(f"[WARNING] Source not found for {variant_suffix} body – data map: {data_map_source_2}")
@@ -150,8 +178,10 @@ def _process_jbeam_files(folder_path, vehicle_id, skin_id,
             with open(file_path, "r", encoding="utf-8") as fh:
                 content = fh.read()
 
+            content = with_carid(content, vehicle_id) if vehicle_id else content
             content = _apply_skin_reference_regexes(content, skin_id)
-            content = re.sub(r'_skin_SKINNAME\w*', f'_skin_{skin_id}',
+            content = re.sub(r'(_skin_(?:[A-Za-z0-9]+_)?)SKINNAME\w*',
+                             lambda m: m.group(1) + skin_id,
                              content, flags=re.IGNORECASE)
             content = re.sub(r'("globalSkin"\s*:\s*")SKINNAME\w*(")',
                              lambda m: m.group(1) + skin_id + m.group(2),
@@ -160,20 +190,9 @@ def _process_jbeam_files(folder_path, vehicle_id, skin_id,
                              lambda m: m.group(1) + skin_id + m.group(2),
                              content, flags=re.IGNORECASE)
 
-            if author_name:
-                content = re.sub(r'("authors"\s*:\s*")[^"]*"',
-                                 rf'\g<1>{author_name}"', content)
-            else:
+            if not author_name:
                 print(f"[WARNING] author_name not provided — author left unchanged in {file_path}")
-            if skin_name:
-                content = re.sub(
-                    r'("name"\s*:\s*")(?![^"]*\.skin\.)[^"]*"',
-                    rf'\g<1>{skin_name}"', content,
-                )
-
-            if vehicle_id:
-                content = re.sub(r'(?<![a-zA-Z0-9])carid', vehicle_id,
-                                 content, flags=re.IGNORECASE)
+            content = with_names(content, author_name, skin_name, plain_names=False)
 
             with open(file_path, "w", encoding="utf-8") as fh:
                 fh.write(content)
@@ -185,13 +204,11 @@ def _apply_skin_id_regexes(content: str, skin_id: str,
     print(f"[DEBUG] _apply_skin_id_regexes: skin_id={skin_id!r} "
           f"skin_folder_name={skin_folder_name!r} vehicle_id={vehicle_id!r}")
     content = _apply_skin_reference_regexes(content, skin_id)
-    content = re.sub(r'/SKINNAME/', f'/{skin_folder_name}/',
+    content = re.sub(r'/SKINNAME/', f'/{FOLDER_SIGN}/',
                      content, flags=re.IGNORECASE)
     content = re.sub(r'_skin_SKINNAME(\.[^"]+)', f'_skin_{skin_id}\\1',
                      content, flags=re.IGNORECASE)
-    content = re.sub(r'(?<![a-zA-Z0-9])carid', vehicle_id,
-                     content, flags=re.IGNORECASE)
-    return content
+    return content.replace(FOLDER_SIGN, skin_folder_name)
 
 
 def _put_colorable_maps(stages: list, data_path: str, palette_path: str) -> None:
@@ -214,8 +231,8 @@ def _process_json_files(
     folder_path, vehicle_id, skin_folder_name,
     data_map_filename, color_map_filename, skin_id,
 ):
-    data_path    = f"vehicles/{vehicle_id}/{skin_folder_name}/{data_map_filename}"
-    palette_path = f"vehicles/{vehicle_id}/{skin_folder_name}/{color_map_filename}"
+    data_path    = f"vehicles/{vehicle_id}/{FOLDER_SIGN}/{data_map_filename}"
+    palette_path = f"vehicles/{vehicle_id}/{FOLDER_SIGN}/{color_map_filename}"
 
     print(f"[DEBUG] _process_json_files: folder_path={folder_path!r} vehicle_id={vehicle_id!r} "
           f"data_path={data_path!r} palette_path={palette_path!r}")
@@ -227,7 +244,7 @@ def _process_json_files(
             file_path = os.path.join(root_dir, filename)
 
             with open(file_path, "r", encoding="utf-8") as fh:
-                raw = fh.read()
+                raw = with_carid(fh.read(), vehicle_id)
             raw_clean = re.sub(r',(\s*[}\]])', r'\1', raw)
             try:
                 data = json.loads(raw_clean); parsed_ok = True
@@ -242,7 +259,7 @@ def _process_json_files(
                     if not isinstance(stages, list):
                         continue
                     _put_colorable_maps(stages, data_path, palette_path)
-                content = json.dumps(data, indent=2)
+                content = json.dumps(data, indent=2, ensure_ascii=False)
             else:
                 content = raw
 
@@ -258,10 +275,10 @@ def _process_json_files_variant(
     var_data_filename,   var_palette_filename,
     skin_id, variant_suffix,
 ):
-    car_data_path    = f"vehicles/{vehicle_id}/{skin_folder_name}/{car_data_filename}"
-    car_palette_path = f"vehicles/{vehicle_id}/{skin_folder_name}/{car_palette_filename}"
-    var_data_path    = f"vehicles/{vehicle_id}/{skin_folder_name}/{var_data_filename}"
-    var_palette_path = f"vehicles/{vehicle_id}/{skin_folder_name}/{var_palette_filename}"
+    car_data_path    = f"vehicles/{vehicle_id}/{FOLDER_SIGN}/{car_data_filename}"
+    car_palette_path = f"vehicles/{vehicle_id}/{FOLDER_SIGN}/{car_palette_filename}"
+    var_data_path    = f"vehicles/{vehicle_id}/{FOLDER_SIGN}/{var_data_filename}"
+    var_palette_path = f"vehicles/{vehicle_id}/{FOLDER_SIGN}/{var_palette_filename}"
 
     print(f"[DEBUG] _process_json_files_variant: folder_path={folder_path!r} "
           f"vehicle_id={vehicle_id!r} variant_suffix={variant_suffix!r} "
@@ -275,7 +292,7 @@ def _process_json_files_variant(
             print(f"[DEBUG] Processing variant json: {file_path}")
 
             with open(file_path, "r", encoding="utf-8") as fh:
-                raw = fh.read()
+                raw = with_carid(fh.read(), vehicle_id)
             raw_clean = re.sub(r',(\s*[}\]])', r'\1', raw)
             try:
                 data = json.loads(raw_clean); parsed_ok = True
@@ -299,7 +316,7 @@ def _process_json_files_variant(
 
                     _put_colorable_maps(stages, d_path, p_path)
 
-                content = json.dumps(data, indent=2)
+                content = json.dumps(data, indent=2, ensure_ascii=False)
             else:
                 content = raw
 
@@ -366,7 +383,7 @@ def _process_material_properties(folder_path, material_props, skin_id):
 
             if modified:
                 with open(mat_file, "w", encoding="utf-8") as fh:
-                    json.dump(mat_data, fh, indent=2)
+                    json.dump(mat_data, fh, indent=2, ensure_ascii=False)
 
         print("[DEBUG] ===== _process_material_properties complete =====")
 

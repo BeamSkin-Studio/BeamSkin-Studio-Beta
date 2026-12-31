@@ -6,6 +6,8 @@ import struct
 
 import numpy as np
 
+from core import mod_output
+
 _MARKED = {71: 72, 70: 72, 74: 75, 73: 75, 77: 78, 76: 78, 98: 99, 97: 99}
 _UNMARKED = {72: 71, 75: 74, 78: 77, 99: 98}
 _FOURCC = {b"DXT1": 72, b"DXT2": 75, b"DXT3": 75, b"DXT4": 78, b"DXT5": 78}
@@ -86,20 +88,25 @@ def copy_texture(src: str, dst: str, color: bool) -> None:
         raise shutil.SameFileError(f"{src!r} and {dst!r} are the same file")
     with open(src, "rb") as source:
         head = source.read(_HEAD + _DX10.size)
-        found = marked_head(head, color)
-        if found is not None:
-            new, start = found
-            source.seek(start)
-            with open(dst, "wb") as out:
-                out.write(new)
-                shutil.copyfileobj(source, out, 1 << 24)
-            print(f"[DEBUG] copy_texture: marked as {'colours' if color else 'data'}: {src!r}")
-            return
+    found = marked_head(head, color)
+    if found is not None:
+        mod_output.place(src, dst, *found)
+        print(f"[DEBUG] copy_texture: marked as {'colours' if color else 'data'}: {src!r}")
+        return
     plain = plain_texels(src) if _is_flat(head) else None
     if plain is not None:
         texels, order = plain
         if all(side & (side - 1) == 0 for side in texels.shape[:2]):
-            _write_bc7(texels, order, dst, color)
+            links = mod_output.current()
+            if links is None:
+                _write_bc7(texels, order, dst, color)
+            else:
+                key = os.path.normcase(os.path.abspath(src)), color
+                if key not in links.made:
+                    made = os.path.join(links.folder(), f"{len(links.made)}.dds")
+                    _write_bc7(texels, order, made, color)
+                    links.made[key] = made
+                mod_output.place(links.made[key], dst)
             print(f"[DEBUG] copy_texture: uncompressed, written as BC7: {src!r}")
             return
-    shutil.copy2(src, dst)
+    mod_output.place(src, dst)

@@ -1,0 +1,20 @@
+{
+  "Configuration": "SKIN NAME",
+  "Config Type": "Factory",
+  "Description": "DESCRIPTION",
+  "Drivetrain": "RWD",
+  "Transmission": "Automatic",
+  "Fuel Type": "Diesel",
+  "Induction Type": "Turbo",
+  "Propulsion": "ICE",
+  "Power": 705,
+  "PowerPeakRPM": 1500,
+  "Torque": 3570,
+  "TorquePeakRPM": "850 - 1350",
+  "Weight": 45576,
+  "Weight/Power": 64.6468,
+  "Top Speed": 21.2468,
+  "Off-Road Score": 45,
+  "Value": 800000,
+  "Population": 0
+}

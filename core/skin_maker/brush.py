@@ -11,9 +11,10 @@ import numpy as np
 from PySide6.QtCore import QRect
 from PySide6.QtGui import QColor
 
-from core.skin_maker import brush_tips, patterns
-from core.skin_maker.blend import blend
-from core.skin_maker.tiles import (DEST_IN, DEST_OUT, TILE, Surface, draw, empty, keys_in, mix, premultiplied, straight)
+from core.skin_maker import brush_tips, depth, fast, patterns
+from core.skin_maker.blend import blend, fast_mode, wide_mode
+from core.skin_maker.fast import kinds, wide
+from core.skin_maker.tiles import (DEST_IN, DEST_OUT, TILE, Cell, Surface, draw, empty, keys_in, mix, premultiplied, solid_cell, straight)
 
 PAINT, ERASE, CLONE, SMUDGE = "paint", "erase", "clone", "smudge"
 HEAL, BLUR, SHARPEN, DODGE, BURN, SPONGE, RECOLOR = "heal", "blur", "sharpen", "dodge", "burn", "sponge", "recolor"
@@ -114,7 +115,9 @@ class Stroke:
         self._own_color: Optional[tuple] = None
         self._retouched_tiles: dict = {}
         color = color or QColor(0, 0, 0)
-        self.color = (color.blue(), color.green(), color.red())
+        self.bits = edit.surface.bits
+        self.color = (color.blue(), color.green(), color.red()) if self.bits == 8 else (
+            color.blueF() * 255, color.greenF() * 255, color.redF() * 255)
         self.alpha = color.alphaF() if kind == PAINT else 1.0
         self._line = None
         if kind == PAINT and brush.colors and (brush.chance_color or "color" in brush.fades):
@@ -129,6 +132,7 @@ class Stroke:
         self.rect = QRect(0, 0, edit.surface.width, edit.surface.height)
         self.tiles: dict = {}
         self.changed: set = set()
+        self._waiting: dict = {}
         self._last = None
         self._rest = 0.0
         self._colored: OrderedDict = OrderedDict()
@@ -257,24 +261,36 @@ class Stroke:
         key = (*key, color)
         dab = self._colored.get(key)
         if dab is None:
-            alpha = (cover * 255 + 0.5).astype(np.uint8)
-            dab = np.empty((*alpha.shape, 4), np.uint8)
-            wide = alpha.astype(np.uint16)
-            for i, value in enumerate(color):
-                dab[..., i] = (wide * value + 127) // 255
-            dab[..., 3] = alpha
+            if self.bits > 8:
+                dab = (cover[..., None] * (np.float32([*color, 255]) * np.float32(257)) + np.float32(0.5)).astype(np.uint16)
+            else:
+                alpha = (cover * 255 + 0.5).astype(np.uint8)
+                dab = np.empty((*alpha.shape, 4), np.uint8)
+                whole = alpha.astype(np.uint16)
+                for i, value in enumerate(color):
+                    dab[..., i] = (whole * value + 127) // 255
+                dab[..., 3] = alpha
             if self.kind == PAINT and self.brush.tip != brush_tips.ROUND and brush_tips.colored(self.brush.tip):
                 own = brush_tips.placed(self.brush.tip, max(1.0, key[0]), angle, self.brush.roundness, self._picture, True)
-                dab = np.ascontiguousarray(own) if own.shape == dab.shape else dab
+                dab = np.ascontiguousarray(depth.with_bits(own, self.bits)) if own.shape == dab.shape else dab
             self._colored[key] = dab
             if len(self._colored) > 24:
                 self._colored.popitem(last=False)
         for tile_key in keys_in(area):
             tile = self.tiles.get(tile_key)
             if tile is None:
-                tile = self.tiles[tile_key] = empty()
-            draw(tile, dab, opacity=flow, x=left - tile_key[0] * TILE, y=top - tile_key[1] * TILE)
+                tile = self.tiles[tile_key] = empty(4, self.bits)
+            x, y = left - tile_key[0] * TILE, top - tile_key[1] * TILE
+            if fast.ON:
+                self._waiting.setdefault(tile_key, (tile, []))[1].append((dab, x, y, flow))
+            else:
+                draw(tile, dab, opacity=flow, x=x, y=y)
             self.changed.add(tile_key)
+
+    def _put_dabs(self) -> None:
+        if self._waiting:
+            (fast if self.bits == 8 else wide).dabs(self._waiting)
+            self._waiting.clear()
 
     def _smudge(self, x: float, y: float, size: float, strength: float, number: int) -> None:
         cover, left, top, _key = self._placed(x, y, size, self.brush.angle)
@@ -288,7 +304,7 @@ class Stroke:
             tile = self.tiles.get(key)
             if tile is None:
                 old = self.edit.before(key)
-                tile = self.tiles[key] = empty() if old is None else old.copy()
+                tile = self.tiles[key] = empty(4, self.bits) if old is None else old.copy()
             tx, ty = key[0] * TILE, key[1] * TILE
             x0, y0 = max(left, tx), max(top, ty)
             x1, y1 = min(left + cover.shape[1], tx + TILE), min(top + cover.shape[0], ty + TILE)
@@ -302,12 +318,17 @@ class Stroke:
         amount = cover[..., None] * min(strength, 0.98)
         mixed = now + (carried - now) * amount
         self._smudged[number] = carried + (mixed - carried) * 0.35
-        out = (mixed + 0.5).clip(0, 255).astype(np.uint8)
+        out = (mixed + 0.5).clip(0, 255 if self.bits == 8 else 65535).astype(depth.kind(self.bits))
         for inside, part, tile, key in spots:
             tile[inside] = out[part]
             self.changed.add(key)
 
     def _apply(self) -> QRect:
+        self._put_dabs()
+        if fast.ON and self.kind in (PAINT, ERASE) and self.pattern is None:
+            how = (fast_mode if self.bits == 8 else wide_mode)(self.mode) if self.kind == PAINT else kinds.ERASE
+            if how is not None:
+                return self._apply_fast(how)
         dirty = QRect()
         for key in self.changed:
             made = self.tiles[key]
@@ -321,7 +342,7 @@ class Stroke:
             if self.kind == SMUDGE:
                 new = mix(old, made, mask) if mask is not None else made.copy()
                 if self.keep_alpha:
-                    kept = empty() if old is None else old.copy()
+                    kept = empty(4, self.bits) if old is None else old.copy()
                     blend(kept, new, "normal", 1.0, True)
                     new = kept
             elif self.kind in _CHANGES:
@@ -329,30 +350,31 @@ class Stroke:
                     continue
                 cover = made[..., 3]
                 if mask is not None:
-                    cover = (cover.astype(np.uint16) * mask + 127) // 255
+                    cover = ((cover.astype(np.uint16) * depth.as_bytes(mask) + 127) // 255 if self.bits == 8
+                             else cover * (depth.as_words(mask) * np.float32(1 / 65535)) + np.float32(0.5))
                 if self.brush.opacity < 1:
                     cover = cover * np.float32(self.brush.opacity) + 0.5
-                new = mix(old, self._retouched(key, old), cover.astype(np.uint8))
+                new = mix(old, self._retouched(key, old), cover.astype(depth.kind(self.bits)))
                 if self.keep_alpha and old is not None and self.kind == BLUR:
                     kept = old.copy()
                     blend(kept, new, "normal", 1.0, True)
                     new = kept
             else:
                 if self.kind in (CLONE, HEAL):
-                    picture = self._healed(key) if self.kind == HEAL else self.source.read(area.translated(-self.offset[0], -self.offset[1]))
+                    picture = self._healed(key) if self.kind == HEAL else self._taken(area.translated(-self.offset[0], -self.offset[1]))
                     draw(picture, made, DEST_IN)
                     made = picture
                     if mask is not None:
                         draw(made, mask, DEST_IN)
                 elif self.pattern is not None:
-                    cover, made = made, self.pattern(key).copy()
+                    cover, made = made, depth.with_bits(self.pattern(key), self.bits).copy()
                     draw(made, cover, DEST_IN)
                     if mask is not None:
                         draw(made, mask, DEST_IN)
                 elif mask is not None:
                     made = made.copy()
                     draw(made, mask, DEST_IN)
-                new = empty() if old is None else old.copy()
+                new = empty(4, self.bits) if old is None else old.copy()
                 if self.kind == ERASE:
                     draw(new, made, DEST_OUT, self.brush.opacity)
                 else:
@@ -363,16 +385,41 @@ class Stroke:
         self.changed.clear()
         return dirty.intersected(self.rect)
 
+    def _apply_fast(self, how: tuple) -> QRect:
+        opacity = self.brush.opacity * (self.alpha if self.kind == PAINT else 1)
+        p, keys, dirty = (fast if self.bits == 8 else wide).Programs(), [], QRect()
+        for key in self.changed:
+            mask = 255 if self.selection is None else self.selection.tile(key)
+            if mask is None:
+                continue
+            old = self.edit.before(key)
+            dirty = dirty.united(QRect(key[0] * TILE, key[1] * TILE, TILE, TILE))
+            if old is None and self.kind == ERASE:
+                continue
+            p.begin(old)
+            p.layer(self.tiles[key], mask if isinstance(mask, int) else depth.with_bits(mask, self.bits), how, opacity, self.keep_alpha and self.kind == PAINT)
+            keys.append(key)
+        for key, new in zip(keys, p.run()):
+            cell = solid_cell(new, 4, self.bits) if isinstance(new, int) and new else Cell(new) if isinstance(new, np.ndarray) else None
+            if cell is not None and ((key[0] + 1) * TILE > self.rect.width() or (key[1] + 1) * TILE > self.rect.height()):
+                cell = cell.array().copy()
+            self.edit.put(key, cell)
+        self.changed.clear()
+        return dirty.intersected(self.rect)
+
+    def _taken(self, area: QRect) -> np.ndarray:
+        return depth.with_bits(self.source.read(area), self.bits)
+
     def _retouched(self, key: tuple, old: Optional[np.ndarray]) -> np.ndarray:
         made = self._retouched_tiles.get(key)
         if made is None:
-            made = self._retouched_tiles[key] = _CHANGES[self.kind](self, key, empty() if old is None else old)
+            made = self._retouched_tiles[key] = _CHANGES[self.kind](self, key, empty(4, self.bits) if old is None else old)
         return made
 
     def _near(self, key: tuple, more: int) -> np.ndarray:
         area = QRect(key[0] * TILE - more, key[1] * TILE - more, TILE + 2 * more, TILE + 2 * more)
         inside = area.intersected(self.rect)
-        out = np.zeros((inside.height(), inside.width(), 4), np.uint8)
+        out = np.zeros((inside.height(), inside.width(), 4), depth.kind(self.bits))
         for spot in keys_in(inside):
             tile = self.edit.before(spot)
             if tile is not None:
@@ -384,6 +431,8 @@ class Stroke:
 
     def _blurred(self, texels: np.ndarray, radius: float, more: int) -> np.ndarray:
         from PIL import Image, ImageFilter
+        if self.bits > 8:
+            return depth.as_words(depth.blurred(depth.fine(texels), radius)[more:more + TILE, more:more + TILE])
         soft = np.asarray(Image.fromarray(np.ascontiguousarray(texels), "RGBA").filter(ImageFilter.GaussianBlur(radius)))
         return soft[more:more + TILE, more:more + TILE]
 
@@ -398,7 +447,7 @@ class Stroke:
         soft = straight(self._blurred(self._near(key, more), radius, more)).astype(np.float32)
         out = straight(old)
         color = out[..., :3].astype(np.float32)
-        out[..., :3] = (color + (color - soft[..., :3]) * 1.5 + 0.5).clip(0, 255)
+        out[..., :3] = (color + (color - soft[..., :3]) * 1.5 + depth.half(out)).clip(0, 255)
         return premultiplied(out)
 
     def _light(self, _key, old):
@@ -410,14 +459,14 @@ class Stroke:
             v = np.maximum(0, v - 1 / 3) * 1.5 if darker else 1 / 3 + v * (2 / 3)
         else:
             v = v ** (1.6 if darker else 0.625)
-        out[..., :3] = (v * 255 + 0.5).clip(0, 255)
+        out[..., :3] = (v * 255 + depth.half(out)).clip(0, 255)
         return premultiplied(out)
 
     def _sponge(self, _key, old):
         out = straight(old)
         color = out[..., :3].astype(np.float32)
         grey = (color @ _LUMA)[..., None]
-        out[..., :3] = (grey + (color - grey) * (2.0 if self.how.get("more") else 0.0) + 0.5).clip(0, 255)
+        out[..., :3] = (grey + (color - grey) * (2.0 if self.how.get("more") else 0.0) + depth.half(out)).clip(0, 255)
         return premultiplied(out)
 
     def _recolor(self, _key, old):
@@ -431,11 +480,11 @@ class Stroke:
         else:
             from core.skin_maker.blend import _with_luma
             made = _with_luma(np.broadcast_to(to / 255, color.shape), color @ _LUMA / 255) * 255
-        out[..., :3] = (color + (made - color) * near + 0.5).clip(0, 255)
+        out[..., :3] = (color + (made - color) * near + depth.half(out)).clip(0, 255)
         return premultiplied(out)
 
     def _healed(self, key: tuple) -> np.ndarray:
-        picture = self.source.read(QRect(key[0] * TILE - self.offset[0], key[1] * TILE - self.offset[1], TILE, TILE))
+        picture = self._taken(QRect(key[0] * TILE - self.offset[0], key[1] * TILE - self.offset[1], TILE, TILE))
         if self._shift is None:
             return picture
         field, (left, top), size = self._shift
@@ -449,7 +498,7 @@ class Stroke:
         over = field[y0][:, x0] * (1 - fx) + field[y0][:, x1] * fx
         under = field[y1][:, x0] * (1 - fx) + field[y1][:, x1] * fx
         out = straight(picture)
-        out[..., :3] = (out[..., :3] + over * (1 - fy) + under * fy + 0.5).clip(0, 255)
+        out[..., :3] = (out[..., :3] + over * (1 - fy) + under * fy + depth.half(out)).clip(0, 255)
         return premultiplied(out)
 
     def end(self) -> QRect:

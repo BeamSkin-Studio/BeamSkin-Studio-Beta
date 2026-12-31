@@ -5,6 +5,7 @@ import math
 from PySide6.QtCore import QPointF, QRect, Qt, QTimer
 from PySide6.QtGui import QColor, QPainterPath, QTransform
 
+from core.skin_maker import depth
 from core.skin_maker import brush as brushes
 from core.skin_maker import brush_tips, gradients, ops
 from core.skin_maker import selection as sel
@@ -419,17 +420,17 @@ class _Seen:
 
     def __init__(self, picture, channel: str):
         self.picture, self.channel = picture, channel
-        self.width, self.height, self.rect = picture.width, picture.height, picture.rect
+        self.width, self.height, self.rect, self.bits = picture.width, picture.height, picture.rect, picture.bits
         self._tiles: dict = {}
 
     def read(self, area, level: int = 0):
         import numpy as np
 
         from core.skin_maker.tiles import TILE, keys_in, tile_rect
-        out = np.zeros((area.height(), area.width(), 4), np.uint8)
+        out = np.zeros((area.height(), area.width(), 4), depth.kind(self.bits))
         for key in keys_in(area.intersected(self.rect)):
             if key not in self._tiles:
-                self._tiles[key] = self.picture.tile(key, 0, self.channel)
+                self._tiles[key] = self.picture.tile(key, 0, self.channel, True)
             tile = self._tiles[key]
             if tile is not None:
                 part = tile_rect(key).intersected(area)

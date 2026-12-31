@@ -11,6 +11,7 @@ import numpy as np
 from PySide6.QtCore import QRect
 from PySide6.QtGui import QPainterPath
 
+from core.skin_maker import depth
 from core.skin_maker.foreign import INFO, Damaged, ExtraChannel, Opened, Plainer, SavedPath, info_from, info_text, with_paint_areas
 from core.skin_maker.layers import GroupLayer, Layer, MaskLayer, PixelLayer
 from core.skin_maker.tiles import MAX_SIDE, Surface, premultiplied, straight
@@ -132,11 +133,14 @@ class _Format:
         self.linear = precision % 100 == 0
         self.order = ">" if version >= 12 else "<"
         self.bytes = int(self.type[1])
+        self.bits = 8 if self.type == "u1" else 16
 
-    def eight(self, raw: np.ndarray, channels: int, plain: int) -> np.ndarray:
+    def texels(self, raw: np.ndarray, channels: int, plain: int) -> np.ndarray:
         if self.type == "u1" and not self.linear:
             return raw
         values = np.ascontiguousarray(raw).view(self.order + self.type)
+        if self.type == "u2" and not self.linear:
+            return values.astype(np.uint16)
         if self.type[0] == "u":
             values = values.astype(np.float32) / float((1 << 8 * self.bytes) - 1)
         values = np.clip(np.nan_to_num(values.astype(np.float32)), 0, 1)
@@ -144,7 +148,7 @@ class _Format:
             colors = channels - plain
             part = values[..., :colors]
             values[..., :colors] = np.where(part <= 0.0031308, part * 12.92, 1.055 * np.maximum(part, 1e-9) ** (1 / 2.4) - 0.055)
-        return (values * 255 + 0.5).astype(np.uint8)
+        return (values * 255 + 0.5).astype(np.uint8) if self.bits == 8 else (values.astype(np.float64) * 65535 + 0.5).astype(np.uint16)
 
 
 def _drawable(file: _File, spot: int, form: _Format, packing: int, plain: Optional[int], take: Callable, size: tuple) -> None:
@@ -166,7 +170,7 @@ def _drawable(file: _File, spot: int, form: _Format, packing: int, plain: Option
 
     def band(top_row):
         for tall in ([min(_SIDE, height - top_row * _SIDE)] if top_row == rows - 1 else [_SIDE]):
-            out = np.empty((tall, width, channels), np.uint8)
+            out = np.empty((tall, width, channels), depth.kind(form.bits))
             mine = offsets[top_row * columns:(top_row + 1) * columns]
             full = width // _SIDE
             groups = [(np.arange(full), _SIDE)] + ([(np.array([full]), width - full * _SIDE)] if width % _SIDE else [])
@@ -183,7 +187,7 @@ def _drawable(file: _File, spot: int, form: _Format, packing: int, plain: Option
                                     for o in mine[which]]).reshape(len(which), -1, bpp)
                 else:
                     raw = np.stack([whole[o:o + size_] for o in mine[which]]).reshape(len(which), -1, bpp)
-                raw = form.eight(raw, channels, channels if plain is None else plain).reshape(len(which), tall, wide, channels)
+                raw = form.texels(raw, channels, channels if plain is None else plain).reshape(len(which), tall, wide, channels)
                 for i, column in enumerate(which):
                     out[:, column * _SIDE:column * _SIDE + wide] = raw[i]
             return out
@@ -302,7 +306,7 @@ def read_xcf(data: bytes, progress: Callable = lambda done: None) -> Opened:
     form = _Format(version, r.one() if version >= 4 else 0)
     if not width or not height or kind > 2:
         raise Damaged("no picture of GIMP")
-    out = Opened(width, height, [])
+    out, full = Opened(width, height, [], bits=form.bits), 255 if form.bits == 8 else 65535
     if max(width, height) > MAX_SIDE:
         return out
     props = r.props()
@@ -347,10 +351,10 @@ def read_xcf(data: bytes, progress: Callable = lambda done: None) -> Opened:
             layer.open = bool(_number(own, _GROUP_FLAGS) & 1)
             places[way] = layer
         else:
-            surface, alpha = Surface(width, height), look % 2 == 1
+            surface, alpha = Surface(width, height, 4, form.bits), look % 2 == 1
 
             def take(x, y, texels, family=look // 2, alpha=alpha, surface=surface, left=left, top=top):
-                rgba = np.full((*texels.shape[:2], 4), 255, np.uint8)
+                rgba = np.full((*texels.shape[:2], 4), full, texels.dtype)
                 rgba[..., :3] = texels[..., :3] if family == 0 else texels[..., :1] if family == 1 else palette[np.minimum(texels[..., 0], len(palette) - 1)]
                 if alpha:
                     rgba[..., 3] = texels[..., -1]
@@ -371,11 +375,11 @@ def read_xcf(data: bytes, progress: Callable = lambda done: None) -> Opened:
             size = r.ints("II")
             r.text()
             r.props()
-            surface = Surface(width, height)
+            surface = Surface(width, height, 4, form.bits)
 
             def take(x, y, texels, surface=surface, left=left, top=top):
                 value = texels[..., 0]
-                surface.write(np.dstack([value, value, value, np.full_like(value, 255)]), left + x, top + y)
+                surface.write(np.dstack([value, value, value, np.full_like(value, full)]), left + x, top + y)
             _drawable(file, r.offset(), form, packing, None, take, size)
             layer.mask = MaskLayer(surface, 255 if isinstance(layer, GroupLayer) else 0, layer)
             layer.mask_on = bool(_number(own, _APPLY_MASK, 1))
@@ -403,7 +407,7 @@ def read_xcf(data: bytes, progress: Callable = lambda done: None) -> Opened:
         name, own = r.text(), r.props()
         if 4 in own:
             continue
-        surface = Surface(width, height, 1)
+        surface = Surface(width, height, 1, form.bits)
         _drawable(file, r.offset(), form, packing, None, lambda x, y, texels: surface.write(np.ascontiguousarray(texels[..., 0]), x, y), size)
         color = tuple(own[_COLOR][:3]) if _COLOR in own else (255, 0, 0)
         out.channels.append(ExtraChannel(name, surface, color, _opacity(own), bool(_number(own, _VISIBLE))))
@@ -425,7 +429,7 @@ class _Out:
 
     def __init__(self, f, picture, progress: Callable):
         self.f, self.picture, self.progress = f, picture, progress
-        self.width, self.height = picture.width, picture.height
+        self.width, self.height, self.kind = picture.width, picture.height, np.dtype("u1" if picture.bits == 8 else "<u2")
         self.pool = ThreadPoolExecutor(WORKERS, thread_name_prefix="xcf")
         self.whole = self.width * self.height <= 8192 * 8192
 
@@ -435,8 +439,8 @@ class _Out:
         self.f.write(struct.pack(f">{len(offsets)}Q", *offsets))
         self.f.seek(here)
 
-    def texels(self, read: Callable, box: QRect, bpp: int) -> int:
-        f, width, height = self.f, box.width(), box.height()
+    def texels(self, read: Callable, box: QRect, channels: int) -> int:
+        f, width, height, bpp = self.f, box.width(), box.height(), channels * self.kind.itemsize
         start = f.tell()
         level = start + 12 + 16
         columns, rows = -(-width // _SIDE), -(-height // _SIDE)
@@ -446,10 +450,10 @@ class _Out:
 
         def row(number):
             tall = min(_SIDE, height - number * _SIDE)
-            band = read(QRect(box.left(), box.top() + number * _SIDE, width, tall))
+            band = depth.with_bits(read(QRect(box.left(), box.top() + number * _SIDE, width, tall)), 8 * self.kind.itemsize)
             if not band.any():
                 return [zlib.compress(bytes(min(_SIDE, width - x * _SIDE) * tall * bpp), 1) for x in (0, columns - 1)[:columns]] + [None]
-            return [zlib.compress(np.ascontiguousarray(band[:, x * _SIDE:(x + 1) * _SIDE]), 3) for x in range(columns)]
+            return [zlib.compress(np.ascontiguousarray(band[:, x * _SIDE:(x + 1) * _SIDE], self.kind), 3) for x in range(columns)]
         offsets, at = [], f.tell()
         step = WORKERS * 4
         for begin in range(0, rows, step):
@@ -544,7 +548,7 @@ class _Out:
         if paths:
             data = struct.pack(">III", 1, 0, len(paths)) + b"".join(_path_out(p, i) for i, p in enumerate(paths))
             props.append(struct.pack(">II", _VECTORS, len(data)) + data)
-        f.write(b"gimp xcf v011\0" + struct.pack(">IIII", self.width, self.height, 0, 150) + b"".join(props) + _prop(_END))
+        f.write(b"gimp xcf v011\0" + struct.pack(">IIII", self.width, self.height, 0, 150 if self.kind.itemsize == 1 else 250) + b"".join(props) + _prop(_END))
         table = f.tell()
         f.write(bytes(8 * (len(everything) + 1 + len(channels) + 1)))
         offsets = []
@@ -560,13 +564,13 @@ class _Out:
 
 def _values(mask: MaskLayer, area: QRect) -> np.ndarray:
     from core.skin_maker.tiles import TILE, keys_in
-    out = np.full((area.height(), area.width()), mask.outside, np.uint8)
+    out = np.full((area.height(), area.width()), mask.outside, np.uint8 if mask.bits == 8 else np.float32)
     for key in keys_in(area):
         spot = QRect(key[0] * TILE, key[1] * TILE, TILE, TILE).intersected(area)
         value = mask.value(key, 0)
         y, x = spot.top() - key[1] * TILE, spot.left() - key[0] * TILE
         out[spot.top() - area.top():spot.bottom() - area.top() + 1, spot.left() - area.left():spot.right() - area.left() + 1] = (
-            value if isinstance(value, int) else value[y:y + spot.height(), x:x + spot.width()])
+            value if np.ndim(value) == 0 else value[y:y + spot.height(), x:x + spot.width()])
     return out[..., None]
 
 

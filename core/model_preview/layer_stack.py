@@ -83,19 +83,32 @@ def _colour_files(layers: list, skin: Optional[dict] = None) -> set:
     return out
 
 
+def _base_maps(layers: list, skin: Optional[dict] = None) -> set:
+    bases, others = set(), set(skin_files(skin))
+    for layer in layers or ():
+        for variant in (False, True):
+            for name, value in (layer_refs(layer, variant) or {}).items():
+                if name == "base" and isinstance(value, tuple):
+                    bases.add(value[0])
+                    others.add(value[1])
+                elif value:
+                    others.add(value)
+    return bases - others
+
+
 def load_stack_images(layers: list, load: Callable, known: Optional[dict] = None,
                       skin: Optional[dict] = None) -> dict:
     from .preview_jobs import _stamp, parallel_map
 
-    files, colours = stack_files(layers, skin), _colour_files(layers, skin)
+    files, colours, bases = stack_files(layers, skin), _colour_files(layers, skin), _base_maps(layers, skin)
     before = dict(known or {})
 
     def one(path):
-        key = (_stamp(path), path not in colours)
+        key = (_stamp(path), path not in colours, path in bases)
         if key[0] is not None and key in before:
             return key, before[key]
         try:
-            image = load(path, path not in colours)
+            image = load(path, path not in colours, path in bases)
         except Exception as e:
             print(f"[WARNING] model preview layers: {path}: {type(e).__name__}: {e}")
             return key, None

@@ -1,0 +1,47 @@
+What is in this folder
+======================
+
+The Skin Maker of BeamSkin Studio runs plugins that were made for Paint.NET and Photoshop. Neither program is needed, and no
+file of Paint.NET or Photoshop is included. BeamSkin Studio is not affiliated with dotPDN LLC, Adobe or Microsoft.
+
+addon_host64.exe, addon_host32.exe   BeamSkin Studio's own programs: the process a plugin runs in
+PluginHost.dll                       BeamSkin Studio's own classes with the names that Paint.NET's plugins ask for. Parts of it are
+                                     the source code of Paint.NET 3.36, which its authors published under the licence below
+runtime.tar.xz                       the .NET runtime of Microsoft, unchanged (its licences and notices are in the file as well)
+
+----------------------------------------------------------------------------------------------------------------------------
+Paint.NET 3.36
+
+Copyright (C) dotPDN LLC, Rick Brewster, Tom Jackson, and contributors.
+Portions Copyright (C) Microsoft Corporation. All Rights Reserved.
+Some effects: Copyright (C) 2006-2008 Ed Harvey
+
+Permission is hereby granted, free of charge, to any person obtaining a copy of this software and associated documentation files
+(the "Software"), to deal in the Software without restriction, including without limitation the rights to use, copy, modify, merge,
+publish, distribute, sublicense, and/or sell copies of the Software, and to permit persons to whom the Software is furnished to do
+so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF
+MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE
+FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN
+CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
+
+----------------------------------------------------------------------------------------------------------------------------
+.NET Runtime, Windows Desktop Runtime, System.Runtime.Serialization.Formatters, System.IO.Hashing
+
+Copyright (c) .NET Foundation and Contributors. All rights reserved. MIT License (the same terms as above).
+https://github.com/dotnet/runtime, https://github.com/dotnet/wpf, https://github.com/dotnet/winforms
+
+----------------------------------------------------------------------------------------------------------------------------
+PSFilterPdn (how a Photoshop filter and the program that runs it talk to each other was learnt from it)
+
+Copyright (c) Nicholas Hayes. MIT License (the same terms as above).
+https://github.com/0xC0000054/PSFilterPdn
+
+----------------------------------------------------------------------------------------------------------------------------
+CommunityToolkit.HighPerformance
+
+Copyright (c) .NET Foundation and Contributors. All rights reserved. MIT License (the same terms as above).
+https://github.com/CommunityToolkit/dotnet

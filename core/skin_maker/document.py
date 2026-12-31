@@ -11,10 +11,10 @@ import numpy as np
 from PySide6.QtCore import QObject, QPoint, QPointF, QRect, QRectF, Signal
 from PySide6.QtGui import QColor, QTransform
 
-from core.skin_maker import ops, selection as sel, styles
-from core.skin_maker.compose import compose, together
+from core.skin_maker import depth, fast, ops, selection as sel, styles
+from core.skin_maker.compose import compose, compose_many, together
 from core.skin_maker.layers import COLOR, PALETTE, AdjustLayer, GroupLayer, Layer, MaskLayer, PixelLayer, VectorLayer
-from core.skin_maker.tiles import (MAX_SIDE, TILE, Cell, Surface, cut, keys_in, premul_value,
+from core.skin_maker.tiles import (MAX_SIDE, TILE, Cell, Surface, boxes, cut, keys_in, premul_value,
                                    premultiplied, solid_cell, straight, tile_rect)
 from core.skin_maker.work import run_all
 
@@ -183,7 +183,7 @@ class Transform:
         if self.selection is None and self.mask is None:
             return None
         op = self._op(self.mask, self.mask.bounds(), None) if self.selection is None else self._op(self.selection, self._mask_box, None)
-        out = Surface(self.document.width, self.document.height, 1)
+        out = Surface(self.document.width, self.document.height, 1, op.lifted.bits)
         for key in keys_in(op.landing.intersected(out.rect)):
             out.put(key, op.render(None, key, 0))
         out._trim()
@@ -224,9 +224,10 @@ class Document(QObject):
     resized = Signal()
     kept_changed = Signal()
 
-    def __init__(self, width: int, height: int, background: Optional[QColor] = None, parent=None):
+    def __init__(self, width: int, height: int, background: Optional[QColor] = None, parent=None, bits: int = 8):
         super().__init__(parent)
         self.width, self.height = self._checked(width, height)
+        self.bits = bits
         self.root = GroupLayer("")
         self._active: Optional[Layer] = None
         self._on_mask = False
@@ -253,7 +254,7 @@ class Document(QObject):
         self._saved_at = 0
         self._group: Optional[list] = None
         self._composed: OrderedDict = OrderedDict()
-        surface = Surface(self.width, self.height)
+        surface = Surface(self.width, self.height, 4, bits)
         if background is not None:
             surface.fill(premul_value(background.getRgb()))
         self.layers_changed.connect(self._forget_styled)
@@ -360,31 +361,44 @@ class Document(QObject):
                 del self._composed[found]
         self.changed.emit(area)
 
-    def tile(self, key: tuple, level: int = 0, channel: str = COLOR, keep: bool = True) -> Optional[np.ndarray]:
-        found = (channel, level, key)
-        if found in self._composed:
-            self._composed.move_to_end(found)
-            return self._composed[found]
-        out = self._mask_tile(key, level) if self.show_mask and self.on_mask else compose(self.root, key, level, channel)
-        if not keep:
-            return out
-        self._composed[found] = out
-        while len(self._composed) > _KEPT_TILES:
-            self._composed.popitem(last=False)
+    def tile(self, key: tuple, level: int = 0, channel: str = COLOR, keep: bool = True, fine: bool = False) -> Optional[np.ndarray]:
+        return self.tiles([key], level, channel, keep, fine)[0]
+
+    def tiles(self, keys: list, level: int = 0, channel: str = COLOR, keep: bool = True, fine: bool = False) -> list:
+        if fine and self.bits > 8:
+            return [None if texels is None else depth.as_words(texels) for texels in compose_many(self.root, keys, level, channel)]
+        out, missing = [None] * len(keys), []
+        for i, key in enumerate(keys):
+            found = (channel, level, key)
+            if found in self._composed:
+                self._composed.move_to_end(found)
+                out[i] = self._composed[found]
+            else:
+                missing.append(i)
+        if missing:
+            wanted = [keys[i] for i in missing]
+            made = ([self._mask_tile(key, level) for key in wanted] if self.show_mask and self.on_mask
+                    else compose_many(self.root, wanted, level, channel))
+            for i, texels in zip(missing, made):
+                out[i] = texels = None if texels is None else depth.as_bytes(texels)
+                if keep:
+                    self._composed[(channel, level, keys[i])] = texels
+            while len(self._composed) > _KEPT_TILES:
+                self._composed.popitem(last=False)
         return out
 
     def _mask_tile(self, key: tuple, level: int) -> np.ndarray:
         value = self._active.mask.value(key, level)
-        if isinstance(value, int):
-            return solid_cell(0xFF000000 | value * 0x010101).array()
-        out = np.repeat(value[..., None], 4, -1)
+        if isinstance(value, (int, float)):
+            return solid_cell(0xFF000000 | round(value) * 0x010101).array()
+        out = np.repeat(depth.as_bytes(value)[..., None], 4, -1)
         out[..., 3] = 255
         return out
 
-    def read(self, area: QRect, level: int = 0, channel: str = COLOR) -> np.ndarray:
-        out = np.zeros((area.height(), area.width(), 4), np.uint8)
-        for key in keys_in(area.intersected(QRect(0, 0, 1 << 20, 1 << 20))):
-            tile = self.tile(key, level, channel)
+    def read(self, area: QRect, level: int = 0, channel: str = COLOR, fine: bool = False) -> np.ndarray:
+        out = np.zeros((area.height(), area.width(), 4), depth.kind(self.bits if fine else 8))
+        keys = keys_in(area.intersected(QRect(0, 0, 1 << 20, 1 << 20)))
+        for key, tile in zip(keys, self.tiles(keys, level, channel, True, fine)):
             if tile is None:
                 continue
             part = tile_rect(key).intersected(area)
@@ -399,9 +413,9 @@ class Document(QObject):
             return None
         area = QRect(x - reach, y - reach, 2 * reach + 1, 2 * reach + 1)
         if layer is None:
-            texels = self.read(area, 0, channel)
+            texels = self.read(area, 0, channel, True)
         else:
-            texels = np.zeros((area.height(), area.width(), 4), np.uint8)
+            texels = np.zeros((area.height(), area.width(), 4), depth.kind(layer.bits))
             for key in keys_in(area):
                 tile = layer.tile(key, 0)
                 if tile is not None:
@@ -410,6 +424,8 @@ class Document(QObject):
                     texels[to.top():to.bottom() + 1, to.left():to.right() + 1] = tile[
                         fro.top():fro.bottom() + 1, fro.left():fro.right() + 1]
         blue, green, red, alpha = texels.reshape(-1, 4).mean(0)
+        if texels.dtype != np.uint8:
+            return None if alpha < 128 else QColor.fromRgba64(*(min(65535, round(v * 65535 / alpha)) for v in (red, green, blue)))
         if alpha < 1:
             return None
         return QColor(*(min(255, round(v * 255 / alpha)) for v in (red, green, blue)))
@@ -553,12 +569,12 @@ class Document(QObject):
     def lift(self, surface: Surface) -> tuple:
         if self.selection is None:
             return surface.copy(), surface.bounds(), None
-        lifted, rest = Surface(self.width, self.height), surface.copy()
+        lifted, rest = Surface(self.width, self.height, 4, surface.bits), surface.copy()
         for key, mask in self.selection.cells.items():
             cell = surface.cells.get(key)
             if cell is None:
                 continue
-            if mask.solid == 255:
+            if mask.full:
                 lifted.put(key, cell)
                 rest.put(key, None)
             else:
@@ -589,7 +605,7 @@ class Document(QObject):
         return Transform(self, [])
 
     def float_in(self, surface: Surface, at: Optional[QPoint] = None, mask: Optional[Surface] = None) -> Transform:
-        return Transform.floating(self, self.paintable(), surface, at, mask)
+        return Transform.floating(self, self.paintable(), surface.with_bits(self.bits), at, mask)
 
     def turn(self, label: str, scale_x: float = 1, scale_y: float = 1, degrees: float = 0) -> None:
         change = self.transform()
@@ -609,9 +625,11 @@ class Document(QObject):
     def flip(self, horizontal: bool, label: str = "Flip") -> None:
         self.turn(label, -1 if horizontal else 1, 1 if horizontal else -1)
 
+    def _as_selection(self, found: Optional[Surface]) -> Optional[Surface]:
+        return found.with_bits(self.bits) if found is not None and found.cells else None
+
     def select(self, selection: Optional[Surface], label: str = "Select") -> None:
-        if selection is not None and not selection.cells:
-            selection = None
+        selection = self._as_selection(selection)
         old = self.selection
         if old is None and selection is None:
             return
@@ -627,8 +645,7 @@ class Document(QObject):
     def select_again(self, step: Step, selection: Optional[Surface]) -> bool:
         if not self.steps or self.position != len(self.steps) or self.steps[-1] is not step:
             return False
-        if selection is not None and not selection.cells:
-            selection = None
+        selection = self._as_selection(selection)
         step.redo = lambda: self._put_selection(selection)
         step.cells = [] if selection is None else list(selection.cells.values())
         step.redo()
@@ -661,6 +678,46 @@ class Document(QObject):
     def select_path(self, path, mode: str, smooth: bool = True, label: str = "Select") -> None:
         self.select(sel.combine(self.selection, sel.from_path(self.width, self.height, path, smooth), mode), label)
 
+    def fitted(self, layer: Layer) -> Layer:
+        for one in [layer, *layer.walk()] if isinstance(layer, GroupLayer) else [layer]:
+            if isinstance(one, PixelLayer):
+                one.surface = one.surface.with_bits(self.bits)
+            elif isinstance(one, VectorLayer) and one.bits != self.bits:
+                one.bits = self.bits
+                one.change()
+            if one.mask is not None:
+                one.mask.surface = one.mask.surface.with_bits(self.bits)
+        return layer
+
+    def in_bits(self, bits: int, progress=lambda done: None, label: str = "Bits per channel") -> Callable:
+        layers, old_bits = self.layers(), self.bits
+        holders = [layer for layer in layers if isinstance(layer, PixelLayer)] + [layer.mask for layer in layers if layer.mask is not None]
+        holders += [self.quick] if self.quick is not None else []
+        old, new = [holder.surface for holder in holders], []
+        for i, surface in enumerate(old):
+            new.append(surface.with_bits(bits, lambda done, i=i: progress((i + done) / len(old))))
+        old_selection, old_kept = self.selection, self.channels
+        new_selection = None if old_selection is None else old_selection.with_bits(bits)
+        new_kept = [replace(c, surface=c.surface.with_bits(bits)) for c in self.channels]
+
+        def put(value, surfaces, selection, kept):
+            self.bits = value
+            for holder, surface in zip(holders, surfaces):
+                holder.surface = surface
+            for layer in self.layers():
+                if isinstance(layer, VectorLayer):
+                    layer.bits = value
+                    layer.change()
+                layer.drawn.clear()
+            self.selection, self.channels = selection, list(kept)
+            self.selection_changed.emit()
+            self.kept_changed.emit()
+            self.target_changed.emit()
+            self._show_layers()
+        cells = [cell for surface in new for cell in surface.cells.values()]
+        return lambda: self._do(label, lambda: put(bits, new, new_selection, new_kept),
+                                lambda: put(old_bits, old, old_selection, old_kept), cells=cells)
+
     def _place(self) -> tuple:
         layer = self.active
         if layer is None:
@@ -688,6 +745,7 @@ class Document(QObject):
     def insert(self, layer: Layer, label: str, place: Optional[tuple] = None) -> Layer:
         group, index = place or self._place()
         before = self.active
+        self.fitted(layer)
 
         def redo():
             group.add(layer, index)
@@ -703,7 +761,7 @@ class Document(QObject):
 
     def add_pixels(self, name: str, surface: Optional[Surface] = None, label: str = "New layer",
                    channel: Optional[str] = None) -> PixelLayer:
-        layer = PixelLayer(name, surface or Surface(self.width, self.height))
+        layer = PixelLayer(name, surface or Surface(self.width, self.height, 4, self.bits))
         layer.channel = channel or (self.active.channel if self.active is not None and self.colorable else COLOR)
         layer.clip = self._inside_clip()
         return self.insert(layer, label)
@@ -845,21 +903,24 @@ class Document(QObject):
         self._do(label, lambda: put(values), lambda: put(old))
 
     def new_mask(self, how: str, owner: Layer) -> MaskLayer:
-        mask = MaskLayer(Surface(self.width, self.height), 255 if how in ("show", "unselected") else 0, owner)
+        mask = MaskLayer(Surface(self.width, self.height, 4, self.bits), 255 if how in ("show", "unselected") else 0, owner)
         if how in ("selection", "unselected") and self.selection is not None:
-            for key, cell in self.selection.cells.items():
+            full, grey = (255, 0x010101) if self.bits == 8 else (65535, 0x000100010001)
+            for key, cell in self.selection.with_bits(self.bits).cells.items():
                 if cell.solid is not None:
-                    value = cell.solid if how == "selection" else 255 - cell.solid
-                    mask.surface.put(key, solid_cell(0xFF000000 | value * 0x010101))
+                    value = cell.solid if how == "selection" else full - cell.solid
+                    mask.surface.put(key, solid_cell(full << 3 * self.bits | value * grey, 4, self.bits))
                     continue
-                values = cell.array() if how == "selection" else 255 - cell.array()
+                values = cell.array() if how == "selection" else full - cell.array()
                 texels = np.repeat(values[..., None], 4, -1)
-                texels[..., 3] = 255
+                texels[..., 3] = full
                 mask.surface.put(key, texels)
         return mask
 
     def set_mask(self, layer: Layer, mask: Optional[MaskLayer], label: str) -> None:
         old = (layer.mask, layer.mask_on)
+        if mask is not None:
+            mask.surface = mask.surface.with_bits(self.bits)
 
         def put(value, on):
             layer.mask, layer.mask_on = value, on
@@ -876,10 +937,10 @@ class Document(QObject):
             edit = self.edit(layer, "Apply mask")
             for key, cell in list(layer.surface.cells.items()):
                 value = layer.mask.value(key, 0)
-                if isinstance(value, int):
+                if isinstance(value, (int, float)):
                     if value == 255:
                         continue
-                    value = np.full((TILE, TILE), value, np.uint8)
+                    value = np.full((TILE, TILE), value, np.uint8 if isinstance(value, int) else np.float32)
                 edit.put(key, cut(cell.array(), value))
             edit.commit()
             self.set_mask(layer, None, "Apply mask")
@@ -904,7 +965,7 @@ class Document(QObject):
             return
         mask, made, old = self.quick, self.quick.selection(), self.selection
         if not made.cells or len(made.cells) == len(keys_in(self.rect)) and all(
-                cell.solid == 255 or int(made.read(tile_rect(key).intersected(self.rect)).min()) == 255
+                cell.full or int(made.read(tile_rect(key).intersected(self.rect)).min()) == (255 if made.bits == 8 else 65535)
                 for key, cell in made.cells.items()):
             made = None
 
@@ -935,6 +996,7 @@ class Document(QObject):
         group = old[0].parent
         index = min(group.children.index(o) for o in old)
         children, before = list(group.children), self.active
+        self.fitted(layer)
         area = QRect(self.area_of(layer)).united(self._clipped_from(group, max(group.children.index(o) for o in old) + 1))
         for o in old:
             area = area.united(self.area_of(o))
@@ -1063,9 +1125,9 @@ class Document(QObject):
         box, twin = QRect(0, 0, width, height), {}
 
         def texels(old: Surface) -> Surface:
-            source = Surface(max(width, self.width), max(height, self.height), old.channels)
+            source = Surface(max(width, self.width), max(height, self.height), old.channels, old.bits)
             source.cells = dict(old.cells)
-            surface = Surface(width, height, old.channels)
+            surface = Surface(width, height, old.channels, old.bits)
             op = ops.TransformOp(source, self.rect, matrix)
             op.region = op.landing.intersected(box)
             surface.cells = {k: c for k, c in (ops.compute(op, surface, progress) or {}).items() if c is not None}
@@ -1073,7 +1135,7 @@ class Document(QObject):
             if len(cells) == 1 and len(old.cells) == len(keys_in(self.rect)) and abs(matrix.determinant()) != 1:
                 only = cells.pop()
                 if only.solid is not None:
-                    surface.fill(only.solid)
+                    surface.fill(only)
             return surface
         larger = abs(matrix.determinant()) ** 0.5
 
@@ -1085,6 +1147,7 @@ class Document(QObject):
                     new.add(changed(child))
             elif isinstance(layer, VectorLayer):
                 new = VectorLayer(layer.name, layer.content, layer.settings, layer.matrix * matrix, width, height)
+                new.bits = layer.bits
             elif isinstance(layer, AdjustLayer):
                 new = AdjustLayer(layer.name, layer.filter_id, layer.values, width, height)
             else:
@@ -1147,7 +1210,7 @@ class Document(QObject):
         return self._resized(width, height, matrix, label, progress)
 
     def twin(self) -> "Document":
-        new = Document(self.width, self.height)
+        new = Document(self.width, self.height, bits=self.bits)
         new.root.children.clear()
         for layer in self.root.children:
             new.root.add(layer.duplicate())
@@ -1166,7 +1229,7 @@ class Document(QObject):
 class Snapshot:
 
     def __init__(self, document: Document):
-        self.width, self.height, self.colorable = document.width, document.height, document.colorable
+        self.width, self.height, self.colorable, self.bits = document.width, document.height, document.colorable, document.bits
         self.info, self.guides = dict(document.info), list(document.guides)
         self.channels, self.paths = list(document.channels), list(document.paths)
         self.root = GroupLayer("")
@@ -1185,12 +1248,29 @@ class Snapshot:
     def layers(self) -> list:
         return list(self.root.walk())
 
-    def tile(self, key: tuple, level: int = 0, channel: str = COLOR) -> Optional[np.ndarray]:
-        return compose(self.root, key, level, channel)
+    def tile(self, key: tuple, level: int = 0, channel: str = COLOR, fine: bool = False) -> Optional[np.ndarray]:
+        made = compose(self.root, key, level, channel)
+        return None if made is None else depth.with_bits(made, self.bits if fine else 8)
+
+    def tiles(self, keys: list, level: int = 0, channel: str = COLOR, fine: bool = False) -> list:
+        bits = self.bits if fine else 8
+        return [None if made is None else depth.with_bits(made, bits) for made in compose_many(self.root, keys, level, channel)]
 
     def filled_box(self, progress: Callable = lambda done: None, cancelled: Callable = lambda: False) -> Optional[QRect]:
+        if fast.ON:
+            out, keys = QRect(), keys_in(self.rect)
+            for start in range(0, len(keys), 256):
+                progress(start / len(keys))
+                if cancelled():
+                    return None
+                there = [(key, tile) for key, tile in zip(keys[start:start + 256], self.tiles(keys[start:start + 256], fine=True)) if tile is not None]
+                for (key, _tile), box in zip(there, boxes([tile for _key, tile in there]) if there else ()):
+                    if box:
+                        out = out.united(QRect(key[0] * TILE + box[0], key[1] * TILE + box[1], box[2] - box[0], box[3] - box[1]))
+            return out.intersected(self.rect)
+
         def one(key):
-            tile = self.tile(key)
+            tile = self.tile(key, fine=True)
             there = None if tile is None else tile[..., 3] > 0
             if there is None or not there.any():
                 return QRect()
@@ -1204,12 +1284,12 @@ class Snapshot:
             out = out.united(box)
         return out.intersected(self.rect)
 
-    def rows(self, top: int, count: int, channel: str = COLOR) -> np.ndarray:
-        out = np.zeros((count, self.width, 4), np.uint8)
+    def rows(self, top: int, count: int, channel: str = COLOR, fine: bool = False) -> np.ndarray:
+        out = np.zeros((count, self.width, 4), depth.kind(self.bits if fine else 8))
         for ty in range(top // TILE, (top + count - 1) // TILE + 1):
             y0 = ty * TILE - top
-            for tx in range((self.width - 1) // TILE + 1):
-                tile = self.tile((tx, ty), 0, channel)
+            keys = [(tx, ty) for tx in range((self.width - 1) // TILE + 1)]
+            for (tx, _ty), tile in zip(keys, self.tiles(keys, 0, channel, fine)):
                 if tile is not None:
                     part = out[y0:y0 + TILE, tx * TILE:(tx + 1) * TILE]
                     part[...] = tile[:part.shape[0], :part.shape[1]]

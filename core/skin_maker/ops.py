@@ -8,9 +8,10 @@ import numpy as np
 from PySide6.QtCore import QPointF, QRect, QRectF, Qt
 from PySide6.QtGui import QColor, QPainter, QPainterPath, QPen, QPolygonF, QTransform
 
-from core.skin_maker import adjustments, effects, gradients, lookup, patterns
+from core.skin_maker import adjustments, depth, effects, fast, gradients, lookup, patterns
 from core.skin_maker.blend import blend
-from core.skin_maker.filters import FILTERS, Once, Place
+from core.skin_maker.fast import wide
+from core.skin_maker.filters import FILTERS, Once, Place, table_of, through
 from core.skin_maker.tiles import (DEST_IN, DEST_OUT, PLUS, TILE, Surface, _halve, draw, empty, image_of, keys_in,
                                    make_cell, mix, painting, premultiplied, straight, tile_rect)
 from core.skin_maker.work import CREW, run_all
@@ -33,6 +34,15 @@ def compute(op: Op, source: Surface, progress: Callable = lambda done: None,
 
     def one(key):
         return _within(source, key, op.known[key] if key in op.known else op.render(source, key, 0))
+    if fast.ON and hasattr(op, "prepare"):
+        cells = []
+        for start in range(0, len(keys), 128):
+            if cancelled():
+                return None
+            progress(start / len(keys))
+            op.prepare(keys[start:start + 128], 0)
+            cells += [one(key) for key in keys[start:start + 128]]
+        return dict(zip(keys, cells))
     cells = [one(key) for key in keys] if len(keys) < 4 and not op.slow else run_all(one, keys, progress, cancelled, op.few)
     if op.error is not None:
         raise op.error
@@ -65,6 +75,14 @@ def _read_on(source: Surface, area: QRect, level: int) -> np.ndarray:
             near.setTop(max(0, area.y()))
             near.setBottom(min(whole.bottom(), area.bottom()))
     texels = source.read(near, level)
+    if area.contains(near):
+        out = np.empty((area.height(), area.width(), *texels.shape[2:]), texels.dtype)
+        x0, y0 = near.x() - area.x(), near.y() - area.y()
+        x1, y1 = x0 + near.width(), y0 + near.height()
+        out[y0:y1, x0:x1] = texels
+        out[y0:y1, :x0], out[y0:y1, x1:] = texels[:, :1], texels[:, -1:]
+        out[:y0], out[y1:] = out[y0:y0 + 1], out[y1 - 1:y1]
+        return out
     rows = np.clip(np.arange(area.y(), area.y() + area.height()) - near.y(), 0, near.height() - 1)
     columns = np.clip(np.arange(area.x(), area.x() + area.width()) - near.x(), 0, near.width() - 1)
     return texels[rows[:, None], columns[None]]
@@ -97,16 +115,13 @@ class FilterOp(Op):
         self.region = region if selection is None else region.intersected(selection.bounds())
         box = source.rect if selection is None else selection.bounds()
         self._box = (box.left(), box.top(), box.right() + 1, box.bottom() + 1)
-        self.table = None
-        if self.filter.table:
-            table = self.filter.apply(self.values)
-            self.table = np.concatenate([table, np.arange(256, dtype=np.uint8)[None]])
+        self.table = table_of(self.filter, self.values, source.bits) if self.filter.table else None
 
     def _mask(self, level: int) -> Optional[np.ndarray]:
         if self.selection is None:
             return None
         width, height = (max(1, side >> level) for side in (self.selection.width, self.selection.height))
-        return self.selection.read(QRect(0, 0, width, height), level)
+        return depth.as_bytes(self.selection.read(QRect(0, 0, width, height), level))
 
     def render(self, source, key, level):
         old = source.tile(key, level)
@@ -118,7 +133,8 @@ class FilterOp(Op):
         if self.error is not None:
             return old
         try:
-            new = self._from_full(source, key, level, old) if self.filter.fine and 0 < level <= 2 else self._made(source, key, level, old)
+            with depth.working(source.bits):
+                new = self._from_full(source, key, level, old) if self.filter.fine and 0 < level <= 2 else self._made(source, key, level, old)
         except Exception as e:
             self.error = e
             return old
@@ -126,7 +142,7 @@ class FilterOp(Op):
 
     def _from_full(self, source, key, level, old):
         side = TILE >> level
-        out = empty()
+        out = empty(4, source.bits)
         for y in range(1 << level):
             for x in range(1 << level):
                 spot = (key[0] << level) + x, (key[1] << level) + y
@@ -139,28 +155,28 @@ class FilterOp(Op):
 
     def _made(self, source, key, level, old):
         filter_, values = self.filter, self.filter.scaled(self.values, level)
-        reach = filter_.reach(values)
+        reach, kind = filter_.reach(values), depth.kind(source.bits)
+
+        def finished(new):
+            return premultiplied(new) if not filter_.premultiplied else np.array(new, np.uint8, order="C") if kind is np.uint8 else np.ascontiguousarray(depth.as_words(new))
         if filter_.placed:
             if not self._draws and not source.read(_around(key, reach), level).any():
                 return old
-            place = Place(lambda *area: _read_on(source, QRect(*area[:4]), area[4]), key[0] * TILE, key[1] * TILE, TILE,
-                          level, (source.width, source.height), self._box, self.colors, self.once, self._mask)
-            new = filter_.apply(place, values)
-            return np.array(new, np.uint8, order="C") if filter_.premultiplied else premultiplied(new)
+            place = Place(lambda *area: depth.worked(_read_on(source, QRect(*area[:4]), area[4])), key[0] * TILE, key[1] * TILE, TILE,
+                          level, (source.width, source.height), self._box, self.colors, self.once, self._mask, source.bits)
+            return finished(filter_.apply(place, values))
         if reach:
             texels = _read_on(source, _around(key, reach), level)
             if not texels.any():
                 return old
-            new = filter_.apply(texels if filter_.premultiplied else straight(texels), values)
-            new = new[reach:reach + TILE, reach:reach + TILE]
-            return np.array(new, np.uint8, order="C") if filter_.premultiplied else premultiplied(new)
+            new = filter_.apply(depth.worked(texels) if filter_.premultiplied else straight(texels), values)
+            return finished(new[reach:reach + TILE, reach:reach + TILE])
         if old is None:
             return None
         one_color = source.cell(key, level).solid is not None
         texels = straight(old[:1, :1] if one_color else old)
         if self.table is not None:
-            for i in range(3):
-                texels[..., i] = self.table[i][texels[..., i]]
+            texels = through(self.table, texels)
         else:
             texels = filter_.apply(texels, values)
         new = premultiplied(texels)
@@ -233,8 +249,8 @@ class PaintOp(Op):
     def paint(self, painter: QPainter) -> None:
         raise NotImplementedError
 
-    def _drawn(self, key: tuple, level: int) -> np.ndarray:
-        made = empty()
+    def _drawn(self, key: tuple, level: int, bits: int = 8) -> np.ndarray:
+        made = empty(4, bits)
         with painting(made) as painter:
             painter.setRenderHint(QPainter.RenderHint.Antialiasing)
             painter.translate(-key[0] * TILE, -key[1] * TILE)
@@ -249,10 +265,10 @@ class PaintOp(Op):
             mask = self.selection.tile(key, level)
             if mask is None:
                 return old
-        made = self._drawn(key, level)
+        made = self._drawn(key, level, source.bits)
         if mask is not None:
             draw(made, mask, DEST_IN)
-        new = empty() if old is None else old.copy()
+        new = empty(4, source.bits) if old is None else old.copy()
         if self.erase:
             draw(new, made, DEST_OUT, self.opacity)
         else:
@@ -265,11 +281,11 @@ class FillOp(PaintOp):
         super().__init__(region, **how)
         self.color, self.pattern = color, pattern
 
-    def _drawn(self, key, level):
-        made = super()._drawn(key, level) if not self.pattern else None
+    def _drawn(self, key, level, bits=8):
+        made = super()._drawn(key, level, bits) if not self.pattern else None
         if made is None:
             made = patterns.drawn(self.pattern[0], self.color, self.pattern[1], key, level)
-            made = super()._drawn(key, level) if made is None else made.copy()
+            made = super()._drawn(key, level, bits) if made is None else made.copy() if bits == 8 else depth.as_words(made)
         return made
 
     def paint(self, painter):
@@ -301,8 +317,8 @@ class GradientOp(PaintOp):
             stops = [(1 - at, color) for at, color in reversed(stops)]
         self.colors = gradients.table(stops)
 
-    def _drawn(self, key, level):
-        return gradients.drawn(self.form, self.start, self.end, self.colors, key, level, self.repeat)
+    def _drawn(self, key, level, bits=8):
+        return gradients.drawn(self.form, self.start, self.end, self.colors, key, level, self.repeat, bits=bits)
 
     def render(self, source, key, level):
         if not self.only_alpha:
@@ -312,7 +328,10 @@ class GradientOp(PaintOp):
         if old is None or self.selection is not None and mask is None:
             return old
         new = old.copy()
-        draw(new, self._drawn(key, level), DEST_IN)
+        draw(new, self._drawn(key, level, source.bits), DEST_IN)
+        if source.bits > 8 and self.opacity < 1:
+            cover = np.full((TILE, TILE), 65535, np.uint16) if mask is None else depth.as_words(mask)
+            return mix(old, new, (cover * np.float32(self.opacity) + np.float32(0.5)).astype(np.uint16))
         return new if mask is None and self.opacity >= 1 else mix(old, new, (
             np.full((TILE, TILE), 255, np.uint8) if mask is None else mask) if self.opacity >= 1 else (
             (255 if mask is None else mask) * np.full((TILE, TILE), self.opacity, np.float32) + 0.5).astype(np.uint8))
@@ -321,17 +340,17 @@ class GradientOp(PaintOp):
 def _over_rest(rest: Optional[np.ndarray], moved: Optional[np.ndarray]) -> Optional[np.ndarray]:
     if rest is None or moved is None:
         return moved if rest is None else rest
-    out = rest.copy()
+    out, full = rest.copy(), 255 if rest.dtype == np.uint8 else 65535
     a, b = rest[..., 3], moved[..., 3]
-    soft = (a > 0) & (a < 255) & (b > 0) & (b < 255)
+    soft = (a > 0) & (a < full) & (b > 0) & (b < full)
     draw(out, moved)
     if soft.any():
         under, over = rest[soft].astype(np.float32), moved[soft].astype(np.float32)
-        room = np.minimum(1, (255 - over[:, 3:]) / under[:, 3:])
+        room = np.minimum(1, (full - over[:, 3:]) / under[:, 3:])
         both = over + under * room
-        nearly = both[:, 3] >= 240
-        both[nearly] *= 255 / both[nearly][:, 3:]
-        out[soft] = np.minimum(255, both + 0.5)
+        nearly = both[:, 3] >= full * (240 / 255)
+        both[nearly] *= full / both[nearly][:, 3:]
+        out[soft] = np.minimum(full, both + 0.5)
     return out
 
 
@@ -355,18 +374,47 @@ class TransformOp(Op):
         self.region = bounds.united(self.landing).intersected(lifted.rect) if within is None else self.landing.intersected(within)
         stretch = math.sqrt(abs(matrix.determinant())) if self.possible else 1
         self.halvings = math.floor(-math.log2(max(stretch, 1e-6)))
+        self._ready: dict = {}
+
+    def prepare(self, keys: list, level: int) -> None:
+        if not fast.ON or not self.possible:
+            return
+        if len(self._ready) + len(keys) > 512:
+            self._ready.clear()
+        todo, jobs = [], []
+        for key in keys:
+            if (level, key) in self._ready:
+                continue
+            area = tile_rect(key, level)
+            found = self._from(area, level) if area.intersects(self.landing) else None
+            if found is None:
+                self._ready[(level, key)] = None
+                continue
+            source, at = found
+            size = 1 << at
+            todo.append((key, keys_in(QRectF(source.x() / size, source.y() / size, source.width() / size, source.height() / size).toAlignedRect()
+                                      .adjusted(-1, -1, 1, 1).intersected(QRect(0, 0, *self.lifted.size_at(at)))), at))
+            m = QTransform.fromScale(1 << level, 1 << level) * QTransform.fromTranslate(area.x(), area.y()) * self.back * QTransform.fromScale(1 / size, 1 / size)
+            jobs.append((m.m11(), m.m21(), m.m31(), m.m12(), m.m22(), m.m32(), m.m13(), m.m23(), m.m33()))
+        for at in {at for _key, _spots, at in todo}:
+            self.lifted.prepare(list({spot for _key, spots, size_ in todo for spot in spots if size_ == at}), at)
+        given = [({spot: texels for spot in spots if (texels := self.lifted.tile(spot, at)) is not None}, m) for (_key, spots, at), m in zip(todo, jobs)]
+        whole = level == 0 and (self.exact or self.matrix.type() in (QTransform.TransformationType.TxNone, QTransform.TransformationType.TxTranslate))
+        warped = fast.warped if self.lifted.bits == 8 else wide.warped
+        made = warped(given, self.lifted.channels, self.smooth and not whole) if given else ()
+        for (key, _spots, _at), texels in zip(todo, made):
+            self._ready[(level, key)] = texels
 
     def render(self, _source, key, level):
         rest = self.rest.tile(key, level) if self.rest is not None else None
-        moved = self._moved(key, level) if self.possible else None
+        if (level, key) not in self._ready:
+            self.prepare([key], level)
+        moved = self._ready[(level, key)] if (level, key) in self._ready else self._moved(key, level) if self.possible else None
+        if rest is not None and moved is not None:
+            moved = depth.like(moved, rest)
         return moved if self.lifted.channels == 1 else _over_rest(rest, moved)
 
-    def _moved(self, key, level):
-        area = tile_rect(key, level)
-        if not area.intersects(self.landing):
-            return None
-        if self.exact and level == 0:
-            return self._turned(area)
+    def _from(self, area: QRect, level: int) -> Optional[tuple]:
         at = max(0, level + self.halvings)
         if self.matrix.isAffine():
             source = self.back.mapRect(QRectF(area))
@@ -381,13 +429,25 @@ class TransformOp(Op):
             return None
         while (source.width() * source.height()) / (1 << 2 * at) > 1 << 25:
             at += 1
+        return source, at
+
+    def _moved(self, key, level):
+        area = tile_rect(key, level)
+        if not area.intersects(self.landing):
+            return None
+        if self.exact and level == 0:
+            return self._turned(area)
+        found = self._from(area, level)
+        if found is None:
+            return None
+        source, at = found
         size = 1 << at
         left, top = math.floor(source.left() / size) - 2, math.floor(source.top() / size) - 2
         part = QRect(left, top, math.ceil(source.right() / size) + 2 - left, math.ceil(source.bottom() / size) + 2 - top)
         texels = self.lifted.read(part, at)
         if not texels[::31, ::31].any() and not texels.any():
             return None
-        out = empty(self.lifted.channels)
+        out = empty(self.lifted.channels, self.lifted.bits)
         with painting(out) as painter:
             painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, self.smooth)
             painter.setTransform(QTransform.fromScale(size, size) * QTransform.fromTranslate(left * size, top * size)

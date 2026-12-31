@@ -1,5 +1,7 @@
 {
-"Configuration":"SKIN NAME",
-"Weight":6630,
-"Value":15000
+  "Configuration": "SKIN NAME",
+  "Config Type": "Factory",
+  "Description": "DESCRIPTION",
+  "Weight": 6630,
+  "Value": 15000
 }

@@ -87,7 +87,7 @@ class Profile:
         return (tool,)
 
 
-_MOD = ("quick_export", "export_target", "live_save")
+_MOD = ("quick_export", "export_target", "live_save", ("Compression for mods", "speed_fast", "speed_medium", "speed_slow"))
 _TEMPLATE = ("toggle_template", "template_top", "stop_at_edges", "template_own", None, "toggle_3d", "locate")
 _PLUGINS = ("Plugins", "plugins", "plugins_add", None, ("Edit the layer in", "edit_photoshop", "edit_gimp", "edit_paintnet"), None, "plugins_new",
             "plugins_folder", "plugins_guide", "plugins_reload")
@@ -142,7 +142,7 @@ PHOTOSHOP = Profile(
          ("Paste special", "paste_in_place", "paste_into"), "erase_selected", None, "fill", "stroke", None, "brush_new", "pattern_new", "shape_new", None, "transform",
          ("Transform", "transform_again", "transform_again_copy", None, "transform_skew", "transform_distort", "transform_perspective", None, "turn_half",
           "turn_right", "turn_left", None, "flip_h", "flip_v"), None, "swap_colors", "default_colors"),
-        ("Image", ("Adjustments", "brightness_contrast", "levels", "curves", "exposure", None, "vibrance", "hue_saturation",
+        ("Image", ("Mode", "bits_8", "bits_16"), None, ("Adjustments", "brightness_contrast", "levels", "curves", "exposure", None, "vibrance", "hue_saturation",
                    "color_balance", "black_white", "photo_filter", "channel_mixer", "color_lookup", None, "invert", "posterize", "threshold",
                    "gradient_map", "selective_color", None, "shadows_highlights", None, "greyscale", "equalize", "*adjustments"),
          None, "auto_level", "auto_contrast", "auto_color", None, "image_size", "canvas_size",
@@ -176,7 +176,7 @@ PHOTOSHOP = Profile(
         ("Help", "keys", "plugins_guide"),
     ),
     names={
-        "import": "Place embedded...", "export": "Export as...", "erase_selected": "Clear", "transform": "Free transform",
+        "bits_8": "8 Bits/Channel", "bits_16": "16 Bits/Channel", "import": "Place embedded...", "export": "Export as...", "erase_selected": "Clear", "transform": "Free transform",
         "step_back": "Toggle last state", "select_all": "All", "select_invert": "Inverse", "layer_group": "Group layers",
         "layer_ungroup": "Ungroup layers", "flatten": "Flatten image", "invert": "Invert", "greyscale": "Desaturate",
         "black_white": "Black and white...", "auto_level": "Auto tone", "blur": "Gaussian blur...", "unfocus": "Lens blur...",
@@ -243,7 +243,7 @@ PAINTNET = Profile(
         ("View", "zoom_in", "zoom_out", "zoom_fit", "zoom_selection", "zoom_full", None, "grid", "rulers", "guides", "snap",
          "guides_clear", "grid_size", "mask_over", None, *_TEMPLATE, None, ("Panels", "*panels", None, "hide_panels", "panels_reset")),
         ("Image", "crop", "image_size", "canvas_size", None, "image_flip_h", "image_flip_v", None, "image_right", "image_left",
-         "image_half", None, "flatten", None, "colorable"),
+         "image_half", None, "flatten", None, ("Bits per channel", "bits_8", "bits_16"), "colorable"),
         ("Layers", "layer_new", "layer_delete", "layer_duplicate", "layer_merge", "import", None, "flip_h", "flip_v", None, "transform",
          ("Transform", "transform_skew", "transform_distort", "transform_perspective", None, "turn_right", "turn_left", "turn_half"), None,
          ("Mask and group", "layer_group", "layer_ungroup", None, "mask_show", "mask_selection", "mask_apply", "mask_delete", "mask_off",
@@ -331,7 +331,7 @@ GIMP = Profile(
          "path_from_selection", "path_to_selection"),
         ("View", "zoom_in", "zoom_out", "zoom_fit", "zoom_selection", "zoom_full", None, "extras", "guides", "grid", "snap",
          "guides_clear", "grid_size", "mask_over", "rulers", None, "screen_gimp", None, *_TEMPLATE),
-        ("Image", "image_duplicate", None, ("Transform", "image_flip_h", "image_flip_v", None, "image_right", "image_left", "image_half"),
+        ("Image", "image_duplicate", None, ("Precision", "bits_8", "bits_16"), None, ("Transform", "image_flip_h", "image_flip_v", None, "image_right", "image_left", "image_half"),
          "canvas_size", "image_size", None, "crop", "trim", None, "merge_visible", "flatten", None, "colorable"),
         ("Layer", "layer_new", "stamp_visible", "layer_group", None, "layer_duplicate", "layer_merge", "layer_delete", None,
          ("Stack", "go_up", "go_down", "go_top", "go_bottom", None, "layer_up", "layer_down", "layer_top", "layer_bottom"),
@@ -363,7 +363,7 @@ GIMP = Profile(
         ("Help", "keys", "plugins_guide"),
     ),
     names={
-        "import": "Open as layers...", "export": "Export as...", "quick_export": "Save to mod", "copy_merged": "Copy visible",
+        "bits_8": "8-bit integer", "bits_16": "16-bit integer", "import": "Open as layers...", "export": "Export as...", "quick_export": "Save to mod", "copy_merged": "Copy visible",
         "paste_new_layer": "New layer", "paste_new_image": "New image", "erase_selected": "Clear", "fill_first": "Fill with FG color",
         "fill_second": "Fill with BG color", "stroke": "Stroke selection...", "select_all": "All", "deselect": "None",
         "select_invert": "Invert", "color_range": "By color...", "contract": "Shrink...", "expand": "Grow...",

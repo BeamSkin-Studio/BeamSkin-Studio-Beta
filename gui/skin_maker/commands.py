@@ -7,7 +7,7 @@ from PySide6.QtCore import QByteArray, QMimeData, QPoint, QPointF, QRect, QRectF
 from PySide6.QtGui import QColor, QGuiApplication, QPainterPath, QTransform
 from PySide6.QtWidgets import QApplication
 
-from core.skin_maker import formats, ops, plugins
+from core.skin_maker import depth, formats, ops, plugins
 from core.skin_maker import selection as sel
 from core.skin_maker.compose import together
 from core.skin_maker.document import Document, Locked
@@ -42,6 +42,11 @@ class Clip:
                          if not isinstance(one, GroupLayer)), (1, 1))
             self._surface = together(list(self.layers), *size, first.channel)
         return self._surface
+
+    def with_bits(self, bits: int) -> "Clip":
+        if self.surface.bits == bits:
+            return self
+        return Clip(self.surface.with_bits(bits), foreign=self.foreign, mask=self.mask)
 
     @property
     def box(self) -> QRect:
@@ -116,6 +121,8 @@ class EditCommands:
             a(name, text, lambda s=step, t=text: self._change_size(
                 lambda progress, _c: self.session.document.turned_image(*s, t, progress), t))
         a("image_duplicate", L("Duplicate the picture"), self.duplicate_document)
+        for bits in depth.BITS:
+            a(f"bits_{bits}", L("{bits} bits per channel", bits=bits), lambda _on, bits=bits: self._set_bits(bits), "", True)
         a("colorable", L("Colorable skin (vehicle paints)"), self._set_colorable, "palette", True)
 
         a("repeat_filter", L("Repeat the last filter"), lambda: self.repeat_filter(False))
@@ -188,7 +195,7 @@ class EditCommands:
         mime.setData(_CLIP, QByteArray(str(id(clip)).encode()))
         box = clip.box if clip.layers and self._small(clip.layers) or not clip.layers else QRect()
         if 0 < box.width() * box.height() <= _LARGEST:
-            mime.setImageData(image_of(np.ascontiguousarray(clip.surface.read(box))).copy())
+            mime.setImageData(image_of(np.ascontiguousarray(depth.as_bytes(clip.surface.read(box)))).copy())
         QGuiApplication.clipboard().setMimeData(mime)
 
     @staticmethod
@@ -248,7 +255,7 @@ class EditCommands:
         if mime.hasImage():
             image = QGuiApplication.clipboard().image()
             if not image.isNull():
-                return Clip(from_pixels(pixels_of(image)), foreign=True)
+                return Clip(from_pixels(pixels_of(image, 16 if image.depth() > 32 else 8)), foreign=True)
         elif mime.hasUrls():
             self.open_dropped([u.toLocalFile() for u in mime.urls() if u.isLocalFile()])
             return None
@@ -269,6 +276,7 @@ class EditCommands:
         if clip.box.isEmpty():
             self.session.message.emit(L("There is no picture to paste."), "info")
             return
+        clip = clip.with_bits(document.bits)
         if self.session.profile.open_steps and how != "into":
             self._float(clip.surface, clip.mask, None if clip.foreign else clip.box.topLeft(), L("Paste"),
                         "" if onto and (isinstance(document.active, PixelLayer) or document.quick is not None) else L("Pasted"))
@@ -398,7 +406,7 @@ class EditCommands:
         if box.isEmpty():
             self.session.message.emit(L("There is no picture to paste."), "info")
             return
-        document = Document(box.width(), box.height())
+        document = Document(box.width(), box.height(), bits=clip.surface.bits)
         document.root.children[0].surface = from_pixels(clip.surface.read(box))
         document.root.children[0].name = L("Pasted")
         self.add_document(document, L("Untitled"))
@@ -505,6 +513,9 @@ class EditCommands:
 
     def filter(self, name: str, values: Optional[dict] = None, ask: bool = True) -> None:
         self.session.settle()
+        if FILTERS[name].host is not None:
+            self._hosted(name, values, ask)
+            return
         document = self.session.document
         layer = document.paintable()
         if isinstance(layer, MaskLayer):
@@ -618,7 +629,7 @@ class EditCommands:
             source = together([layer], document.width, document.height, self.session.channel)
         else:
             source = layer.to_surface() if isinstance(layer, VectorLayer) else layer.surface
-        made = Surface(document.width, document.height, 1)
+        made = Surface(document.width, document.height, 1, source.bits)
         for key, cell in list(source.cells.items()):
             alpha = np.ascontiguousarray(cell.array()[..., 3])
             if alpha.any():
@@ -676,6 +687,16 @@ class EditCommands:
         self.session.settle()
         document = self.session.document
         self.add_document(document.twin(), L("{name} copy", name=document.name))
+
+    def _set_bits(self, bits: int) -> None:
+        document = self.session.document
+        try:
+            if document is not None and document.bits != bits:
+                self.session.settle()
+                label = L("{bits} bits per channel", bits=bits)
+                self.run_blocking(lambda progress, _c: document.in_bits(bits, progress, label), label)()
+        finally:
+            self._update_actions()
 
     def _set_colorable(self, on: bool) -> None:
         document = self.session.document

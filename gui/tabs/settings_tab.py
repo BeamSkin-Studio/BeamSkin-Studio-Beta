@@ -499,8 +499,8 @@ class SettingsTab(QWidget):
         self._setting_row(
             rows, lambda: t("settings.testing", default="Developer Testing Mode"),
             lambda: t("settings.testing_desc", default=(
-                "For developers: adds an “Add All Vehicles” button to the sidebar, and every skin you add goes to "
-                "all vehicles of the project.")),
+                "For developers: adds a “Testing” page that tries every kind of skin on every vehicle, checks the "
+                "exported files and takes pictures of them in BeamNG.drive.")),
             self._testing_checkbox)
 
     def _say(self, widget, text) -> None:
@@ -1065,8 +1065,9 @@ class SettingsTab(QWidget):
         from utils import session_log
         path = os.path.join(tempfile.gettempdir(), "BeamSkinStudio_log.txt")
         try:
+            from core.problem_report import clean
             with open(path, "w", encoding="utf-8") as f:
-                f.write(session_log.text())
+                f.write(clean(session_log.text()))
             opened = QDesktopServices.openUrl(QUrl.fromLocalFile(path))
         except OSError as e:
             print(f"[WARNING] _open_log: {type(e).__name__}: {e}")

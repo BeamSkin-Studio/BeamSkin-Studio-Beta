@@ -64,7 +64,7 @@ class SelectTool(Tool):
         if not self.document.rect.contains(x, y):
             return False
         cell = selection.cells.get((x // 256, y // 256))
-        if cell is None or (cell.solid if cell.solid is not None else cell.array()[y % 256, x % 256]) < 128:
+        if cell is None or (cell.solid if cell.solid is not None else cell.array()[y % 256, x % 256]) < (128 if selection.bits == 8 else 32768):
             return False
         self._outline = (self.document.transform_selection(), QPointF(at))
         return True

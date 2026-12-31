@@ -9,9 +9,11 @@ import numpy as np
 from PySide6.QtCore import QByteArray, QPointF, QRect, QRectF, Qt
 from PySide6.QtGui import QColor, QFont, QFontMetricsF, QPainter, QPainterPath, QPen, QTransform
 
-from core.skin_maker.filters import FILTERS
+from core.skin_maker import depth, fast
+from core.skin_maker.filters import FILTERS, table_of, through
 from core.skin_maker.shapes import is_line, shape_path, special_line, stroked
 from core.skin_maker.tiles import TILE, Surface, make_cell, painting, tile_rect
+from core.skin_maker.work import WORKERS, run_all
 
 COLOR, PALETTE = "color", "palette"
 _KNOWN = np.uint32(0xFF000000)
@@ -20,6 +22,7 @@ _IDS = itertools.count(1)
 
 class Layer:
     kind = "layer"
+    bits = 8
     PROPS = ("name", "visible", "opacity", "mode", "lock_pixels", "lock_position", "lock_alpha", "channel", "clip", "fill",
              "mask_on", "styles")
 
@@ -64,6 +67,10 @@ class PixelLayer(Layer):
         self.surface = surface
         self.live = None
 
+    @property
+    def bits(self) -> int:
+        return self.surface.bits
+
     def tile(self, key, level):
         if self.live is not None and self.live.region.intersects(tile_rect(key, level)):
             return self.live.render(self.surface, key, level)
@@ -100,6 +107,15 @@ class MaskLayer(PixelLayer):
     def parent(self, _value) -> None:
         pass
 
+    def shown(self, key: tuple, level: int):
+        if self.live is None:
+            cell = self.surface.cell(key, level)
+            if cell is None:
+                return self.outside
+            return self.value(key, level) if cell.solid is not None else (cell.array(), self.outside)
+        texels = self.tile(key, level)
+        return self.outside if texels is None else (texels, self.outside)
+
     def value(self, key: tuple, level: int):
         if self.live is None:
             cell = self.surface.cell(key, level)
@@ -110,6 +126,15 @@ class MaskLayer(PixelLayer):
             texels = self.tile(key, level)
             if texels is None:
                 return self.outside
+        if texels.dtype != np.uint8:
+            found = depth.fine(texels)
+            light = found[..., 0] * np.float32(29 / 256) + found[..., 1] * np.float32(150 / 256) + found[..., 2] * np.float32(77 / 256)
+            if self.outside:
+                light = light + (255 - found[..., 3]) * np.float32(self.outside / 255)
+            if light.size == 1:
+                light = min(255.0, float(light[0, 0]))
+                return round(light) if abs(light - round(light)) < 0.002 else light
+            return np.minimum(light, 255)
         flat = np.ascontiguousarray(texels).view(np.uint32)[..., 0]
         light = ((flat & 255) * 29 + ((flat >> 8) & 255) * 150 + ((flat >> 16) & 255) * 77 + 128) >> 8
         if self.outside:
@@ -118,22 +143,22 @@ class MaskLayer(PixelLayer):
 
     def solidify(self) -> None:
         from core.skin_maker.tiles import OVER, draw, keys_in, solid_cell
-        ground = solid_cell(0xFF000000 | self.outside * 0x010101)
+        ground = solid_cell(depth.color(0xFF000000 | self.outside * 0x010101, self.bits), 4, self.bits)
         for key in keys_in(self.surface.rect):
             cell = self.surface.cells.get(key)
             if cell is None:
                 self.surface.put(key, ground)
-            elif cell.solid is None or cell.solid >> 24 != 255:
+            elif cell.solid is None or cell.solid >> (24 if self.bits == 8 else 48) != (255 if self.bits == 8 else 65535):
                 under = ground.array().copy()
                 draw(under, cell.array(), OVER)
                 self.surface.put(key, under)
 
     def selection(self) -> Surface:
         from core.skin_maker.tiles import keys_in, solid_cell
-        out = Surface(self.surface.width, self.surface.height, 1)
+        out, times = Surface(self.surface.width, self.surface.height, 1, self.bits), 1 if self.bits == 8 else 257
         for key in keys_in(out.rect):
             value = self.value(key, 0)
-            out.put(key, (solid_cell(value, 1) if value else None) if isinstance(value, int) else value)
+            out.put(key, (solid_cell(round(value * times), 1, self.bits) if value else None) if isinstance(value, (int, float)) else value)
         out._trim()
         return out
 
@@ -156,7 +181,7 @@ class AdjustLayer(Layer):
                 and filter_.owner is None and filter_.id != "color_to_alpha")
 
     def change(self, filter_id: str, values: dict) -> None:
-        self.filter_id, self.values, self._table = filter_id, dict(values), None
+        self.filter_id, self.values, self._table, self._fine_table = filter_id, dict(values), None, None
 
     def _numbers(self, filter_) -> dict:
         values = {**filter_.defaults(), **self.values}
@@ -166,20 +191,52 @@ class AdjustLayer(Layer):
                 values[p.key] = tuple(int(text[i:i + 2], 16) for i in (1, 3, 5))
         return values
 
+    def table(self, bits: int = 8) -> Optional[np.ndarray]:
+        filter_ = FILTERS.get(self.filter_id)
+        if filter_ is None or bits > 8 and not filter_.table:
+            return None
+        if bits > 8:
+            if self._fine_table is None:
+                self._fine_table = table_of(filter_, self._numbers(filter_), bits)
+            return self._fine_table
+        if self._table is None:
+            self._table = np.ascontiguousarray(filter_.apply(self._numbers(filter_))[:3], np.uint8) if filter_.table else np.zeros(1 << 24, np.uint32)
+        return self._table
+
+    def learn(self, colors: np.ndarray) -> None:
+        filter_, table = FILTERS[self.filter_id], self.table()
+        values = self._numbers(filter_)
+        plain = values.get("colorize") or not any(value for key, value in values.items() if "_" in key)
+        if fast.ON and self.filter_id == "hue_saturation" and plain and abs(values["hue"]) <= 360:
+            much = values["tint"] if values["colorize"] else values["saturation"]
+            fast.hues(np.ascontiguousarray(colors), table, values["hue"], much, values["lightness"], values["colorize"])
+            return
+
+        def one(part):
+            row = (part | _KNOWN).view(np.uint8).reshape(1, -1, 4)
+            table[part] = np.ascontiguousarray(filter_.apply(row, values)).view(np.uint32).ravel() | _KNOWN
+        if len(colors) < 20000:
+            one(colors)
+        else:
+            run_all(one, np.array_split(colors, min(WORKERS * 4, len(colors) // 8000)))
+
     def changed(self, texels: np.ndarray) -> np.ndarray:
         filter_ = FILTERS.get(self.filter_id)
         if filter_ is None:
             return texels
-        table = self._table
+        if texels.dtype != np.uint8:
+            if filter_.table:
+                return depth.fine(through(self.table(16), texels))
+            with depth.working(16):
+                out = np.array(filter_.apply(texels, self._numbers(filter_)), np.float32)
+            out[..., 3] = texels[..., 3]
+            return out
+        table = self.table()
         if filter_.table:
-            if table is None:
-                table = self._table = filter_.apply(self._numbers(filter_))
             out = texels.copy()
             for i in range(3):
                 out[..., i] = table[i][texels[..., i]]
             return out
-        if table is None:
-            table = self._table = np.zeros(1 << 24, np.uint32)
         flat = np.ascontiguousarray(texels).view(np.uint32)[..., 0]
         colors = (flat & 0xFFFFFF).ravel()
         with self._lock:
@@ -268,7 +325,7 @@ class VectorLayer(Layer):
 
     def __init__(self, name: str, content: str, settings: dict, matrix: QTransform, width: int, height: int):
         super().__init__(name)
-        self.content, self.width, self.height = content, width, height
+        self.content, self.width, self.height, self.bits = content, width, height, 8
         self.settings, self.matrix = dict(settings), QTransform(matrix)
         self.live_matrix: Optional[QTransform] = None
         self._forget()
@@ -335,7 +392,7 @@ class VectorLayer(Layer):
             return None
         side = self._SIDE * TILE
         bx, by = key[0] // self._SIDE, key[1] // self._SIDE
-        block = np.zeros((side, side, 4), np.uint8)
+        block = np.zeros((side, side, 4), depth.kind(self.bits))
         with painting(block) as painter:
             painter.translate(-bx * side, -by * side)
             painter.scale(1 / (1 << level), 1 / (1 << level))
@@ -353,7 +410,7 @@ class VectorLayer(Layer):
 
     def to_surface(self) -> Surface:
         from core.skin_maker.tiles import keys_in
-        out = Surface(self.width, self.height)
+        out = Surface(self.width, self.height, 4, self.bits)
         for key in keys_in(self.bounds()):
             tile = self.tile(key, 0)
             if tile is not None:
@@ -361,8 +418,13 @@ class VectorLayer(Layer):
         return out
 
     def duplicate(self):
-        return VectorLayer(self.name, self.content, self.settings, self.matrix, self.width,
-                           self.height)._take_props(self)
+        out = VectorLayer(self.name, self.content, self.settings, self.matrix, self.width, self.height)._take_props(self)
+        out.bits = self.bits
+        return out
+
+
+def bits_of_all(layers: list) -> int:
+    return max((max(layer.bits, layer.mask.bits if layer.mask is not None else 8) for layer in layers), default=8)
 
 
 class GroupLayer(Layer):
@@ -373,6 +435,10 @@ class GroupLayer(Layer):
         self.mode = "pass"
         self.children: list = []
         self.open = True
+
+    @property
+    def bits(self) -> int:
+        return bits_of_all(self.children)
 
     def add(self, layer: Layer, index: Optional[int] = None) -> None:
         layer.parent = self

@@ -166,7 +166,7 @@ def _model_error(exc) -> str:
         return describe(exc)
     if isinstance(exc, ValueError) and str(exc).strip():
         return str(exc).strip().rstrip(".") + "."
-    return "The model couldn\u2019t be loaded. " + describe(exc)
+    return _t("model_preview.load_failed", "The model couldn\u2019t be loaded. ") + describe(exc)
 
 
 def _stack_files(layers, skin) -> list:
@@ -253,7 +253,7 @@ class _LoadingOverlay(QWidget):
         lay = QVBoxLayout(self)
         lay.setAlignment(Qt.AlignCenter)
         lay.setSpacing(12)
-        self.title = QLabel("Loading 3D preview…")
+        self.title = QLabel(_t("model_preview.loading_preview", "Loading 3D preview…"))
         self.title.setAlignment(Qt.AlignCenter)
         self.title.setFont(font(14, "bold"))
         self.detail = QLabel("")
@@ -389,7 +389,7 @@ class _ThemedDialog(DialogShell):
         top.addLayout(col, 1)
         shell.addLayout(top)
 
-        self.cancel_btn = QPushButton("Cancel")
+        self.cancel_btn = QPushButton(_t("model_preview.cancel", "Cancel"))
         self.cancel_btn.setObjectName("mpv_dlg_cancel")
         self.cancel_btn.setCursor(Qt.PointingHandCursor)
         self.cancel_btn.setAutoDefault(False)
@@ -462,13 +462,13 @@ class _ThemedDialog(DialogShell):
 class _PresetNameDialog(_ThemedDialog):
 
     def __init__(self, parent, existing: list[str], initial: str = ""):
-        super().__init__(parent, "Save preset", "Save preset", "Save")
+        super().__init__(parent, _t("model_preview.preset_save_title", "Save preset"), _t("model_preview.preset_save_title", "Save preset"), "Save")
         self._existing = {n.lower(): n for n in existing}
-        label = QLabel("Name")
+        label = QLabel(_t("model_preview.preset_name", "Name"))
         label.setProperty("muted", "true")
         self.body.addWidget(label)
         self.edit = QLineEdit(initial)
-        self.edit.setPlaceholderText("e.g. Kombi, Roof lights, Without spoiler")
+        self.edit.setPlaceholderText(_t("model_preview.preset_example", "e.g. Kombi, Roof lights, Without spoiler"))
         self.edit.setMaxLength(80)
         self.edit.setClearButtonEnabled(True)
         self.edit.setMinimumHeight(38)
@@ -483,10 +483,10 @@ class _PresetNameDialog(_ThemedDialog):
         name = text.strip()
         self.ok_btn.setEnabled(bool(name))
         if name and name.lower() in self._existing:
-            self.set_hint(f"A preset named \"{self._existing[name.lower()]}\" already exists. "
-                          f"Saving will ask before replacing it.", warn=True)
+            self.set_hint(_t("model_preview.preset_exists", "A preset named \"{name}\" already exists. "
+                             "Saving will ask before replacing it.", name=self._existing[name.lower()]), warn=True)
         else:
-            self.set_hint("Saves which parts are shown for this model.")
+            self.set_hint(_t("model_preview.preset_hint", "Saves which parts are shown for this model."))
 
     def _try_accept(self):
         if self.ok_btn.isEnabled():
@@ -783,8 +783,8 @@ class ModelPreviewPanel(QWidget):
         paint_lay.setSpacing(6)
         self.paint_btns = []
         for i in range(3):
-            b = QPushButton(f"Paint {i + 1}")
-            b.setToolTip("Pick the colour BeamNG would use for this paint slot on the colorable skin")
+            b = QPushButton(_t("model_preview.paint", "Paint {number}", number=i + 1))
+            b.setToolTip(_t("model_preview.paint_tip", "Pick the colour BeamNG would use for this paint slot on the colorable skin"))
             b.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Fixed)
             b.setMinimumWidth(0)
             b.setCursor(Qt.PointingHandCursor)
@@ -797,8 +797,8 @@ class ModelPreviewPanel(QWidget):
 
         self.full_res_check = QCheckBox(_t("model_preview.full_res", "Full resolution textures"))
         self.full_res_check.setToolTip(
-            "Use the texture at its native size (up to 8192 px) instead of 2048 px.\n"
-            "Sharper, but slower to load and uses more video memory."
+            _t("model_preview.full_res_tip", "Use the texture at its native size (up to 8192 px) instead of 2048 px.\n"
+            "Sharper, but slower to load and uses more video memory.")
         )
         self.full_res_check.setChecked(bool(store.get_option("full_res_textures", False)))
         self.full_res_check.toggled.connect(self._on_full_res_toggled)
@@ -806,8 +806,8 @@ class ModelPreviewPanel(QWidget):
 
         self.auto_refresh_check = QCheckBox(_t("model_preview.auto_refresh", "Auto-refresh when files change"))
         self.auto_refresh_check.setToolTip(
-            "Checks the texture files about once a second and redraws the model\n"
-            "as soon as one of them has been saved or replaced.")
+            _t("model_preview.auto_refresh_tip", "Checks the texture files about once a second and redraws the model\n"
+            "as soon as one of them has been saved or replaced."))
         self.auto_refresh_check.setChecked(bool(store.get_option("auto_refresh_textures", True)))
         self.auto_refresh_check.toggled.connect(
             lambda on: store.set_option("auto_refresh_textures", bool(on)))
@@ -815,7 +815,7 @@ class ModelPreviewPanel(QWidget):
         refresh_row.setSpacing(8)
         refresh_row.addWidget(self.auto_refresh_check, 1)
         self.refresh_btn = QPushButton(_t("model_preview.refresh", "Refresh"))
-        self.refresh_btn.setToolTip("Reload the skin textures from disk and redraw the model")
+        self.refresh_btn.setToolTip(_t("model_preview.refresh_tip", "Reload the skin textures from disk and redraw the model"))
         self.refresh_btn.setCursor(Qt.PointingHandCursor)
         self.refresh_btn.clicked.connect(lambda: self._reload_textures())
         refresh_row.addWidget(self.refresh_btn)
@@ -829,8 +829,8 @@ class ModelPreviewPanel(QWidget):
         self.env_combo.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Fixed)
         self.env_combo.setMinimumWidth(0)
         self.env_combo.setToolTip(
-            "Lighting: the environment the car is lit by, read from the game's own level cubemaps.\n"
-            "Showroom is the vehicle-select look; Garage is the garage level.")
+            _t("model_preview.lighting_tip", "Lighting: the environment the car is lit by, read from the game's own level cubemaps.\n"
+            "Showroom is the vehicle-select look; Garage is the garage level."))
         for env_id, (label, _level) in env_mod.ENVIRONMENTS.items():
             self.env_combo.addItem(label, env_id)
         idx = self.env_combo.findData(self._env_id)
@@ -842,7 +842,7 @@ class ModelPreviewPanel(QWidget):
         self.uv_combo = QComboBox()
         self.uv_combo.addItems(["UV set 1", "UV set 2"])
         self.uv_combo.setVisible(False)
-        self.uv_combo.setToolTip("UV set the skin is laid out on (BeamNG skins use UV set 2)")
+        self.uv_combo.setToolTip(_t("model_preview.uv_set_tip", "UV set the skin is laid out on (BeamNG skins use UV set 2)"))
         self.uv_combo.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Fixed)
         self.uv_combo.setMinimumWidth(0)
         self.uv_combo.currentIndexChanged.connect(self._on_uv_changed)
@@ -870,8 +870,8 @@ class ModelPreviewPanel(QWidget):
         self.auto_exposure_check.setCursor(Qt.PointingHandCursor)
         self.auto_exposure_check.setFixedHeight(24)
         self.auto_exposure_check.setToolTip(
-            "On: the brightness adapts to the car and the lighting, like the game's eye adaptation.\n"
-            "Off: the brightness is locked; set it with the slider.")
+            _t("model_preview.auto_exposure_tip", "On: the brightness adapts to the car and the lighting, like the game's eye adaptation.\n"
+            "Off: the brightness is locked; set it with the slider."))
         self.auto_exposure_check.setChecked(bool(store.get_option("preview_auto_exposure", True)))
         exl.addWidget(self.auto_exposure_check)
         self.exposure_slider = QSlider(Qt.Horizontal)
@@ -893,7 +893,7 @@ class ModelPreviewPanel(QWidget):
         exl.addWidget(self.exposure_value)
         self.exposure_reset_btn = QPushButton("↺")
         self.exposure_reset_btn.setObjectName("mpv_icon_btn")
-        self.exposure_reset_btn.setToolTip("Reset the exposure to 0 EV")
+        self.exposure_reset_btn.setToolTip(_t("model_preview.exposure_reset_tip", "Reset the exposure to 0 EV"))
         self.exposure_reset_btn.setCursor(Qt.PointingHandCursor)
         self.exposure_reset_btn.setFixedSize(24, 24)
         self.exposure_reset_btn.clicked.connect(lambda: self.exposure_slider.setValue(0))
@@ -922,13 +922,13 @@ class ModelPreviewPanel(QWidget):
         grid = QGridLayout()
         grid.setHorizontalSpacing(6)
         grid.setVerticalSpacing(6)
-        self.all_btn = QPushButton("All")
-        self.all_btn.setToolTip("Show every part (only the ones matching the search, if one is active)")
-        self.none_btn = QPushButton("None")
-        self.none_btn.setToolTip("Hide every part (only the ones matching the search, if one is active)")
-        self.auto_btn = QPushButton("Auto")
+        self.all_btn = QPushButton(_t("model_preview.parts_all", "All"))
+        self.all_btn.setToolTip(_t("model_preview.parts_all_tip", "Show every part (only the ones matching the search, if one is active)"))
+        self.none_btn = QPushButton(_t("model_preview.parts_none", "None"))
+        self.none_btn.setToolTip(_t("model_preview.parts_none_tip", "Hide every part (only the ones matching the search, if one is active)"))
+        self.auto_btn = QPushButton(_t("model_preview.auto_exposure_short", "Auto"))
         self.auto_btn.setToolTip(
-            "Show active configuration meshes, including frame and interior; hide helper and LOD meshes."
+            _t("model_preview.parts_auto_tip", "Show active configuration meshes, including frame and interior; hide helper and LOD meshes.")
         )
         for i, b in enumerate((self.all_btn, self.none_btn, self.auto_btn)):
             b.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Fixed)
@@ -937,7 +937,7 @@ class ModelPreviewPanel(QWidget):
             grid.addWidget(b, 0, i)
         self.load_beamng_parts_btn = QPushButton(_t("uv_exporter.load_parts", "Load BeamNG parts…"))
         self.load_beamng_parts_btn.setToolTip(
-            "Use the live mesh names exported by the BeamSkin Studio BeamNG UI app"
+            _t("model_preview.load_parts_tip", "Use the live mesh names exported by the BeamSkin Studio BeamNG UI app")
         )
         self.load_beamng_parts_btn.clicked.connect(self._load_beamng_parts)
         self.exporter_setup_btn = QPushButton(_t("model_preview.btn_exporter_setup", "Exporter mod setup…"))
@@ -975,20 +975,20 @@ class ModelPreviewPanel(QWidget):
         self.preset_combo.setMinimumContentsLength(8)
         self.preset_combo.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Fixed)
         self.preset_combo.setMinimumWidth(0)
-        self.preset_combo.setToolTip("Saved part selections for this model")
+        self.preset_combo.setToolTip(_t("model_preview.preset_combo_tip", "Saved part selections for this model"))
         self.preset_combo.currentIndexChanged.connect(self._update_preset_buttons)
         self.preset_combo.activated.connect(lambda _i: self._load_preset())
         prl.addWidget(self.preset_combo)
         preset_row = QHBoxLayout()
         preset_row.setSpacing(6)
-        self.preset_load_btn = QPushButton("Load")
-        self.preset_load_btn.setToolTip("Apply the selected preset to the part list")
-        self.preset_save_btn = QPushButton("Save as…")
-        self.preset_save_btn.setToolTip("Save the parts that are checked now as a named preset.\n"
-                                        "Use an existing name to overwrite that preset.")
-        self.preset_del_btn = QPushButton("Delete")
+        self.preset_load_btn = QPushButton(_t("model_preview.preset_load", "Load"))
+        self.preset_load_btn.setToolTip(_t("model_preview.preset_load_tip", "Apply the selected preset to the part list"))
+        self.preset_save_btn = QPushButton(_t("model_preview.preset_save_as", "Save as…"))
+        self.preset_save_btn.setToolTip(_t("model_preview.preset_save_tip", "Save the parts that are checked now as a named preset.\n"
+                                        "Use an existing name to overwrite that preset."))
+        self.preset_del_btn = QPushButton(_t("model_preview.preset_delete", "Delete"))
         self.preset_del_btn.setObjectName("mpv_danger_ghost")
-        self.preset_del_btn.setToolTip("Delete the selected preset")
+        self.preset_del_btn.setToolTip(_t("model_preview.preset_delete_tip", "Delete the selected preset"))
         for b in (self.preset_load_btn, self.preset_save_btn, self.preset_del_btn):
             b.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Fixed)
             b.setMinimumWidth(0)
@@ -998,12 +998,12 @@ class ModelPreviewPanel(QWidget):
         self.preset_load_btn.clicked.connect(self._load_preset)
         self.preset_save_btn.clicked.connect(self._save_preset)
         self.preset_del_btn.clicked.connect(self._delete_preset)
-        self.save_btn = QPushButton("Save selection")
+        self.save_btn = QPushButton(_t("model_preview.save_selection", "Save selection"))
         self.save_btn.setObjectName("mpv_save")
         self.save_btn.setCursor(Qt.PointingHandCursor)
         self.save_btn.setToolTip(
-            "Remember which parts are shown for this model.\n"
-            "Nothing is saved until you press this button.")
+            _t("model_preview.save_selection_tip", "Remember which parts are shown for this model.\n"
+            "Nothing is saved until you press this button."))
         self.save_btn.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Fixed)
         self.save_btn.setMinimumWidth(0)
         self.save_btn.setEnabled(False)
@@ -1014,11 +1014,11 @@ class ModelPreviewPanel(QWidget):
 
         self._keywords: list[str] = []
         self.search = QLineEdit()
-        self.search.setPlaceholderText("🔍  Type a keyword, press Enter to add it")
+        self.search.setPlaceholderText(_t("model_preview.keyword_hint", "🔍  Type a keyword, press Enter to add it"))
         self.search.setToolTip(
-            "Type a word and press Enter to add it as a keyword.\n"
+            _t("model_preview.keyword_tip", "Type a word and press Enter to add it as a keyword.\n"
             "Only parts whose name contains ALL keywords are listed.\n"
-            "Click a keyword below to remove it. Backspace on an empty box removes the last one.")
+            "Click a keyword below to remove it. Backspace on an empty box removes the last one."))
         self.search.setClearButtonEnabled(True)
         self.search.textChanged.connect(lambda _t_: self._apply_filter())
         self.search.returnPressed.connect(self._commit_keyword)
@@ -1107,7 +1107,7 @@ class ModelPreviewPanel(QWidget):
         if open_:
             self._show_parts()
         self.parts_toggle_btn.setVisible(configs)
-        self.parts_toggle_btn.setText(("Hide ▴" if self._parts_open else "Show ▾") if configs else "")
+        self.parts_toggle_btn.setText((_t("model_preview.parts_hide", "Hide ▴") if self._parts_open else _t("model_preview.parts_show", "Show ▾")) if configs else "")
         self.parts_label.setText((_t("model_preview.parts_config", "Parts of this config") if configs
                                   else _t("model_preview.parts", "Visible parts")).upper())
         side = self.parts_card.parentWidget().layout() if self.parts_card.parentWidget() else None
@@ -1195,7 +1195,7 @@ class ModelPreviewPanel(QWidget):
             return
         if error or result is None:
             self.config_info.setText(
-                "The configurations couldn\u2019t be listed. " + (error or "Nothing was found."))
+                _t("model_preview.configs_failed", "The configurations couldn\u2019t be listed. ") + (error or _t("model_preview.nothing_found", "Nothing was found.")))
             self._configs_car = self._configs_key()
             self._configs = []
         else:
@@ -1275,11 +1275,12 @@ class ModelPreviewPanel(QWidget):
         for e in self._configs:
             counts[e.origin] = counts.get(e.origin, 0) + 1
         for btn, origin, label in zip(self._origin_btns[1:], ("vanilla", "mod", "custom"),
-                                      ("Vanilla", "Mods", "Custom")):
+                                      (_t("model_preview.origin_vanilla", "Vanilla"), _t("model_preview.origin_mods", "Mods"), _t("model_preview.origin_custom", "Custom"))):
             n = counts.get(origin, 0)
             btn.setText(f"{label} {n}" if n else label)
             btn.setEnabled(bool(n))
-        self._origin_btns[0].setText(f"All {len(self._configs)}" if self._configs else "All")
+        every = _t("model_preview.origin_all", "All")
+        self._origin_btns[0].setText(f"{every} {len(self._configs)}" if self._configs else every)
         self._filter_configs()
         self._mark_active_config()
         self._rows_wait = False
@@ -1402,8 +1403,8 @@ class ModelPreviewPanel(QWidget):
         self.exposure_reset_btn.setEnabled(self.exposure_slider.value() != 0)
         auto = self.auto_exposure_check.isChecked()
         self.exposure_slider.setToolTip(
-            "Brightness on top of the automatic exposure (EV stops)" if auto else
-            "Locked brightness, in EV stops from the last automatic exposure")
+            _t("model_preview.exposure_auto_tip", "Brightness on top of the automatic exposure (EV stops)") if auto else
+            _t("model_preview.exposure_locked_tip", "Locked brightness, in EV stops from the last automatic exposure"))
 
     def _apply_exposure(self, vp=None):
         vp = vp or self.viewport3d
@@ -1419,9 +1420,9 @@ class ModelPreviewPanel(QWidget):
         self._apply_exposure()
 
     def _update_sidebar_btn(self):
-        self.sidebar_btn.setText("Hide menu  ›" if self._sidebar_open else "‹  Show menu")
-        self.sidebar_btn.setToolTip("Slide the menu away to give the 3D view the whole width"
-                                    if self._sidebar_open else "Bring the menu back")
+        self.sidebar_btn.setText(_t("model_preview.menu_hide", "Hide menu  ›") if self._sidebar_open else _t("model_preview.menu_show", "‹  Show menu"))
+        self.sidebar_btn.setToolTip(_t("model_preview.menu_hide_tip", "Slide the menu away to give the 3D view the whole width")
+                                    if self._sidebar_open else _t("model_preview.menu_show_tip", "Bring the menu back"))
 
     def set_sidebar_open(self, open_: bool, animate: bool = True):
         open_ = bool(open_)
@@ -1628,15 +1629,16 @@ class ModelPreviewPanel(QWidget):
                 print(f"[WARNING] model preview: {renderers.spec_name(spec)} failed ({message}); trying next renderer")
                 QTimer.singleShot(0, lambda i=later[0], n=note: self._activate(i, n))
                 return
-        hint = ("Pick another renderer in Settings \u203a Advanced \u203a 3D preview renderer."
+        hint = (_t("model_preview.pick_renderer", "Pick another renderer in Settings \u203a Advanced \u203a 3D preview renderer.")
                 if self._forced else
-                "Try another renderer in Settings \u203a Advanced \u203a 3D preview renderer, or reinstall "
-                "BeamSkin Studio.")
+                _t("model_preview.try_renderer", "Try another renderer in Settings \u203a Advanced \u203a 3D preview renderer, or reinstall "
+                "BeamSkin Studio."))
         if spec is not None:
             self.renderer_label.setText(f"Renderer: {renderers.spec_name(spec)} \u2014 couldn\u2019t start")
         renderers.set_active("")
         renderers.remember("", "; ".join(self._renderer_problems) or message)
-        self.status.setText(f"The 3D preview couldn\u2019t start. {_describe_error_text(message)} {hint}")
+        self.status.setText(_t("model_preview.start_failed", "The 3D preview couldn\u2019t start. ")
+                            + f"{_describe_error_text(message)} {hint}")
 
     def _style_paint_buttons(self):
         for col, btn in zip(self._paint_colors, self.paint_btns):
@@ -1645,7 +1647,7 @@ class ModelPreviewPanel(QWidget):
             btn.setStyleSheet(f"QPushButton {{ background:{col.name()}; color:{fg}; }}")
 
     def _pick_paint(self, i: int):
-        col = QColorDialog.getColor(self._paint_colors[i], self, f"Paint {i + 1}")
+        col = QColorDialog.getColor(self._paint_colors[i], self, _t("model_preview.paint", "Paint {number}", number=i + 1))
         if col.isValid():
             self._paint_colors[i] = col
             self._style_paint_buttons()
@@ -1770,7 +1772,7 @@ class ModelPreviewPanel(QWidget):
         loader = self._load_image
         self._surface_busy = True
         self._note_loading()
-        self.status.setText("Loading textures…")
+        self.status.setText(_t("model_preview.loading_textures", "Loading textures…"))
         layered = hasattr(self.viewport3d, "set_layered_materials")
         paint, full = getattr(self, "_surface_paint", None), self._stock_full_res()
         template = (self._carid or "", self._variant or "",
@@ -1851,7 +1853,7 @@ class ModelPreviewPanel(QWidget):
             self._show_model(None)
             mip_cache.clear()
             self._end_loading()
-            self.status.setText("Select a car to preview.")
+            self.status.setText(_t("model_preview.select_car", "Select a car to preview."))
             return
         if (
             carid == self._carid
@@ -1872,8 +1874,8 @@ class ModelPreviewPanel(QWidget):
         self.model_combo.blockSignals(False)
         self._update_model_label()
         self._show_model(None)
-        self._begin_loading("Looking for models…")
-        self.status.setText("Looking for models…")
+        self._begin_loading(_t("model_preview.finding_models", "Looking for models…"))
+        self.status.setText(_t("model_preview.finding_models", "Looking for models…"))
         if self._configs_mode() and self._configs_car != self._configs_key():
             self._submit_configs_job()
         self._jobs.submit(
@@ -1892,7 +1894,7 @@ class ModelPreviewPanel(QWidget):
         if not ask:
             return ""
         return QFileDialog.getExistingDirectory(
-            self, "Select your BeamNG mods folder", os.path.expanduser("~")
+            self, _t("model_preview.select_mods_folder", "Select your BeamNG mods folder"), os.path.expanduser("~")
         )
 
     def _exporter_gate(self) -> bool:
@@ -2030,7 +2032,8 @@ class ModelPreviewPanel(QWidget):
             return
         if error or sources is None:
             self._end_loading()
-            self.status.setText(f"The vehicle\u2019s model files couldn\u2019t be found. {error}")
+            self.status.setText(_t("model_preview.sources_failed", "The vehicle\u2019s model files couldn\u2019t be found. ")
+                                + error)
             return
         self._sources = list(sources)
         selected_model_key = (
@@ -2061,8 +2064,8 @@ class ModelPreviewPanel(QWidget):
             self._show_model(None)
             self._end_loading()
             self.status.setText(
-                "No .dae model found for this vehicle. Use Locate mod in the UV Exporter tab "
-                "to point to the mod."
+                _t("model_preview.no_model", "No .dae model found for this vehicle. Use Locate mod in the UV Exporter tab "
+                "to point to the mod.")
             )
             return
         if self._configs_mode():
@@ -2135,7 +2138,7 @@ class ModelPreviewPanel(QWidget):
         self._win_sig = sig
         self._win_busy = True
         if not self._tex_busy and not self._surface_busy:
-            self._note_loading(text="Loading window artwork")
+            self._note_loading(text=_t("model_preview.note_windows", "Loading window artwork"))
         from core.model_preview.window_layers import build_window_materials
         layers, loader, cache = copy.deepcopy(self._window_layers), self._load_image, self._window_image_cache
         cap = 4096 if full else 2048
@@ -2143,11 +2146,11 @@ class ModelPreviewPanel(QWidget):
             model, layers, lambda path, red: drawn_image(path, full, loader, cap, red), cap,
             image_cache=cache)), queue="art")
 
-    _NOTES = {"load": "Loading textures", "update": "Updating textures", "reload": "Reloading textures"}
-
     def _note_loading(self, reason: str = "load", text: str = ""):
         self._note_reason = reason
-        self._note.busy(text or self._NOTES[reason])
+        self._note.busy(text or {"load": _t("model_preview.note_load", "Loading textures"),
+                                 "update": _t("model_preview.note_update", "Updating textures"),
+                                 "reload": _t("model_preview.note_reload", "Reloading textures")}[reason])
 
     def _finish_note(self):
         if self._tex_busy or self._surface_busy or self._win_busy or not self._note.loading:
@@ -2156,7 +2159,7 @@ class ModelPreviewPanel(QWidget):
             self._note.clear()
             return
         updated = self._note_reason != "load"
-        self._note.done("Textures updated" if updated else "Textures loaded", always=updated)
+        self._note.done(_t("model_preview.note_updated", "Textures updated") if updated else _t("model_preview.note_loaded", "Textures loaded"), always=updated)
 
     def set_material_stage(self, stage: dict | None, resolve: Callable[[str], str | None] | None = None):
         self._stage = stage or None
@@ -2230,7 +2233,7 @@ class ModelPreviewPanel(QWidget):
             self._layer_files = (full, cap), {}
         known = self._layer_files[1]
         self._jobs.submit("layers", lambda: ((layers, skin), load_stack_images(
-            layers, lambda path, red: pictures.get(path, full, cap, red), known, skin)),
+            layers, lambda path, red, base: pictures.get(path, full, cap, red, base), known, skin)),
             priority=1, queue="art")
         self._layers_busy = True
 
@@ -2308,10 +2311,11 @@ class ModelPreviewPanel(QWidget):
         if self.uv_combo.currentIndex() != want:
             self.uv_combo.setCurrentIndex(want)
 
-    def _load_image(self, path: str, full: bool, data=None):
+    def _load_image(self, path: str, full: bool, data=None, opaque: bool = False):
+        if getattr(self._texture_loader, "takes_data", False):
+            return self._texture_loader(path, full, data, opaque)
         if data is not None:
-            return self._texture_loader(path, full, data) if getattr(
-                self._texture_loader, "takes_data", False) else None
+            return None
         if self._loader_takes_full:
             return self._texture_loader(path, full)
         return self._texture_loader(path)
@@ -2370,8 +2374,8 @@ class ModelPreviewPanel(QWidget):
         upload_cap = self._skin_cap(full)
         self._tex_busy = True
         self._note_loading(reason)
-        self.status.setText({"load": "Loading textures…", "update": "Texture files changed, updating…",
-                             "reload": "Reloading textures…"}.get(reason, "Loading textures…"))
+        self.status.setText({"load": _t("model_preview.loading_textures", "Loading textures…"), "update": "Texture files changed, updating…",
+                             "reload": "Reloading textures…"}.get(reason, _t("model_preview.loading_textures", "Loading textures…")))
         self._jobs.submit(
             "texture",
             lambda: texture_job(stage, resolve, skins, full, loader, cached, pictures, known, upload_cap))
@@ -2414,7 +2418,7 @@ class ModelPreviewPanel(QWidget):
             self._submit_window_job(force=False)
             self._surface_busy = False
             self._rest_timer.start()
-            if not self._tex_busy and self.status.text() == "Loading textures…":
+            if not self._tex_busy and self.status.text() == _t("model_preview.loading_textures", "Loading textures…"):
                 self._update_status()
             self._finish_note()
             return
@@ -2454,8 +2458,8 @@ class ModelPreviewPanel(QWidget):
         if error or result is None:
             if not (self._surface_busy or self._win_busy):
                 self._note.clear()
-            self.status.setText("The textures couldn\u2019t be updated. "
-                                + (error or "None of the texture files could be read."))
+            self.status.setText(_t("model_preview.textures_failed", "The textures couldn\u2019t be updated. ")
+                                + (error or _t("model_preview.textures_unread", "None of the texture files could be read.")))
             return
         what, payload, stamp, full = result
         if what == "material":
@@ -2887,7 +2891,7 @@ class ModelPreviewPanel(QWidget):
         self._show_model(None)
         config = self._config_entry if self._configs_mode() else None
         self._begin_loading(config.name if config is not None else source.label)
-        self.status.setText(f"Loading {config.name}…" if config is not None else "Loading model…")
+        self.status.setText(_t("model_preview.loading_named", "Loading {name}…", name=config.name) if config is not None else _t("model_preview.loading_model", "Loading model…"))
         chosen_parts = self._beamng_chosen_parts
         game_placements = self._beamng_game_placements
         if (
@@ -2931,7 +2935,8 @@ class ModelPreviewPanel(QWidget):
             self._handle_loaded(model, error)
         except Exception as e:
             self._end_loading()
-            self.status.setText(f"The preview couldn\u2019t show this model. {_describe_error(e)}")
+            self.status.setText(_t("model_preview.show_failed", "The preview couldn\u2019t show this model. ")
+                                + _describe_error(e))
             print(f"[ERROR] model preview: {type(e).__name__}: {e}")
         self._show_configs()
 
@@ -3301,7 +3306,7 @@ class ModelPreviewPanel(QWidget):
 
     def _set_dirty(self, dirty: bool):
         self._dirty = bool(dirty)
-        self.save_btn.setText("Save selection  ●" if self._dirty else "Save selection")
+        self.save_btn.setText("Save selection  ●" if self._dirty else _t("model_preview.save_selection", "Save selection"))
 
     def _save_selection(self):
         if self._model is None or not self._carid or not self._model_key:
@@ -3337,7 +3342,7 @@ class ModelPreviewPanel(QWidget):
         self.preset_load_btn.setEnabled(ready and has)
         self.preset_del_btn.setEnabled(ready and has)
         self.preset_save_btn.setEnabled(ready)
-        self.preset_combo.setPlaceholderText("No presets yet" if ready else "")
+        self.preset_combo.setPlaceholderText(_t("model_preview.no_presets", "No presets yet") if ready else "")
 
     def _save_preset(self):
         if not self._preset_ready():
@@ -3393,7 +3398,7 @@ class ModelPreviewPanel(QWidget):
             return
         if not _confirm(self.window(), "Delete preset", f"Delete \"{name}\"?",
                         "This removes the saved part selection. It cannot be undone.",
-                        "Delete", danger=True):
+                        _t("model_preview.preset_delete", "Delete"), danger=True):
             return
         store.delete_preset(self._store_id, self._model_key, name)
         self._refresh_presets()
@@ -3417,7 +3422,7 @@ class _OpeningPopup(QWidget):
         lay = QVBoxLayout(self)
         lay.setContentsMargins(28, 22, 28, 22)
         lay.setSpacing(12)
-        self.title = QLabel("Loading 3D preview…")
+        self.title = QLabel(_t("model_preview.loading_preview", "Loading 3D preview…"))
         self.title.setAlignment(Qt.AlignCenter)
         self.title.setFont(font(13, "bold"))
         self.bar = QProgressBar()
@@ -3494,7 +3499,7 @@ class ModelPreviewWindow(QWidget):
         self._subtitle.setObjectName("mpv_top_sub")
         header.addWidget(self._subtitle)
         header.addStretch(1)
-        self.close_btn = QPushButton("✕  Close")
+        self.close_btn = QPushButton("✕  " + _t("model_preview.btn_close", "Close"))
         self.close_btn.setObjectName("mpv_close")
         self.close_btn.setCursor(Qt.PointingHandCursor)
         self.close_btn.setFixedHeight(34)
@@ -3542,7 +3547,7 @@ class ModelPreviewWindow(QWidget):
                 background:{c.get('error', '#e74c3c')}; color:#ffffff; border-color:{c.get('error', '#e74c3c')};
             }}
         """)
-        self.setWindowTitle("3D Preview")
+        self.setWindowTitle(_t("model_preview.window_title", "3D Preview"))
 
     def show(self):
         if not self.isVisible():

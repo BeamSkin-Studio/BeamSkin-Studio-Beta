@@ -373,6 +373,8 @@ class Topbar(QFrame):
             (t("menu.settings"),     "settings"),
             (t("menu.about"),        "about"),
         ]
+        if state.testing_mode:
+            items.insert(-2, ("Testing", "testing"))
         if self._online_available:
             items.append((t("menu.online"), "online_tab"))
         for label, name in items:
@@ -781,26 +783,6 @@ class Sidebar(QFrame):
             t("project.add_vehicle", default="ADD VEHICLES"), contained=True
         ))
 
-        self._add_all_btn = QPushButton("⚡  Add All Vehicles & Variants")
-        self._add_all_btn.setFont(font(12, "bold"))
-        self._add_all_btn.setFixedHeight(36)
-        self._add_all_btn.setCursor(Qt.PointingHandCursor)
-        self._add_all_btn.setStyleSheet(f"""
-            QPushButton {{
-                background: {COLORS.get('warning', '#e67e22')};
-                color: white;
-                border-radius: 8px;
-                border: none;
-                padding: 4px 10px;
-            }}
-            QPushButton:hover {{
-                background: {COLORS.get('warning_hover', '#d35400')};
-            }}
-        """)
-        self._add_all_btn.clicked.connect(self._add_all_vehicles)
-        self._add_all_btn.setVisible(state.testing_mode)
-        vehicles_layout.addWidget(self._add_all_btn)
-
         self._search = QLineEdit()
         self._search.setPlaceholderText(
             t("common.search_vehicle", default="Search vehicles…")
@@ -1112,27 +1094,6 @@ class Sidebar(QFrame):
                 term in exp.display_name.lower() or term in carid.lower()
             )
 
-
-    def _add_all_vehicles(self):
-        print("[DEBUG] _add_all_vehicles: testing mode bulk-add triggered")
-        if self._populate_callback is None:
-            return
-
-        all_vehicles = {**state.vehicle_ids, **state.added_vehicles}
-        added_count = 0
-        for cid, name in sorted(all_vehicles.items(), key=lambda x: x[1].lower()):
-            variants = _get_vehicle_variants(cid)
-            for suffix, label in variants:
-                vname = f"{name} ({label})" if suffix else name
-                self._on_add_vehicle(cid, vname, suffix, self._populate_callback)
-                added_count += 1
-
-        mw = self.window()
-        if mw and hasattr(mw, "show_notification"):
-            mw.show_notification(
-                f"[Testing] Added {added_count} vehicle/variant entries to project.",
-                type="success",
-            )
 
     def _on_output_mode_changed(self):
         self.output_mode = "steam" if self._steam_radio.isChecked() else "custom"

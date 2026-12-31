@@ -8,8 +8,7 @@ import os
 import struct
 import zipfile
 import zlib
-from collections import deque
-from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass
 from typing import Callable, Optional
 from xml.sax.saxutils import escape, quoteattr
 
@@ -17,17 +16,17 @@ import numpy as np
 from PySide6.QtCore import QRect, QRectF
 from PySide6.QtGui import QPainterPath, QTransform
 
-from core.skin_maker import dds, ops, styles, tiles
-from core.skin_maker.compose import compose, compose_list
+from core.skin_maker import dds, dds_read, depth, ops, png, styles, tiles
+from core.skin_maker.compose import compose_list
 from core.skin_maker.document import Document, Snapshot
 from core.skin_maker.foreign import ExtraChannel, Opened, SavedPath, composed
 from core.skin_maker.layers import COLOR, PALETTE, AdjustLayer, GroupLayer, Layer, MaskLayer, PixelLayer, VectorLayer
 from core.skin_maker.shapes import is_line, special_line, stroked
 from core.skin_maker.tiles import MAX_SIDE, TILE, Cell, Surface, premultiplied, solid_cell, straight
-from core.skin_maker.work import WORKERS
+from core.skin_maker.work import run_all
 
 PROJECT = ".bslive"
-_VERSION = 2
+_VERSION = 3
 PHOTOSHOP = (".psd", ".psb")
 GIMP = (".xcf", ".xcfgz")
 PAINTNET = (".pdn",)
@@ -49,43 +48,36 @@ class TooLarge(ValueError):
     pass
 
 
-def _tiled(width: int, height: int, band: Callable) -> Surface:
+def _tiled(width: int, height: int, band: Callable, premultiplied_already: bool = False, bits: int = 8) -> Surface:
     if width > MAX_SIDE or height > MAX_SIDE:
         raise TooLarge(f"{width} x {height}")
-    out = Surface(width, height)
+    out = Surface(width, height, 4, bits)
     for top in range(0, height, _BAND):
-        out.write(premultiplied(band(top, min(_BAND, height - top))), 0, top)
+        rows = band(top, min(_BAND, height - top))
+        out.write(np.ascontiguousarray(rows[..., [2, 1, 0, 3]]) if premultiplied_already else premultiplied(rows), 0, top)
     return out
 
 
-def _read_dds(data: bytes) -> Optional[Surface]:
-    from core.model_preview import dds_compat
-    if len(data) < 148 or data[:4] != b"DDS " or not struct.unpack_from("<I", data, 80)[0] & 4:
+_UNFOLDED = ((2, 1), (0, 1), (1, 0), (1, 2), (1, 1), (3, 1))
+
+
+def _read_dds(data: bytes, every: bool = False) -> Optional[list]:
+    found = dds_read.look(data)
+    if found is None:
         return None
-    height, width = struct.unpack_from("<2I", data, 12)
+    width, height = found.width, found.height
     if width > MAX_SIDE or height > MAX_SIDE:
         raise TooLarge(f"{width} x {height}")
-    new = data[84:88] == b"DX10"
-    start = 148 if new else 128
-    small = data[84:88] in (b"DXT1", b"ATI1", b"BC4U") or (new and struct.unpack_from("<I", data, 128)[0] in
-                                                           (70, 71, 72, 79, 80, 81))
-    row = (width + 3) // 4 * (8 if small else 16)
-    view = memoryview(data)
 
-    def band(top, count):
-        head = bytearray(data[:start])
-        struct.pack_into("<I", head, 12, count)
-        at = start + top // 4 * row
-        texels = dds_compat.load_rgba(bytes(head) + bytes(view[at:at + (count + 3) // 4 * row]).ljust(20, b"\0"), 1 << 20)
-        if texels is None:
-            raise ValueError("not a plain picture")
-        return texels
-    try:
-        return _tiled(width, height, band)
-    except TooLarge:
-        raise
-    except ValueError:
-        return None
+    def one(picture: int) -> Surface:
+        return _tiled(width, height, dds_read.reader(found, data, picture), found.premultiplied, found.bits)
+    if found.contents == dds.CUBE and max(4 * width, 3 * height) <= MAX_SIDE:
+        out = Surface(4 * width, 3 * height, 4, found.bits)
+        for i, (x, y) in enumerate(_UNFOLDED):
+            side = one(i)
+            out.write(side.read(side.rect), x * width, y * height)
+        return [out]
+    return [one(i) for i in range(found.pictures if every and found.contents != dds.CUBE else 1)]
 
 
 def read_layers(path: str, progress: Callable = lambda done: None) -> Opened:
@@ -95,14 +87,14 @@ def read_layers(path: str, progress: Callable = lambda done: None) -> Opened:
     try:
         if data[:4] == b"8BPS":
             f = psd.PsdFile(data, progress)
-            found = Opened(f.width, f.height, f.layers, f.left_out, f.more, f.paths, f.guides, f.flattened, f.info)
+            found = Opened(f.width, f.height, f.layers, f.left_out, f.more, f.paths, f.guides, f.flattened, f.info, f.bits)
         elif data[:4] == b"PDN3":
             found = pdn.read_pdn(data, progress)
         else:
             found = xcf.read_xcf(data, progress)
     except psd.Unfamiliar:
         surface = read_picture(path, plain=True)
-        return Opened(surface.width, surface.height, [PixelLayer("Background", surface)])
+        return Opened(surface.width, surface.height, [PixelLayer("Background", surface)], bits=surface.bits)
     except (ValueError, struct.error, zlib.error, RecursionError, IndexError, KeyError, TypeError, OSError, EOFError) as e:
         print(f"[WARNING] skin_maker: {type(e).__name__} in {os.path.splitext(path)[1]!a}: {e}")
         raise Unreadable(path) from None
@@ -112,10 +104,10 @@ def read_layers(path: str, progress: Callable = lambda done: None) -> Opened:
 
 
 def foreign_document(found: Opened, path: str = "", parent=None) -> Document:
-    document = Document(found.width, found.height, None, parent)
+    document = Document(found.width, found.height, None, parent, found.bits)
     document.root.children.clear()
     for layer in found.layers:
-        document.root.add(layer)
+        document.root.add(document.fitted(layer))
     document.active = found.layers[-1] if found.layers else None
     document.colorable = found.colorable or bool(found.info.get("colorable"))
     document.info = dict(found.info.get("info") or {})
@@ -160,6 +152,27 @@ def take_over(path: str, really: bool = True) -> None:
             os.remove(part)
 
 
+def _read_fine_png(path: str) -> Optional[Surface]:
+    from PySide6.QtGui import QImage, QImageReader
+    QImageReader.setAllocationLimit(0)
+    image = QImageReader(path).read()
+    if image.isNull():
+        return None
+    width, height, gray = image.width(), image.height(), image.format() == QImage.Format.Format_Grayscale16
+    if not gray and image.format() != QImage.Format.Format_RGBA64:
+        image = image.convertToFormat(QImage.Format.Format_RGBA64)
+
+    def band(top, count):
+        words, wide = image.bytesPerLine() // 2, width if gray else 4 * width
+        rows = np.frombuffer(image.constBits(), np.uint16, words * count, image.bytesPerLine() * top).reshape(count, words)[:, :wide]
+        if not gray:
+            return rows.reshape(count, width, 4)
+        out = np.full((count, width, 4), 65535, np.uint16)
+        out[..., :3] = rows[..., None]
+        return out
+    return _tiled(width, height, band, bits=16)
+
+
 def read_picture(path: str, plain: bool = False) -> Surface:
     from PIL import Image, ImageOps, UnidentifiedImageError
     Image.MAX_IMAGE_PIXELS = None
@@ -169,11 +182,20 @@ def read_picture(path: str, plain: bool = False) -> Surface:
         found = read_layers(path)
         return composed(found.layers, found.width, found.height)
     if data[:4] == b"DDS ":
-        found = _read_dds(data)
-        if found is not None:
-            return found
-        from core.model_preview.dds_compat import open_image
-        image = open_image(data)
+        try:
+            found = _read_dds(data)
+            if found is not None:
+                return found[0]
+            from core.model_preview.dds_compat import open_image
+            image = open_image(data)
+        except (NotImplementedError, OSError, SyntaxError, struct.error) as e:
+            print(f"[WARNING] skin_maker: {type(e).__name__} in a DDS file: {e}")
+            raise Unreadable(path) from None
+        except TooLarge:
+            raise
+        except ValueError as e:
+            print(f"[WARNING] skin_maker: a DDS file: {e}")
+            raise Unreadable(path) from None
     else:
         if data[:4] == b"\x89PNG":
             from core.model_preview import png_pixels
@@ -184,14 +206,44 @@ def read_picture(path: str, plain: bool = False) -> Surface:
                 texels = png_pixels.load_rgba(data, 1 << 20)
                 if texels is not None:
                     return _tiled(*size, lambda top, count: texels[top:top + count])
+            if len(data) > 26 and data[24] == 16:
+                size = struct.unpack_from(">2I", data, 16)
+                if max(size) > MAX_SIDE:
+                    raise TooLarge(f"{size[0]} x {size[1]}")
+                found = _read_fine_png(path)
+                if found is not None:
+                    return found
         try:
             image = Image.open(io.BytesIO(data))
         except UnidentifiedImageError:
             raise Unreadable(path) from None
     if max(image.size) > MAX_SIDE:
         raise TooLarge(f"{image.size[0]} x {image.size[1]}")
+    if image.mode.startswith("I"):
+        wide = np.clip(np.asarray(ImageOps.exif_transpose(image)), 0, 65535).astype(np.uint16)
+
+        def shades(top, count):
+            out = np.full((count, wide.shape[1], 4), 65535, np.uint16)
+            out[..., :3] = wide[top:top + count, :, None]
+            return out
+        return _tiled(wide.shape[1], wide.shape[0], shades, bits=16)
     image = ImageOps.exif_transpose(image).convert("RGBA")
     return _tiled(*image.size, lambda top, count: np.asarray(image.crop((0, top, image.width, top + count))))
+
+
+def read_pictures(path: str) -> list:
+    with open(path, "rb") as f:
+        start = f.read(148)
+        found = dds_read.look(start)
+        if found is not None and found.contents in (dds.ARRAY, dds.VOLUME):
+            try:
+                return _read_dds(start + f.read(), True)
+            except TooLarge:
+                raise
+            except ValueError as e:
+                print(f"[WARNING] skin_maker: a DDS file: {e}")
+                raise Unreadable(path) from None
+    return [read_picture(path)]
 
 
 def svg_settings(path: str) -> dict:
@@ -217,60 +269,33 @@ def fitted(width: float, height: float, document) -> QTransform:
 def placed(source: Surface, document, matrix: Optional[QTransform] = None) -> Surface:
     if (source.width, source.height) == (document.width, document.height) and matrix is None:
         return source
-    out = Surface(document.width, document.height)
+    out = Surface(document.width, document.height, 4, source.bits)
     op = ops.TransformOp(source, source.rect, matrix or fitted(source.width, source.height, document))
     op.region = op.landing.intersected(out.rect)
     out.cells = {key: cell for key, cell in ops.compute(op, out).items() if cell is not None}
     return out
 
 
-def write_png(path: str, width: int, height: int, rows: Callable, progress: Callable = lambda done: None,
-              level: int = 4) -> None:
-    def chunk(name: bytes, data: bytes) -> bytes:
-        return struct.pack(">I", len(data)) + name + data + struct.pack(">I", zlib.crc32(data, zlib.crc32(name)))
-
-    def squeeze(raw, last):
-        packer = zlib.compressobj(level, zlib.DEFLATED, -15)
-        return packer.compress(raw) + packer.flush(zlib.Z_FINISH if last else zlib.Z_SYNC_FLUSH)
-    waiting: deque = deque()
-    check, above = 1, np.zeros((1, width * 4), np.uint8)
-    with open(path, "wb") as f, ThreadPoolExecutor(WORKERS, thread_name_prefix="png") as pool:
-        f.write(b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">2I5B", width, height, 8, 6, 0, 0, 0))
-                + chunk(b"sRGB", b"\0"))
-        first = True
-
-        def flush(most):
-            nonlocal first
-            while len(waiting) > most:
-                data = waiting.popleft().result()
-                f.write(chunk(b"IDAT", (b"\x78\x5e" if first else b"") + data))
-                first = False
-        for top in range(0, height, TILE):
-            count = min(TILE, height - top)
-            texels = straight(rows(top, count)).reshape(count, width * 4)
-            lines = np.empty((count, width * 4 + 1), np.uint8)
-            lines[:, 0] = 2
-            lines[0, 1:] = texels[0] - above[0]
-            np.subtract(texels[1:], texels[:-1], out=lines[1:, 1:])
-            above = texels[-1:].copy()
-            check = zlib.adler32(lines, check)
-            waiting.append(pool.submit(squeeze, lines, top + count >= height))
-            flush(WORKERS * 2)
-            progress((top + count) / height)
-        flush(0)
-        f.write(chunk(b"IDAT", struct.pack(">I", check)) + chunk(b"IEND", b""))
+@dataclass
+class JpgOptions:
+    quality: int = 92
+    detail: int = -1
+    smaller: bool = False
 
 
-def write_jpg(path: str, width: int, height: int, rows: Callable, quality: int = 92,
+def write_jpg(path: str, width: int, height: int, rows: Callable, options: Optional[JpgOptions] = None,
               progress: Callable = lambda done: None) -> None:
     from PIL import Image
+    options = options or JpgOptions()
     whole = np.empty((height, width, 3), np.uint8)
     for top in range(0, height, TILE):
         count = min(TILE, height - top)
         band = rows(top, count)
         whole[top:top + count] = band[..., 2::-1] + (255 - band[..., 3:])
         progress(0.7 * (top + count) / height)
-    Image.fromarray(whole, "RGB").save(path, "JPEG", quality=quality, subsampling=0 if quality >= 90 else 2)
+    Image.fromarray(whole, "RGB").save(
+        path, "JPEG", quality=options.quality, subsampling=(0 if options.quality >= 90 else 2) if options.detail < 0 else options.detail,
+        optimize=options.smaller)
 
 
 def _path_data(path: QPainterPath) -> str:
@@ -303,7 +328,7 @@ def write_svg(path: str, picture: Snapshot, progress: Callable = lambda done: No
         if box.isEmpty():
             return ""
         buffer = io.BytesIO()
-        Image.fromarray(straight(surface.read(box)), "RGBA").save(buffer, "PNG", compress_level=4)
+        Image.fromarray(straight(depth.as_bytes(surface.read(box))), "RGBA").save(buffer, "PNG", compress_level=4)
         return (f'<image x="{box.x()}" y="{box.y()}" width="{box.width()}" height="{box.height()}" '
                 f'href="data:image/png;base64,{base64.b64encode(buffer.getvalue()).decode()}"/>')
 
@@ -391,12 +416,16 @@ def write_svg(path: str, picture: Snapshot, progress: Callable = lambda done: No
 
 class _Scaled:
 
-    def __init__(self, picture: Snapshot, width: int, height: int, channel: str):
-        whole = Surface(picture.width, picture.height)
-        for key in tiles.keys_in(whole.rect):
-            whole.put(key, tiles.make_cell(None if (t := picture.tile(key, 0, channel)) is None else t.copy()))
+    def __init__(self, picture: Snapshot, width: int, height: int, channel: str, fine: bool = False):
+        bits = picture.bits if fine else 8
+        whole = Surface(picture.width, picture.height, 4, bits)
+        keys = tiles.keys_in(whole.rect)
+        for start in range(0, len(keys), 256):
+            some = keys[start:start + 256]
+            for key, texels in zip(some, picture.tiles(some, 0, channel, fine)):
+                whole.put(key, tiles.make_cell(None if texels is None else texels.copy()))
         matrix = QTransform.fromScale(width / picture.width, height / picture.height)
-        self.surface = Surface(width, height)
+        self.surface = Surface(width, height, 4, bits)
         op = ops.TransformOp(whole, whole.rect, matrix)
         op.region = op.landing.intersected(self.surface.rect)
         self.surface.cells = {k: c for k, c in ops.compute(op, self.surface).items() if c is not None}
@@ -405,22 +434,112 @@ class _Scaled:
         return self.surface.read(QRect(0, top, self.surface.width, count))
 
 
-def write_picture(path: str, picture: Snapshot, channel: str = COLOR, size: Optional[tuple] = None,
-                  kind: str = dds.BC7, mipmaps: bool = True, quality: int = 92,
-                  progress: Callable = lambda done: None) -> None:
+_CUBES = ((4, 3, _UNFOLDED, False), (3, 4, ((2, 1), (0, 1), (1, 0), (1, 2), (1, 1), (1, 3)), True),
+          (6, 1, tuple((i, 0) for i in range(6)), False), (1, 6, tuple((0, i) for i in range(6)), False))
+
+
+def cube_side(width: int, height: int) -> int:
+    for columns, rows, _places, _turned in _CUBES:
+        if width % columns == 0 and width // columns * rows == height:
+            return width // columns
+    return 0
+
+
+def _sides(rows: Callable, width: int, height: int) -> list:
+    side = cube_side(width, height)
+    _columns, _rows, places, turned = next(way for way in _CUBES if (way[0] * side, way[1] * side) == (width, height))
+
+    def read(top, count):
+        start, end = top // TILE * TILE, min(height, -(-(top + count) // TILE) * TILE)
+        return rows(start, end - start)[top - start:top - start + count]
+
+    def one(x, y, around):
+        def part(top, count):
+            if around:
+                return read((y + 1) * side - top - count, count)[::-1, x * side:(x + 1) * side][:, ::-1]
+            return read(y * side + top, count)[:, x * side:(x + 1) * side]
+        return part
+    return [one(x, y, turned and i == 5) for i, (x, y) in enumerate(places)]
+
+
+def pages(picture, channel: str = COLOR) -> list:
+    runs: list = []
+    for layer in picture.root.children:
+        if layer.clip and runs:
+            runs[-1].append(layer)
+        elif isinstance(layer, GroupLayer) or layer.channel == channel:
+            runs.append([layer])
+    return [run for run in runs if run[0].visible and not isinstance(run[0], AdjustLayer)]
+
+
+def _rows_of(picture: Snapshot, channel: str, width: int, height: int, fine: bool = False) -> Callable:
+    if (width, height) == (picture.width, picture.height):
+        return lambda top, count: picture.rows(top, count, channel, fine)
+    held: list = []
+
+    def rows(top, count):
+        if not held:
+            held.append(_Scaled(picture, width, height, channel, fine))
+        out = held[0].rows(top, count)
+        if top + count >= height:
+            held.clear()
+        return out
+    return rows
+
+
+def _on(rows: Callable, matte: tuple) -> Callable:
+    color = np.array([*matte[::-1], 255], np.uint32)
+
+    def solid(top, count):
+        band = rows(top, count)
+        if band.dtype != np.uint8:
+            rest = 65535 - band[..., 3:].astype(np.float32)
+            return band + (rest * (color * np.float32(1 / 255)).astype(np.float32) + np.float32(0.5)).astype(np.uint16)
+        rest = 255 - band[..., 3:].astype(np.uint32)
+        return band + ((rest * color + 127) // 255).astype(np.uint8)
+    return solid
+
+
+def _alone(picture: Snapshot, run: list) -> Snapshot:
+    out = copy.copy(picture)
+    out.root = GroupLayer("")
+    for layer in run:
+        out.root.add(layer.duplicate())
+    return out
+
+
+def keeps_more(ext: str, options) -> bool:
+    if ext == ".png":
+        return isinstance(options, png.Options) and (options.colors == png.AUTO or options.bits == 16 and options.colors != png.PALETTE)
+    if ext == ".dds" and isinstance(options, dds.Options):
+        kind = dds.KINDS[options.kind]
+        return kind.deep or options.dither and kind.coarse
+    return False
+
+
+def write_picture(path: str, picture: Snapshot, channel: str = COLOR, size: Optional[tuple] = None, options=None,
+                  matte: Optional[tuple] = None, progress: Callable = lambda done: None) -> None:
     ext = os.path.splitext(path)[1].lower()
     width, height = size or (picture.width, picture.height)
-    rows = (lambda top, count: picture.rows(top, count, channel))
-    if (width, height) != (picture.width, picture.height) and ext != ".svg":
-        rows = _Scaled(picture, width, height, channel).rows
+    fine = keeps_more(ext, options)
+    rows = _rows_of(picture, channel, width, height, fine)
+    if matte is not None:
+        rows = _on(rows, matte)
     part = f"{path}.{os.getpid()}.part"
     try:
         if ext == ".dds":
-            dds.write(part, width, height, rows, kind, mipmaps, progress)
+            options = options or dds.Options()
+            if options.contents == dds.CUBE:
+                rows = _sides(rows, width, height)
+                width = height = cube_side(width, height)
+            elif options.contents != dds.FLAT:
+                rows = [_rows_of(_alone(picture, run), channel, width, height, fine) for run in pages(picture, channel)]
+                rows = rows if matte is None else [_on(one, matte) for one in rows]
+            dds.write(part, width, height, rows, progress=progress, options=options)
         elif ext == ".png":
-            write_png(part, width, height, rows, progress)
+            png.write(part, width, height, rows, progress, options)
         elif ext in (".jpg", ".jpeg"):
-            write_jpg(part, width, height, rows, quality, progress)
+            write_jpg(part, width, height, rows, options, progress)
         elif ext == ".svg":
             write_svg(part, picture, progress)
         else:
@@ -432,32 +551,34 @@ def write_picture(path: str, picture: Snapshot, channel: str = COLOR, size: Opti
 
 
 def _tiles_out(surface: Surface) -> bytes:
-    out = [b"zstd" if tiles._zstd else b"zlib", struct.pack("<I", len(surface.cells))]
-    for (x, y), cell in surface.cells.items():
+    cells, wide = list(surface.cells.items()), surface.bits > 8
+    codec, place = b"zstd" if tiles._zstd else b"zlib", "<2HIQ" if wide else "<2H2I"
+    out = [codec.upper() if wide else codec, struct.pack("<I", len(cells))]
+    packed = iter(run_all(lambda cell: cell.packed(), [cell for _key, cell in cells if cell.solid is None]))
+    for (x, y), cell in cells:
         if cell.solid is not None:
-            out.append(struct.pack("<2H2I", x, y, 0, cell.solid))
+            out.append(struct.pack(place, x, y, 0, cell.solid))
         else:
-            data = tiles._pack(np.ascontiguousarray(cell.array()))
-            out += [struct.pack("<2H2I", x, y, len(data), 0), data]
+            data = next(packed)
+            out += [struct.pack(place, x, y, len(data), 0), data]
     return b"".join(out)
 
 
 def _tiles_in(data: bytes, width: int, height: int, channels: int = 4) -> Surface:
-    codec, count = data[:4], struct.unpack_from("<I", data, 4)[0]
+    codec, count = data[:4].lower(), struct.unpack_from("<I", data, 4)[0]
+    bits, place = (16, "<2HIQ") if codec != data[:4] else (8, "<2H2I")
     if codec == b"zstd" and tiles._zstd is None:
         raise ValueError("This project needs the zstandard package, which is not installed.")
-    out, at = Surface(width, height, channels), 8
+    out, at = Surface(width, height, channels, bits), 8
     shape = (TILE, TILE, 4) if channels == 4 else (TILE, TILE)
     for _ in range(count):
-        x, y, length, value = struct.unpack_from("<2H2I", data, at)
-        at += 12
+        x, y, length, value = struct.unpack_from(place, data, at)
+        at += struct.calcsize(place)
         if length:
-            part = data[at:at + length]
-            raw = tiles._zstd.ZstdDecompressor().decompress(part) if codec == b"zstd" else zlib.decompress(part)
-            out.cells[(x, y)] = Cell(np.frombuffer(raw, np.uint8).reshape(shape).copy())
+            out.cells[(x, y)] = Cell.from_packed(data[at:at + length], codec == b"zstd", shape, bits)
             at += length
         else:
-            out.cells[(x, y)] = solid_cell(value, channels)
+            out.cells[(x, y)] = solid_cell(value, channels, bits)
     return out
 
 
@@ -511,10 +632,12 @@ def save_project(path: str, picture: Snapshot, progress: Callable = lambda done:
                     for i, c in enumerate(picture.channels)]
             for entry, one in zip(kept, picture.channels):
                 z.writestr(entry["file"], _tiles_out(one.surface))
-            manifest = {"format": "BeamSkin Studio live skin", "version": _VERSION, "width": picture.width,
+            manifest = {"format": "BeamSkin Studio live skin", "version": _VERSION if picture.bits > 8 else 2, "width": picture.width,
                         "height": picture.height, "colorable": picture.colorable, "info": picture.info, "guides": picture.guides,
                         "channels": kept, "paths": [{"name": p.name, "working": p.working, "data": _points(p.path)} for p in picture.paths],
                         "active": picture.active_index, "layers": [described(c) for c in picture.root.children]}
+            if picture.bits > 8:
+                manifest["bits"] = picture.bits
             z.writestr("manifest.json", json.dumps(manifest, indent=1), zipfile.ZIP_DEFLATED)
             z.writestr("preview.png", _preview(picture))
         os.replace(part, path)
@@ -530,8 +653,8 @@ def _preview(picture: Snapshot) -> bytes:
         level += 1
     width, height = max(1, picture.width >> level), max(1, picture.height >> level)
     whole = np.zeros((height + TILE, width + TILE, 4), np.uint8)
-    for x, y in tiles.keys_in(QRect(0, 0, width, height)):
-        tile = compose(picture.root, (x, y), level, COLOR)
+    keys = tiles.keys_in(QRect(0, 0, width, height))
+    for (x, y), tile in zip(keys, picture.tiles(keys, level)):
         if tile is not None:
             spot = whole[y * TILE:(y + 1) * TILE, x * TILE:(x + 1) * TILE]
             spot[...] = tile[:spot.shape[0], :spot.shape[1]]
@@ -582,10 +705,10 @@ def load_project(path: str) -> dict:
 
 def project_document(loaded: dict, path: str, parent=None) -> Document:
     manifest = loaded["manifest"]
-    document = Document(manifest["width"], manifest["height"], None, parent)
+    document = Document(manifest["width"], manifest["height"], None, parent, 16 if manifest.get("bits", 8) > 8 else 8)
     document.root.children.clear()
     for layer in loaded["layers"]:
-        document.root.add(layer)
+        document.root.add(document.fitted(layer))
     everything = document.layers()
     active = manifest.get("active", -1)
     document.active = everything[active] if 0 <= active < len(everything) else (everything[-1] if everything else None)

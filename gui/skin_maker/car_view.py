@@ -14,6 +14,7 @@ from PySide6.QtGui import (QColor, QRhi, QRhiBuffer, QRhiColorAttachment, QRhiCo
                            QRhiVertexInputLayout, QRhiViewport, QShader)
 from PySide6.QtWidgets import QLabel, QRhiWidget
 
+from core.skin_maker import fast
 from core.skin_maker.layers import COLOR, PALETTE
 from core.skin_maker.tiles import TILE, _halve, empty, image_of
 from core.skin_maker.vehicle import MAIN, SECOND, Scene
@@ -26,6 +27,7 @@ _IDLE_S = (0.005, 0.014)
 _LONG_MS = 500
 _QUIET_MS = 60
 _FEW = 24
+_AT_ONCE, _UNSEEN = 48, 16
 _PIECE = 48 << 20
 _COARSE = 4
 _NONE = 255
@@ -758,10 +760,9 @@ class CarView(QRhiWidget):
         return late
 
     def _make(self, jobs: list, uploads: dict, until: float, unseen: bool = False) -> bool:
-        for i, (feed, channel, skin, (size, y, x)) in enumerate(jobs):
+        for i, (feed, channel, skin, (size, y, x), texels) in enumerate(self._composed(jobs, unseen)):
             if i and perf_counter() > until:
                 return True
-            texels = feed.document.tile((x, y), skin.level + size, channel, not unseen)
             texels = _NOTHING if texels is None else texels
             entries = uploads.setdefault(id(skin), (skin.texture, []))[1]
             entries.append(self._piece(skin, size, x, y, texels))
@@ -777,6 +778,21 @@ class CarView(QRhiWidget):
             feed.table_old = True
             self.spent["tiles"] = self.spent.get("tiles", 0) + 1
         return False
+
+    @staticmethod
+    def _composed(jobs: list, unseen: bool):
+        at_once = (_UNSEEN if unseen else _AT_ONCE) if fast.ON else 1
+        start = 0
+        while start < len(jobs):
+            feed, channel, skin, (size, _y, _x) = jobs[start]
+            end = start + 1
+            while end < min(len(jobs), start + at_once) and jobs[end][2] is skin and jobs[end][3][0] == size:
+                end += 1
+            some = jobs[start:end]
+            made = feed.document.tiles([(x, y) for _f, _c, _s, (_size, y, x) in some], skin.level + size, channel, not unseen)
+            for job, texels in zip(some, made):
+                yield (*job, texels)
+            start = end
 
     def _piece(self, skin: _Skin, size: int, x: int, y: int, texels: np.ndarray) -> QRhiTextureUploadEntry:
         self._held.append(texels)

@@ -446,6 +446,9 @@ def window_style(windows: bool = False) -> str:
     QCheckBox {{ spacing:6px; }}
     QCheckBox::indicator, QListWidget::indicator {{ width:14px; height:14px; border:1px solid {c['text_muted']}; border-radius:4px; background:{c['card_bg']}; }}
     QCheckBox::indicator:checked, QListWidget::indicator:checked {{ background:{c['accent']}; border-color:{c['accent']}; image:url("{web}/tick.svg"); }}
+    QRadioButton {{ background:transparent; spacing:6px; }}
+    QRadioButton::indicator {{ width:14px; height:14px; border:1px solid {c['text_muted']}; border-radius:8px; background:{c['card_bg']}; }}
+    QRadioButton::indicator:checked {{ width:8px; height:8px; border:4px solid {c['accent']}; background:{c['accent_text']}; }}
     QSlider::groove:horizontal {{ height:4px; background:{c['border']}; border-radius:2px; }}
     QSlider::sub-page:horizontal {{ background:{c['accent']}; border-radius:2px; }}
     QSlider::handle:horizontal {{ width:12px; height:12px; margin:-4px 0; border-radius:6px; background:{c['text']}; }}

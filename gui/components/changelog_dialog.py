@@ -1,5 +1,7 @@
 
 from __future__ import annotations
+import html
+import re
 import threading
 import os, json
 from typing import Optional
@@ -34,6 +36,23 @@ except ImportError as _exc:
 _LOCALE_OVERRIDES = {
     "zh": "zh-CN",
 }
+
+
+_ADDRESS = re.compile(r"https?://[^\s<>\"]+")
+
+
+def _with_links(label: QLabel, text: str) -> None:
+    if not _ADDRESS.search(text):
+        label.setText(text)
+        return
+    out, at = [], 0
+    for found in _ADDRESS.finditer(text):
+        address = html.escape(found.group())
+        out += [html.escape(text[at:found.start()]), f'<a href="{address}" style="color:{COLORS["accent"]}">{address}</a>']
+        at = found.end()
+    label.setTextFormat(Qt.RichText)
+    label.setText("".join(out + [html.escape(text[at:])]).replace("\n", "<br>"))
+    label.setOpenExternalLinks(True)
 
 
 def _target_lang() -> str:
@@ -801,7 +820,8 @@ class ChangelogDialog(QDialog):
                     """)
                     nl = QHBoxLayout(note_card)
                     nl.setContentsMargins(10, 8, 12, 8)
-                    note_lbl = QLabel(f"💡  {ctext}")
+                    note_lbl = QLabel()
+                    _with_links(note_lbl, f"💡  {ctext}")
                     note_lbl.setFont(font(11))
                     note_lbl.setWordWrap(True)
                     note_lbl.setStyleSheet(

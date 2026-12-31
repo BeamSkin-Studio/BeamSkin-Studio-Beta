@@ -151,9 +151,9 @@ class StateManager:
             self.app_settings["testing_mode"] = enabled
         from PySide6.QtWidgets import QApplication
         for top in QApplication.topLevelWidgets():
-            if hasattr(top, "sidebar"):
+            if hasattr(top, "show_testing_page"):
                 try:
-                    top.sidebar._add_all_btn.setVisible(enabled)
+                    top.show_testing_page(enabled)
                 except Exception as _exc:
                     print(f"[WARNING] set_testing_mode: {type(_exc).__name__}: {_exc}")
 

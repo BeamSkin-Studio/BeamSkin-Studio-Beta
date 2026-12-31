@@ -101,7 +101,7 @@ class MipMaker:
         return self.make(w, h, skip, lambda space, first, rows, bands: self._put(
             space, pixels[first * w * 4:(first + rows) * w * 4], w, rows, bands=bands))
 
-    def make(self, w: int, h: int, skip: int, put, grey: bool = False):
+    def make(self, w: int, h: int, skip: int, put, grey: int = 0):
         count = int(math.floor(math.log2(max(w, h)))) + 1
         skip = min(skip, count - 1)
         usage = self.wgpu.TextureUsage
@@ -238,14 +238,14 @@ class MipMaker:
             ])
         return space.group
 
-    def numbers_of(self, w: int, h: int, large: int = _LARGE, grey: bool = False, bands: int = 1) -> tuple:
+    def numbers_of(self, w: int, h: int, large: int = _LARGE, grey: int = 0, bands: int = 1) -> tuple:
         key = (w, h, large, grey, bands)
         with self._size_lock:
             known = self._sizes.get(key)
             if known is None:
                 levels, words = _layout(w, h, (max(w, h) if bands == 1 else h).bit_length())
                 rows = np.zeros((len(levels), _STRIDE // 4), np.uint32)
-                rows[0, :9] = (0, w, w, h, 0, w, w, h, int(grey))
+                rows[0, :9] = (0, w, w, h, 0, w, w, h, grey)
                 for level in range(1, len(levels)):
                     source, target = levels[level - 1], levels[level]
                     rows[level, :9] = source + target + (int(source[2] * source[3] * bands >= large),)

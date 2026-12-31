@@ -69,6 +69,7 @@ def user_variant_info(carid: str, variant_suffix: str) -> dict:
             if mtime is not None:
                 with open(path, "r", encoding="utf-8") as f:
                     data = (json.load(f) or {}).get("__variants__", {}) or {}
+                data = {key.lower(): info for key, info in data.items()}
             _USER_VARIANT_CACHE.update(mtime=mtime, data=data)
         info = _USER_VARIANT_CACHE["data"].get(
             f"{carid.strip().lower()}__{variant_suffix.strip().lower()}")

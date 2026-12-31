@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import ast
 import json
 import os
 import platform
@@ -19,9 +20,9 @@ _SECRET = re.compile(r"token|password|secret|e-?mail|session_key", re.I)
 
 _CLEAN = (
     (re.compile(r"((?:[\\/]+Users|[\\/]home)[\\/]+)(?!Public\b|Default\b|<)([^\\/\r\n\"'<>|:*?]+)", re.I), r"\1<user>"),
-    (re.compile(r"[\w.+-]+@[\w-]+(?:\.[\w-]+)+"), "<e-mail>"),
+    (re.compile(r"(?<![\w.+-])[\w.+-]+@[\w-]+(?:\.[\w-]+)+"), "<e-mail>"),
     (re.compile(r"(bearer\s+)[\w.~+/=-]+", re.I), r"\1<hidden>"),
-    (re.compile(r"([\"']?\w*(?:token|password|secret|session_key)\w*[\"']?\s*[:=]\s*[\"']?)[^\s\"',}&]{6,}", re.I), r"\1<hidden>"),
+    (re.compile(r"(?<!\w)([\"']?\w*(?:token|password|secret|session_key)\w*[\"']?\s*[:=]\s*[\"']?)[^\s\"',}&]{6,}", re.I), r"\1<hidden>"),
 )
 
 
@@ -86,7 +87,7 @@ def _graphics_cards() -> list:
     return cards
 
 
-def _memory() -> str:
+def free_memory() -> tuple:
     if sys.platform == "win32":
         import ctypes
 
@@ -95,11 +96,15 @@ def _memory() -> str:
                 (name, ctypes.c_ulonglong) for name in ("total", "free", "total_page", "free_page", "total_virtual", "free_virtual", "more")]
         status = Status(size=ctypes.sizeof(Status))
         ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(status))
-        total, free = status.total, status.free
+        return status.total, status.free
     else:
         with open("/proc/meminfo", encoding="utf-8") as f:
             values = {line.split(":")[0]: int(line.split()[1]) * 1024 for line in f}
-        total, free = values["MemTotal"], values["MemAvailable"]
+        return values["MemTotal"], values["MemAvailable"]
+
+
+def _memory() -> str:
+    total, free = free_memory()
     return f"{total / 2**30:.1f} GB, {free / 2**30:.1f} GB free"
 
 
@@ -239,22 +244,137 @@ def computer() -> str:
 
 _TIME = re.compile(r"^\d\d:\d\d:\d\d\.\d{3} (?:\([^)]*\) )?")
 _BAD = re.compile(r"^(?:\[(?:UNCAUGHT|ERROR|FATAL|CRITICAL)\]|\[NOTICE\] error|Traceback|\[WARNING\] the window did not)")
+_WARN = re.compile(r"^\[WARN(?:ING)?\]")
+_LAST = re.compile(r"^([A-Za-z_][\w.]*)(?:: |$)")
+_FRAME = re.compile(r'^\s*File "([^"]+)", line (\d+), in (.+)$')
+_WAY = re.compile(r"([\w<>]+) \(([^():]+):(\d+)\)")
+_USER = re.compile(r"^\[(?:USER|NOTICE)\]")
+_CODE_LINES = 4
 
 
-def problems(log: str, most: int = 25) -> list:
-    found, taking = [], False
-    for line in log.splitlines():
-        text = _TIME.sub("", line, count=1)
-        if _BAD.match(text):
-            if not (taking and text.startswith("Traceback") and len(found[-1]) == 1):
-                found.append([])
-            found[-1].append(line)
-            taking = True
-        elif taking and (text.startswith(" ") or (len(found[-1]) > 1 and re.match(r"[\w.]+(?:Error|Exception|Exit|Interrupt|Warning)\b", text))):
-            found[-1].append(line)
-        else:
-            taking = False
-    return ["\n".join(lines if len(lines) <= 40 else [*lines[:8], "    [...]", *lines[-28:]]) for lines in found[-most:]]
+class Error:
+
+    def __init__(self, name: str, warning: bool):
+        self.name, self.warning = name, warning
+        self.times = []
+        self.text = []
+        self.before = []
+        self.places = []
+
+
+def _entries(log: str):
+    lines = [_TIME.sub("", line, count=1) for line in log.splitlines()]
+    at = 0
+    while at < len(lines):
+        text, first = lines[at], at
+        at += 1
+        warning = bool(_WARN.match(text)) and not _BAD.match(text)
+        if not (warning or _BAD.match(text)):
+            continue
+        if at < len(lines) and lines[at].startswith("Traceback"):
+            at += 1
+        while at < len(lines):
+            line = lines[at]
+            ended = _LAST.match(line) and _LAST.match(line).group(1).endswith(("Error", "Exception", "Exit", "Interrupt", "Warning"))
+            if not (line.startswith(" ") or ended or (at - first > 1 and line.startswith(("During handling", "The above exception", "Traceback")))
+                    or (not line and at + 1 < len(lines) and lines[at + 1].startswith(("During handling", "The above exception", "Traceback")))):
+                break
+            at += 1
+        yield first, lines[first:at], warning
+
+
+def _known(lines: list) -> tuple:
+    kind, places, all_places = "", [], []
+    for line in lines:
+        frame = _FRAME.match(line)
+        if frame:
+            all_places.append((frame.group(1), int(frame.group(2)), frame.group(3)))
+        elif line.startswith("    from ") and " in " in line:
+            kind = line[9:].partition(" in ")[0]
+            all_places = [(place.group(2), int(place.group(3)), place.group(1)) for place in _WAY.finditer(line)][::-1]
+        elif not line.startswith(" ") and all_places and _LAST.match(line):
+            kind = _LAST.match(line).group(1).rpartition(".")[2]
+    for file, line, function in reversed(all_places):
+        own = file if file.startswith(("core/", "gui/", "utils/")) or file == "main.py" else session_log.own_file(file)
+        if own:
+            places.append((own, line, function))
+    if kind and all_places:
+        file, _line, function = places[0] if places else all_places[-1]
+        return f"{kind}@{re.sub(r'[.]py$', '', file if places else os.path.basename(file))}.{function}", places
+    return re.sub(r"\d+", "#", re.sub(r"'[^']*'|\"[^\"]*\"|\u201c[^\u201d]*\u201d", "...", lines[0]))[:160], places
+
+
+def errors(logs: list) -> list:
+    found = {}
+    for name, log, _native in logs:
+        all_lines = log.splitlines()
+        for first, lines, warning in _entries(log):
+            known, places = _known(lines)
+            error = found.get((known, warning))
+            if error is None:
+                error = found[known, warning] = Error(known, warning)
+                error.session = name
+            stamp = _TIME.match(all_lines[first])
+            when = f"{name} {stamp.group(0)[:8] if stamp else '?'}"
+            if when not in error.times:
+                error.times.append(when)
+            if name == error.session and len(lines) >= len(error.text):
+                error.text, error.places = lines, places
+                error.before = [line for line in all_lines[max(0, first - 200):first]
+                                if re.match(r"[^\s=~^]", _TIME.sub("", line, count=1)) and "Traceback" not in line][-8:]
+    return sorted(found.values(), key=lambda e: e.warning)
+
+
+def _shortened(lines: list) -> list:
+    return lines if len(lines) <= 60 else [*lines[:10], "    [...]", *lines[-48:]]
+
+
+def _code_at(file: str, line: int) -> str:
+    with open(os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), *file.split("/")), encoding="utf-8") as f:
+        code = f.read().splitlines()
+    return "\n".join(f"  {'>' if n == line else ' '} {n:5} | {code[n - 1]}"
+                     for n in range(max(1, line - _CODE_LINES), min(len(code), line + _CODE_LINES) + 1))
+
+
+def _about(file: str) -> str:
+    try:
+        with open(os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), *file.split("/")), encoding="utf-8") as f:
+            text = ast.get_docstring(ast.parse(f.read())) or ""
+    except (OSError, SyntaxError, ValueError):
+        text = getattr(sys.modules.get(file[:-3].replace("/", ".")), "__doc__", None) or ""
+    return " ".join(text.strip().partition("\n\n")[0].split())[:240]
+
+
+def _list_of(found: list, versions: dict) -> str:
+    parts = []
+    for number, error in enumerate(found, 1):
+        times = ", ".join(error.times[-6:])
+        text = [f"{number}. {error.name}", f"   {len(error.times)} time{'s' if len(error.times) > 1 else ''}: {'... ' if len(error.times) > 6 else ''}{times}",
+                "", *_shortened(error.text)]
+        for file, line, function in error.places[:2]:
+            about = _asked(lambda: _about(file))
+            text += ["", f"  {file}, line {line}, in {function}{f' (this file: {about})' if about else ''}"]
+            if versions.get(error.session) == versions.get("log.txt"):
+                try:
+                    text.append(_code_at(file, line))
+                except (OSError, UnicodeError):
+                    pass
+        if error.before:
+            text += ["", "  The log right before it:", *(f"    {line[:300]}" for line in error.before)]
+        parts.append("\n".join(text))
+    return "\n\n\n".join(parts)
+
+
+def _did(log: str, most: int = 40) -> str:
+    wrong = {first: _known(lines)[0] for first, lines, warning in _entries(log) if not warning}
+    lines = []
+    for number, line in enumerate(log.splitlines()):
+        time_ = _TIME.match(line)
+        if _USER.match(_TIME.sub("", line, count=1)):
+            lines.append(line[:260])
+        elif number in wrong:
+            lines.append(f"{time_.group(0) if time_ else ''}  >> {wrong[number]}"[:260])
+    return "\n".join((["[...]"] if len(lines) > most else []) + lines[-most:])
 
 
 def _crash(native: str) -> str:
@@ -262,7 +382,44 @@ def _crash(native: str) -> str:
     return native[starts[-1]:][:4000].rstrip() if starts else ""
 
 
-def summary(note: str = "", logs=None, projects=()) -> str:
+_GUIDE = """BeamSkin Studio is a program in Python with PySide6 windows. It makes skins for the vehicles of the game
+BeamNG.drive, shows them in a 3D preview and exports them as mods (.zip files or folders the game loads).
+The code: main.py starts it, gui/ has the windows and pages, core/ the work behind them, utils/ the basics.
+
+How to read this report:
+  * "Likely causes" was found by the program itself (core/self_check.py). Look at these first.
+  * Every error is listed once. A name like KeyError@core/file_ops.process_json_files says what went wrong
+    and in which function. It is the same for the same error of other users and in other versions.
+  * "values in ..." are the variables at the moment of the error. ">" marks the line of code.
+  * Lines of the log: [USER] what the user did, [NOTICE] what the program told the user, [WARNING] and
+    [ERROR] problems, [UNCAUGHT] errors nobody caught, [DEBUG] everything else. Names in brackets after
+    the time are threads. "from X in a (file:line) < b (...)" means: X happened in a, which b had called.
+  * <user>, <e-mail>, <hidden> and <player> stand for what was taken out.
+
+More in this .zip file:
+{files}"""
+
+_FILES = (
+    ("log.txt", "the whole log of the session in which the report was made"),
+    ("log_1.txt, log_2.txt", "those of the two sessions before, the newer one first"),
+    ("*_native.txt", "what Qt, the graphics driver and Python wrote at a crash or when the window hung"),
+    ("beamng_log.txt", "what the game wrote about mods, materials and errors, the last two times it ran"),
+    ("project.json", "the open project (without images), and project_files.txt: are its files there, what are they"),
+    ("mod/, mod_files.txt", "the finished mod with textures of at most 4K, or mod_error.txt: why it could not be made"),
+    ("app_files.txt", "checksums of the program's files, to see whether they are those of the published version"),
+    ("window_1.png", "what the windows looked like"),
+)
+
+
+def _causes(findings, with_project: bool) -> str:
+    if findings is None:
+        return "(not looked for)"
+    return "\n".join(f"[{f.level}] {f.key}: {f.detail}" + (f"\n    The user was told: {f.text}" if f.text and f.level != "info" else "")
+                     for f in findings) or "(none: the folders, disk space and memory look right" + (
+        ", and so do the textures, templates, installed mod and other mods)" if with_project else "; no project was open)")
+
+
+def summary(note: str = "", logs=None, projects=(), findings=None) -> str:
     if logs is None:
         logs = _logs()
     settings = _asked(lambda: json.dumps(_settings(), indent=2, ensure_ascii=False))
@@ -277,8 +434,34 @@ def summary(note: str = "", logs=None, projects=()) -> str:
             f"App:           {_asked(lambda: _folder(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))}",
             f"Temp:          {_asked(lambda: _folder(__import__('tempfile').gettempdir()))}"])
 
+    sessions, versions, crashed = [], {}, set()
+    for name, log, native in logs:
+        first, *others = log.splitlines() or ["(empty)"]
+        how = next((line.strip("= ") for line in reversed(others[-10:]) if line.startswith("=====")), "still open")
+        first = first.strip("= ")
+        versions[name] = first.partition(", version ")[2]
+        crash = _crash(native)
+        if crash or "without being closed" in how:
+            crashed.add(name)
+        sessions.append(f"{name}: {first}. {how}." + (f"\nCrash or hang (from {name[:-4]}_native.txt):\n{crash}\n" if crash else ""))
+
+    def of_logs(warnings: bool) -> str:
+        everything = errors(logs)
+        serious = {e.name for e in everything if not e.warning}
+        found = [e for e in everything if e.warning == warnings and not (warnings and e.name in serious)]
+        if not warnings:
+            return _list_of(found[:15], versions) or "(none)"
+        return "\n".join(f"{len(e.times)} x  {e.text[0][:300]}" + (f"\n     {e.text[1].strip()[:300]}" if len(e.text) > 1 else "")
+                         + f"\n     last: {e.times[-1]}" for e in found[:40]) or "(none)"
+
     parts = [
         ("What happened, in the user's words", note.strip() or "(nothing written)"),
+        ("Likely causes", _asked(lambda: _causes(findings, any(projects)))),
+        ("Errors", _asked(lambda: of_logs(False))),
+        *((f"What the user did{'' if name == 'log.txt' else f' before the crash ({name})'}", _asked(lambda log=log: _did(log)) or "(nothing noted)")
+          for name, log, _native in logs if name == "log.txt" or name in crashed),
+        ("Sessions", "\n".join(sessions) or "(no logs)"),
+        ("Warnings (often harmless)", _asked(lambda: of_logs(True))),
         ("Computer", "\n".join([
             f"{computer()}", f"Processor: {_asked(_processor)}", f"Memory: {_asked(_memory)}",
             f"Screens: {_asked(_screens)}", f"Packages: {_asked(_packages)}",
@@ -286,16 +469,14 @@ def summary(note: str = "", logs=None, projects=()) -> str:
         ("Folders", _asked(folders)),
         ("Added vehicles", _asked(_vehicles)),
         ("Where the vehicles come from", _asked(lambda: _origins(projects))),
-        ("Settings", settings)]
-    for name, log, native in logs:
-        first, *others = log.splitlines() or ["(empty)"]
-        how = next((line.strip("= ") for line in reversed(others[-10:]) if line.startswith("=====")), "still open")
-        first = first.strip("= ")
-        found = problems(log)
-        crash = _crash(native)
-        parts.append((f"Errors in {name}", "\n\n".join([
-            f"{first}. {how}.", *(found or ["(none)"]), *([f"Crash or hang (from {name[:-4]}_native.txt):\n{crash}"] if crash else [])])))
-    return clean("\n\n\n".join(f"{title}\n{'-' * len(title)}\n{text}" for title, text in parts)) + "\n"
+        ("Settings", settings),
+        ("About this report", _GUIDE.format(files="\n".join(f"  {name:22}{what}" for name, what in _FILES)))]
+    head = f"Problem report of BeamSkin Studio {_asked(_version)}. How to read it is explained at the end.\n\n\n"
+    return clean(head + "\n\n\n".join(f"{title}\n{'-' * len(title)}\n{text}" for title, text in parts)) + "\n"
+
+
+def names_of_errors(most: int = 5) -> list:
+    return [clean(e.name) for e in errors([("log.txt", session_log.text(), "")]) if not e.warning and "@" in e.name][:most]
 
 
 def _logs() -> list:
@@ -311,18 +492,8 @@ def _logs() -> list:
 
 
 def _files_of(project) -> str:
-    paths = []
-
-    def look(value):
-        if isinstance(value, dict):
-            for one in value.values():
-                look(one)
-        elif isinstance(value, (list, tuple)):
-            for one in value:
-                look(one)
-        elif isinstance(value, str) and os.path.isabs(value) and value not in paths:
-            paths.append(value)
-    look(project)
+    from core.self_check import paths_in, texture_problem
+    paths = paths_in(project)
     lines = []
     for path in paths[:200]:
         if not os.path.exists(path):
@@ -338,6 +509,9 @@ def _files_of(project) -> str:
                         kind += f", {image.format} {image.width}x{image.height} {image.mode} {image.info.get('compression', '')}".rstrip()
                 except Exception as e:
                     kind += f", not readable ({type(e).__name__}: {e})"
+                why = _asked(lambda: texture_problem(path))
+                if why:
+                    kind += f", NOT USABLE IN THE GAME: {why}"
         lines.append(f"ok        {path}  ({kind})")
     return "\n".join(lines) + "\n"
 
@@ -365,7 +539,53 @@ def _add_mod(z: zipfile.ZipFile, project: dict) -> Exception | None:
     return None
 
 
-def write(note: str = "", project=None, pictures=(), folder: str = "", mod_of=None, no_mod=lambda problem: None) -> str:
+def _app_files() -> str:
+    import hashlib
+    if getattr(sys, "frozen", False):
+        return "This is the .exe: its files cannot be changed by themselves.\n"
+    base, lines = os.path.dirname(os.path.dirname(os.path.abspath(__file__))), []
+    for top in ("", "core", "gui", "utils", "launchers-scripts"):
+        for root, folders, names in os.walk(os.path.join(base, top)):
+            folders[:] = [] if not top else sorted(d for d in folders if d != "__pycache__")
+            for name in sorted(names):
+                if name.endswith((".py", ".txt" if not top else ".json")):
+                    path = os.path.join(root, name)
+                    with open(path, "rb") as f:
+                        data = f.read()
+                    number = hashlib.sha1(b"blob %d\0" % len(data) + data).hexdigest()
+                    lines.append(f"{number}  {time.strftime('%Y-%m-%d %H:%M', time.localtime(os.path.getmtime(path)))}  "
+                                 f"{os.path.relpath(path, base).replace(os.sep, '/')}")
+    return ("Compare with the same version:  git ls-tree -r <tag>   or, for one file:  git hash-object <file>\n"
+            f"{len(lines)} files\n\n" + "\n".join(lines) + "\n")
+
+
+def _game_log(projects) -> str:
+    from core import game_log
+    names = []
+    for project in projects:
+        for key, info in ((project or {}).get("cars") or {}).items():
+            names += [info.get("base_carid", key), *(skin.get("name", "").replace(" ", "_") for skin in info.get("skins", []))]
+        if project:
+            names.append((project.get("mod_name") or "").strip().replace(" ", "_"))
+    parts = []
+    for path in game_log.paths():
+        lines = game_log.pick(game_log.read(path), game_log.words_of(names))
+        parts.append(f"{os.path.basename(path)}, last written {time.strftime('%Y-%m-%d %H:%M:%S', time.localtime(os.path.getmtime(path)))}\n"
+                     + "\n".join(lines))
+    return "\n\n\n".join(parts)
+
+
+def _add(z: zipfile.ZipFile, name: str, what) -> None:
+    try:
+        text = what()
+        if text.strip():
+            z.writestr(name, clean(text))
+    except Exception as e:
+        print(f"[WARNING] problem_report: {name} is left out: {type(e).__name__}: {e}")
+
+
+def write(note: str = "", project=None, pictures=(), folder: str = "", mod_of=None, no_mod=lambda problem: None,
+          findings=None) -> str:
     name = f"BeamSkinStudio_report_{time.strftime('%Y-%m-%d_%H-%M-%S')}.zip"
     path = os.path.join(folder or _place(), name)
     try:
@@ -374,18 +594,23 @@ def write(note: str = "", project=None, pictures=(), folder: str = "", mod_of=No
                 problem = _add_mod(z, mod_of)
                 if problem is not None:
                     no_mod(problem)
+            if findings is None:
+                try:
+                    from core import self_check
+                    findings = self_check.check(project or mod_of)
+                except Exception as e:
+                    print(f"[WARNING] problem_report: not checked: {type(e).__name__}: {e}")
             logs = _logs()
-            z.writestr("report.txt", "\ufeff" + summary(note, logs, (project, mod_of)))
+            z.writestr("report.txt", "\ufeff" + summary(note, logs, (project, mod_of), findings))
             for log_name, log, native in logs:
                 z.writestr(log_name, clean(log))
                 if native.strip():
                     z.writestr(log_name[:-4] + "_native.txt", clean(native))
+            _add(z, "beamng_log.txt", lambda: _game_log((project, mod_of)))
+            _add(z, "app_files.txt", _app_files)
             if project:
-                try:
-                    z.writestr("project.json", clean(json.dumps(project, indent=2, ensure_ascii=False, default=str)))
-                    z.writestr("project_files.txt", clean(_files_of(project)))
-                except Exception as e:
-                    print(f"[WARNING] problem_report: the project is left out: {type(e).__name__}: {e}")
+                _add(z, "project.json", lambda: json.dumps(project, indent=2, ensure_ascii=False, default=str))
+                _add(z, "project_files.txt", lambda: _files_of(project))
             for number, picture in enumerate(pictures, 1):
                 z.writestr(f"window_{number}.png", picture, compress_type=zipfile.ZIP_STORED)
     except BaseException:

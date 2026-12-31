@@ -9,7 +9,7 @@ from PySide6.QtCore import QRectF
 from PySide6.QtGui import QPainterPath, QTransform
 from PySide6.QtWidgets import QCheckBox, QComboBox, QFileDialog
 
-from core.skin_maker import adding, brush_tips, presets, shapes, tracing
+from core.skin_maker import adding, brush_tips, depth, presets, shapes, tracing
 from core.skin_maker import brush as brushes
 from core.skin_maker import selection as sel
 from core.skin_maker.document import Locked
@@ -170,7 +170,7 @@ class PanelCommands:
 
     def _nothing(self):
         from core.skin_maker.tiles import Surface
-        return Surface(self.session.document.width, self.session.document.height, 1)
+        return Surface(self.session.document.width, self.session.document.height, 1, self.session.document.bits)
 
     def load_selection(self, index: int = 0) -> None:
         self.session.settle()
@@ -213,18 +213,18 @@ class PanelCommands:
         document = self.session.document
         channel = self.session.channel
         from core.skin_maker.tiles import Surface, keys_in
-        picture, made = document.snapshot(), Surface(document.width, document.height, 1)
+        picture, made = document.snapshot(), Surface(document.width, document.height, 1, document.bits)
 
         def work(progress, _cancelled):
             keys = keys_in(document.rect)
             for i, key in enumerate(keys):
-                texels = picture.tile(key, 0, channel)
+                texels = picture.tile(key, 0, channel, True)
                 if texels is not None:
-                    color = texels[..., :3].astype(np.float32)
+                    color = depth.fine(texels[..., :3])
                     value = color[..., {"b": 0, "g": 1, "r": 2}[part]] if len(part) == 1 else color @ np.float32([0.114, 0.587, 0.299])
                     if value.max() >= 1:
                         right, bottom = document.width - key[0] * 256, document.height - key[1] * 256
-                        value = (value + 0.5).astype(np.uint8)
+                        value = depth.with_bits(value, document.bits)
                         value[max(0, bottom):], value[:, max(0, right):] = 0, 0
                         made.put(key, value)
                 progress((i + 1) / len(keys))

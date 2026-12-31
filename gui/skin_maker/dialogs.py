@@ -10,7 +10,8 @@ from PySide6.QtGui import QColor, QPixmap
 from PySide6.QtWidgets import (QButtonGroup, QCheckBox, QComboBox, QGridLayout, QHBoxLayout, QLabel, QLineEdit, QSpinBox, QToolButton,
                                QVBoxLayout, QWidget)
 
-from core.skin_maker import dds, mod_export, patterns
+from core import names
+from core.skin_maker import dds, depth, fast, mod_export, patterns
 from core.skin_maker.selection import color_mask
 from core.skin_maker.tiles import MAX_SIDE, image_of, straight
 from gui.components.dialog_kit import DialogShell, accent_button, outline_button
@@ -63,6 +64,11 @@ class Sheet(DialogShell):
         self.note.setVisible(bool(text))
 
 
+def speeds() -> list:
+    all_ = [(L("Fast (some colors can be wrong)"), dds.FAST), (L("Medium (good colors)"), dds.MEDIUM), (L("Slow (best colors)"), dds.SLOW)]
+    return all_ if fast.ON else all_[:1]
+
+
 def side_box(value: int, least: int = 1) -> QSpinBox:
     box = QSpinBox()
     box.setRange(least, MAX_SIDE)
@@ -91,6 +97,11 @@ class NewDialog(Sheet):
         for name, value in ((L("White"), "#ffffff"), (L("First color"), "first"), (L("Black"), "#000000"), (L("Transparent"), "")):
             self.background.addItem(name, value)
         self.row(L("Background"), self.background)
+        self.bits = QComboBox()
+        for bits in depth.BITS:
+            self.bits.addItem(str(bits), bits)
+        self.bits.setToolTip(L("16 bits have finer steps between the colors, for example in soft gradients. The skin needs twice the memory."))
+        self.row(L("Bits per channel"), self.bits)
         self.colorable = QCheckBox(L("Colorable: the paint can be chosen in the game"))
         self.colorable.setChecked(colorable)
         self.rows.addWidget(self.colorable)
@@ -185,51 +196,10 @@ class NameDialog(Sheet):
         self.name.selectAll()
 
 
-_KINDS = ((dds.BC7, "BC7 (best quality, what the game uses)"), (dds.BC3, "BC3 / DXT5 (with transparency)"),
-          (dds.BC1, "BC1 / DXT1 (smallest, no transparency)"), (dds.RGBA, "Uncompressed (very large)"))
-
-
-class ExportDialog(Sheet):
-
-    def __init__(self, parent, document, ext: str, channel_choice: bool):
-        super().__init__(parent, L("Export picture"), L("Export"), icon="💾")
-        self.ext = ext
-        self.sizes = QComboBox()
-        w, h = document.width, document.height
-        own = [(w, h)] if ext != ".dds" or (dds.is_power_of_two(w) and dds.is_power_of_two(h)) else [mod_export.export_size(w, h)]
-        sizes = own + [(own[0][0] >> i, own[0][1] >> i) for i in (1, 2, 3) if min(own[0]) >> i >= 4]
-        for size in sizes:
-            self.sizes.addItem(f"{size[0]} × {size[1]}", size)
-        if ext != ".svg":
-            self.row(L("Size"), self.sizes)
-        self.channel = QComboBox()
-        self.channel.addItem(L("Artwork"), "color")
-        self.channel.addItem(L("Paint mask"), "palette")
-        if channel_choice:
-            self.row(L("Picture"), self.channel)
-        self.kind, self.mipmaps, self.quality = QComboBox(), QCheckBox(L("With mipmaps (needed for skins)")), QSpinBox()
-        for kind, label in _KINDS:
-            self.kind.addItem(L(label), kind)
-        self.mipmaps.setChecked(True)
-        self.quality.setRange(1, 100)
-        self.quality.setValue(92)
-        self.quality.setSuffix("%")
-        if ext == ".dds":
-            self.row(L("Compression"), self.kind)
-            self.rows.addWidget(self.mipmaps)
-            if own != [(w, h)]:
-                self.tell(L("DDS files need sides like 1024, 2048 or 4096, so the picture is scaled."), "warning")
-        elif ext in (".jpg", ".jpeg"):
-            self.row(L("Quality"), self.quality)
-            self.tell(L("JPG has no transparency. Transparent areas become white."))
-        elif ext == ".svg":
-            self.tell(L("Text, shapes and SVG layers stay editable. Painted layers are put in as pictures."))
-        self.finish()
-
-
 class ModDialog(Sheet):
 
-    def __init__(self, parent, targets: list, car_name: str, mod_name: str, skin_name: str, chosen: Optional[str], colorable: bool):
+    def __init__(self, parent, targets: list, car_name: str, mod_name: str, skin_name: str, chosen: Optional[str], colorable: bool,
+                 speed: str = dds.MEDIUM):
         super().__init__(parent, L("Save to mod"), L("Save to mod"), 520, icon="🚀",
                          subtitle=car_name)
         self.targets = targets
@@ -248,6 +218,12 @@ class ModDialog(Sheet):
         self.mod.setCurrentText(mod_name or L("My live skins"))
         self.skin.setPlaceholderText(L("Name in the game"))
         self.new_rows = [self.row(L("Mod"), self.mod), self.row(L("Skin name"), self.skin)]
+        self.speed = QComboBox()
+        for text, value in speeds():
+            self.speed.addItem(text, value)
+        self.speed.setCurrentIndex(max(0, self.speed.findData(speed)))
+        if self.speed.count() > 1:
+            self.row(L("Compression speed"), self.speed)
         self.colorable = colorable
         self.where.currentIndexChanged.connect(self._look)
         self.skin.textChanged.connect(self._look)
@@ -264,8 +240,13 @@ class ModDialog(Sheet):
             for i in range(line.count()):
                 if line.itemAt(i).widget() is not None:
                     line.itemAt(i).widget().setVisible(target is None)
-        good = target is not None or bool(self.skin.text().strip() and self.mod.currentText().strip())
-        if target is None:
+        mod, skin = self.mod.currentText(), self.skin.text()
+        good = target is not None or bool(skin.strip() and mod.strip())
+        why = "" if target is not None else (mod.strip() and names.problem(mod)) or (skin.strip() and names.problem(skin))
+        if why:
+            self.tell(why, "warning")
+            good = False
+        elif target is None:
             self.tell(L("Makes the skin in the game’s folder for unpacked mods. The game shows it after you reload the vehicle (Ctrl+R)."))
         elif self.colorable and not target.colorable:
             self.tell(L("This skin has no paint mask. Make a new skin for a colorable one."), "warning")

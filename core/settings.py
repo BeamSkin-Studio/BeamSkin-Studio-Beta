@@ -300,6 +300,34 @@ def skin_template_dir(carid: str, suffix: str = "", vehicles_dir: str = "") -> s
     return path
 
 
+def shipped_vehicles_dir() -> str:
+    return os.path.join(get_bundle_path(), "vehicles")
+
+
+def _added_by_user(carid: str, suffix: str = "") -> bool:
+    if carid.lower() in (added.lower() for added in added_vehicles):
+        return True
+    if not suffix:
+        return False
+    from core.config import user_variant_info
+    return bool(user_variant_info(carid, suffix))
+
+
+def vehicle_roots(carid: str, suffix: str = "") -> list:
+    shipped, own = shipped_vehicles_dir(), get_vehicles_dir()
+    if os.path.normcase(shipped) == os.path.normcase(own):
+        return [own]
+    return [own, shipped] if _added_by_user(carid, suffix) else [shipped, own]
+
+
+def find_template_dir(carid: str, suffix: str = "") -> str:
+    for root in vehicle_roots(carid, suffix):
+        folder = skin_template_dir(carid, suffix, root)
+        if os.path.isdir(folder):
+            return folder
+    return skin_template_dir(carid, suffix)
+
+
 def get_vehicles_dir() -> str:
     global _cached_vehicles_dir
     if _cached_vehicles_dir is not None:
@@ -353,73 +381,123 @@ def get_added_vehicles_path() -> str:
     return path
 
 
-_BUILTIN_TEMPLATES_MARKER = ".builtin_vehicle_templates_version"
+_COPIED_BODIES = {
+    "eu_trailers": ("s",), "md_series": ("ambulance", "armor", "box", "bus"), "midtruck": ("ambulance",),
+    "percheron": ("box",), "pickup": ("ambulance", "box"), "us_semi": ("cargobox", "nobox"),
+    "van": ("amb", "ambulance", "box"), "vivace": ("ardente",),
+}
 
 
-def _builtin_templates_version() -> str:
-    path = os.path.join(get_bundle_path(), "version.txt")
+def _same_place(one: str, other: str) -> bool:
     try:
-        with open(path, "r", encoding="utf-8") as f:
-            version = f.read().strip()
-        return version or "unknown"
-    except OSError as e:
-        print(f"[WARNING] settings: could not read bundled template version {path!r}: {e}")
-        return "unknown"
+        return os.path.samefile(one, other)
+    except OSError:
+        return False
 
 
-def _sync_bundled_vehicle_templates(bundled_vehicles: str, target: str,
-                                    version: str) -> None:
-    marker = os.path.join(target, _BUILTIN_TEMPLATES_MARKER)
+def _users_own(vehicles: str) -> Optional[tuple]:
+    path = os.path.join(vehicles, "added_vehicles.json")
     try:
-        with open(marker, "r", encoding="utf-8") as f:
-            previous = f.read().strip()
+        with open(path, "r", encoding="utf-8-sig") as f:
+            listed = json.load(f)
+        variants = listed.get("__variants__") or {}
+        bodies = {tuple(key.lower().rsplit("__", 1)) for key in variants}
+        bodies |= {(str(v.get("carid", "")).lower(), str(v.get("suffix", "")).lower()) for v in variants.values()}
+        return {carid.lower() for carid in listed}, bodies
     except FileNotFoundError:
-        previous = ""
-    except OSError as e:
-        print(f"[WARNING] settings: could not read template sync marker {marker!r}: {e}")
-        previous = ""
+        return set(), set()
+    except (OSError, ValueError, AttributeError) as e:
+        print(f"[WARNING] settings: {path!r} can't be read, copies of the app's files stay: {type(e).__name__}: {e}")
+        return None
 
-    if previous == version:
-        print(f"[DEBUG] ensure_first_run_seed: bundled templates already synced for {version!r}")
-        return
 
-    print(f"[DEBUG] ensure_first_run_seed: syncing bundled templates "
-          f"({previous!r} -> {version!r})")
-    custom_ids = set(added_vehicles)
-    for name in os.listdir(bundled_vehicles):
-        if name == "added_vehicles.json" or name in custom_ids:
-            continue
-        source = os.path.join(bundled_vehicles, name)
-        destination = os.path.join(target, name)
-        if os.path.isdir(source):
-            shutil.copytree(source, destination, dirs_exist_ok=True)
-        else:
-            shutil.copy2(source, destination)
-
+def _remove(path: str) -> bool:
     try:
-        with open(marker, "w", encoding="utf-8") as f:
-            f.write(version)
+        if os.path.isdir(path):
+            shutil.rmtree(path)
+        else:
+            os.remove(path)
+        return True
     except OSError as e:
-        print(f"[WARNING] settings: could not write template sync marker {marker!r}: {e}")
+        print(f"[WARNING] settings: could not remove {path!r}: {e}")
+        return False
 
 
-def ensure_first_run_seed() -> None:
-    bundled_vehicles = os.path.join(get_bundle_path(), "vehicles")
-    target = get_vehicles_dir()
-    print(f"[DEBUG] ensure_first_run_seed: bundled_vehicles={bundled_vehicles!r} target={target!r}")
-    if os.path.isdir(bundled_vehicles):
+def _copied_cars(folder: str, shipped: str) -> list:
+    from core.config import VEHICLE_IDS
+    if not os.path.isdir(folder) or not os.path.isdir(shipped) or _same_place(folder, shipped):
+        return []
+    found = []
+    for name in os.listdir(folder):
+        carid, there, ours = name.lower(), os.path.join(folder, name), os.path.join(shipped, name.lower())
+        if carid in VEHICLE_IDS and os.path.isdir(there) and os.path.isdir(ours) and not _same_place(there, ours):
+            found.append((carid, there, ours))
+    return found
+
+
+def _remove_template_copies(vehicles: str) -> int:
+    shipped = shipped_vehicles_dir()
+    found = _copied_cars(vehicles, shipped)
+    own = _users_own(vehicles) if found else None
+    if own is None:
+        return 0
+    cars, bodies = own
+    removed = 0
+    for carid, folder, _ours in found:
+        if carid in cars:
+            continue
+        copies = {"info_skinname.json", "skinname.jpg"} | {
+            f"skinname{body}" for body in ("", *_COPIED_BODIES.get(carid, ())) if (carid, body) not in bodies}
+        for entry in os.listdir(folder):
+            if entry.lower() in copies:
+                removed += _remove(os.path.join(folder, entry))
+        if not os.listdir(folder):
+            _remove(folder)
+    for name in ("carconfigs.txt", ".builtin_vehicle_templates_version"):
+        if os.path.isfile(os.path.join(vehicles, name)):
+            removed += _remove(os.path.join(vehicles, name))
+    return removed
+
+
+def _remove_picture_copies(previews: str) -> int:
+    import filecmp
+    removed = 0
+    for carid, folder, ours in _copied_cars(previews, os.path.join(get_bundle_path(), "gui", "images", "vehicles")):
+        names = {"default", *(name for body in _COPIED_BODIES.get(carid, ()) for name in (body, f"default{body}"))}
+        for name in os.listdir(folder):
+            copy, original = os.path.join(folder, name), os.path.join(ours, name)
+            if (os.path.splitext(name)[0].lower() in names and os.path.isfile(copy) and os.path.isfile(original)
+                    and filecmp.cmp(copy, original, shallow=False)):
+                removed += _remove(copy)
+        if not os.listdir(folder):
+            _remove(folder)
+    return removed
+
+
+def remove_shipped_copies(data_dir: str = "") -> int:
+    if not data_dir and is_legacy_mode():
+        return 0
+    vehicles = os.path.join(data_dir, "vehicles") if data_dir else get_vehicles_dir()
+    previews = os.path.join(data_dir, "vehicle_previews") if data_dir else get_vehicle_previews_dir()
+    removed = 0
+    for step, folder in ((_remove_template_copies, vehicles), (_remove_picture_copies, previews)):
         try:
-            _sync_bundled_vehicle_templates(
-                bundled_vehicles, target, _builtin_templates_version())
-            print(f"[DEBUG] settings: synced built-in vehicle templates into {target}")
+            removed += step(folder)
         except OSError as e:
-            print(f"[WARNING] settings: could not sync vehicle templates: {e}")
-    else:
-        print(f"[ERROR] ensure_first_run_seed: bundled vehicles folder not found at "
-              f"{bundled_vehicles!r} — this build is missing its packaged vehicle "
+            print(f"[WARNING] settings: {step.__name__}: {type(e).__name__}: {e}")
+    if removed:
+        print(f"[DEBUG] settings: {removed} copies of the app's own files removed from the data folder")
+    return removed
+
+
+def prepare_data_folder() -> None:
+    shipped = shipped_vehicles_dir()
+    if not os.path.isdir(shipped):
+        print(f"[ERROR] prepare_data_folder: the app's vehicles folder was not found at "
+              f"{shipped!r} — this build is missing its packaged vehicle "
               f"templates (packaging bug: check the 'datas' entry in the .spec file "
               f"matches the folder name 'vehicles').")
-
+    remove_shipped_copies()
     get_projects_dir()
 
 

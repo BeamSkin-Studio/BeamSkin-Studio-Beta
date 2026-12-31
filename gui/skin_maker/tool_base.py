@@ -248,7 +248,7 @@ def cells_of(session, layer, all_layers: bool) -> Callable:
     document = session.document
     if all_layers or layer is None or layer.kind not in ("pixels", "mask"):
         picture, channel = document.snapshot(), _channel_of(session, layer)
-        return lambda key: make_cell(picture.tile(key, 0, channel))
+        return lambda key: make_cell(picture.tile(key, 0, channel, True))
     if isinstance(layer, MaskLayer):
         layer.solidify()
     return layer.surface.copy().cells.get

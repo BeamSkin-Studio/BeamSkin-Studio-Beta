@@ -8,6 +8,7 @@ from PySide6.QtGui import QColor, QPainter, QPixmap
 from PySide6.QtWidgets import (QAbstractItemView, QColorDialog, QGridLayout, QHBoxLayout, QLabel, QListWidget, QListWidgetItem, QMenu, QPushButton,
                                QScrollArea, QSizePolicy, QStyle, QStyledItemDelegate, QToolButton, QVBoxLayout, QWidget)
 
+from core.skin_maker import depth
 from core.skin_maker import selection as sel
 from core.skin_maker.document import Locked
 from core.skin_maker.filters import FILTERS
@@ -359,7 +360,7 @@ class ChannelsPanel(_KeptPanel):
             else:
                 value = document.channels[key].surface.tile((0, 0), level)
             texels = np.full((TILE, TILE, 4), 255, np.uint8)
-            texels[..., :3] = 0 if value is None else value if isinstance(value, int) else value.reshape(TILE, TILE, 1)
+            texels[..., :3] = 0 if value is None else round(value) if not np.ndim(value) else depth.as_bytes(value).reshape(TILE, TILE, 1)
             return thumbnail(texels, width, height, size)
         texels = document.tile((0, 0), level, self.session.channel)
         if texels is not None and key != "rgb":

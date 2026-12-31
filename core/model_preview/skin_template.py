@@ -11,31 +11,12 @@ SKIN_VPATH = "\0skin"
 VARIANT_VPATH = "\0variant"
 
 
-def template_dirs(carid: str, variant: str = "", roots: Optional[Iterable[str]] = None) -> list[str]:
+def template_dirs(carid: str, variant: str = "") -> list[str]:
     if not carid:
         return []
-    if roots is None:
-        try:
-            from core.file_ops import _get_vehicle_roots
-            roots = _get_vehicle_roots()
-        except Exception as e:
-            print(f"[WARNING] model_preview.skin_template: {type(e).__name__}: {e}")
-            return []
-    wanted = ["skinname"] + ([f"skinname{variant.lower()}"] if variant else [])
-    out = []
-    for target in wanted:
-        for root in roots:
-            folder = os.path.join(root, carid)
-            try:
-                entries = os.listdir(folder)
-            except OSError:
-                continue
-            hit = next((e for e in entries if e.lower() == target
-                        and os.path.isdir(os.path.join(folder, e))), None)
-            if hit:
-                out.append(os.path.join(folder, hit))
-                break
-    return out
+    from core.settings import find_template_dir
+    folders = [find_template_dir(carid)] + ([find_template_dir(carid, variant)] if variant else [])
+    return [folder for folder in folders if os.path.isdir(folder)]
 
 
 _COMMENTS = re.compile(r'("(?:[^"\\]|\\.)*")|//[^\n]*')

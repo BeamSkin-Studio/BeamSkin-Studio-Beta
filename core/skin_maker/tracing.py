@@ -6,6 +6,7 @@ import numpy as np
 from PySide6.QtCore import QRect
 from PySide6.QtGui import QPainterPath
 
+from core.skin_maker import depth
 from core.skin_maker.tiles import Surface
 
 _SIDE = 2048
@@ -18,7 +19,7 @@ def path_of(selection: Surface, tolerance: float = 1.5) -> QPainterPath:
         level += 1
     size = 1 << level
     small = QRect(box.x() >> level, box.y() >> level, (box.width() >> level) + 1, (box.height() >> level) + 1)
-    mask = selection.read(small, level)
+    mask = depth.as_bytes(selection.read(small, level))
     mask = (mask if mask.ndim == 2 else mask[..., -1]) >= 128
     path = QPainterPath()
     path.setFillRule(path.fillRule().OddEvenFill)

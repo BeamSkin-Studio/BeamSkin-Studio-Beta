@@ -116,6 +116,10 @@ class _Tabs(dict):
         except Exception as e:
             print(f"[ERROR] refresh_ui for {name}: {e}")
 
+    def offer(self, name: str, plan: tuple) -> None:
+        if name not in self:
+            self._plans[name] = plan
+
     def mark_old(self, but=(), only: str = "") -> None:
         for name, tab in list(self.items()):
             if not hasattr(tab, "refresh_ui") or (only and name != only):
@@ -205,6 +209,8 @@ class BeamSkinStudioApp(QMainWindow):
             "about":        ("gui.tabs.about", "AboutTab", {}),
             "online_tab":   ("gui.tabs.online_tab", "OnlineTab", dict(quiet)),
         })
+        if state.testing_mode:
+            self.show_testing_page(True)
 
         gen = self.tabs.get("generator")
         if gen and hasattr(gen, "add_car_to_project"):
@@ -221,6 +227,12 @@ class BeamSkinStudioApp(QMainWindow):
         self._quiet_timer.setInterval(150)
         self._quiet_timer.timeout.connect(self._prepare_a_tab)
         self._last_pointer = None
+
+    def show_testing_page(self, on: bool) -> None:
+        if on:
+            self.tabs.offer("testing", ("gui.tabs.testing_tab", "TestingTab", {"notification_callback": self.show_notification}))
+        if on != ("testing" in self.topbar.menu_buttons):
+            self.topbar.refresh_ui()
 
     def _make_tab(self, name: str, module: str, cls_name: str, kwargs: dict) -> Optional[QWidget]:
         try:
@@ -370,6 +382,11 @@ class BeamSkinStudioApp(QMainWindow):
         self._heartbeat.start(4000)
         QApplication.instance().commitDataRequest.connect(
             lambda _manager: session_log.ended("because the computer is shutting down"))
+        try:
+            from gui.components import action_log
+            action_log.start()
+        except Exception as e:
+            print(f"[WARNING] what the user does is not in the log: {type(e).__name__}: {e}")
 
     def _on_error_nobody_caught(self):
         window = QApplication.activeWindow()

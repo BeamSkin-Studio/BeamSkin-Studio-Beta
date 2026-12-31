@@ -11,6 +11,9 @@ import string
 
 import numpy as np
 
+from core.skin_maker import depth as _depth
+from core.skin_maker.fast import loops as _loops
+
 API = 1
 _LUMA = np.array([0.299, 0.587, 0.114], np.float32)
 
@@ -32,18 +35,31 @@ def floats(texels: np.ndarray) -> np.ndarray:
     wide = texels.astype(np.float32)
     alpha = wide[..., 3:]
     out = np.empty(wide.shape, np.float32)
-    out[..., :3] = wide[..., 2::-1] / np.maximum(alpha, 1)
+    if texels.dtype == np.uint8:
+        out[..., :3] = wide[..., 2::-1] / np.maximum(alpha, 1)
+    else:
+        out[..., :3] = np.minimum(wide[..., 2::-1] / np.maximum(alpha, 1e-6), 1)
     out[..., 3:] = alpha / 255
     return out
 
 
 def texels(picture: np.ndarray) -> np.ndarray:
     picture = np.clip(np.nan_to_num(picture, nan=0.0, posinf=1.0, neginf=0.0), 0, 1).astype(np.float32, copy=False)
+    if _depth.is_fine():
+        out = np.empty(picture.shape, np.float32)
+        out[..., 3:] = picture[..., 3:] * 255
+        out[..., 2::-1] = picture[..., :3] * out[..., 3:]
+        return out
     alpha = np.round(picture[..., 3:] * 255)
     out = np.empty(picture.shape, np.uint8)
     out[..., 2::-1] = picture[..., :3] * alpha + 0.5
     out[..., 3:] = alpha
     return out
+
+
+def kept(made: np.ndarray, seen: np.ndarray, source: np.ndarray) -> np.ndarray:
+    same = ((np.clip(made, 0, 1) * 255 + 0.5).astype(np.uint8) == seen).all(-1, keepdims=True)
+    return np.where(same, source, made)
 
 
 def finished(made, source: np.ndarray, uint8: bool = False) -> np.ndarray:
@@ -135,6 +151,9 @@ def blend(below, above, mode="normal", opacity=1.0):
 
 
 def _hash(x, y, seed):
+    made = _loops.chance(x, y, seed)
+    if made is not None:
+        return made
     with np.errstate(over="ignore"):
         h = (np.asarray(x).astype(np.int64).astype(np.uint32) * np.uint32(374761393)
              + np.asarray(y).astype(np.int64).astype(np.uint32) * np.uint32(668265263)
@@ -154,6 +173,11 @@ def noise(x, y, size=100.0, seed=0, octaves=4, roughness=0.5):
     total, weight, amount = np.zeros(x.shape, np.float32), 0.0, 1.0
     size = max(1e-3, float(size))
     for i in range(max(1, int(octaves))):
+        if _loops.clouds(total, x, y, size, amount, seed + i * 101):
+            weight, amount, size = weight + amount, amount * roughness, size / 2
+            if amount < 1e-3 or size < 0.25:
+                break
+            continue
         px, py = x / size, y / size
         x0, y0 = np.floor(px), np.floor(py)
         fx, fy = px - x0, py - y0
@@ -183,8 +207,12 @@ def blur(picture, radius):
         weighted = np.concatenate([planes[..., :3] * planes[..., 3:], planes[..., 3:]], -1)
     else:
         weighted = planes
-    made = np.stack([np.asarray(Image.fromarray(np.ascontiguousarray(np.clip(weighted[..., i], 0, 1) * 255 + 0.5).astype(np.uint8))
-                                .filter(ImageFilter.GaussianBlur(float(radius))), np.float32) for i in range(weighted.shape[2])], -1) / 255
+    if _depth.is_fine():
+        weighted = np.clip(weighted, 0, 1)
+        made = np.stack([_depth.blurred(weighted[..., i], float(radius)) for i in range(weighted.shape[2])], -1)
+    else:
+        made = np.stack([np.asarray(Image.fromarray(np.ascontiguousarray(np.clip(weighted[..., i], 0, 1) * 255 + 0.5).astype(np.uint8))
+                                    .filter(ImageFilter.GaussianBlur(float(radius))), np.float32) for i in range(weighted.shape[2])], -1) / 255
     if planes.shape[2] == 4:
         made[..., :3] /= np.maximum(made[..., 3:], 1e-6)
         made = np.clip(made, 0, 1)
@@ -194,8 +222,12 @@ def blur(picture, radius):
 def median(picture, radius=1):
     from PIL import Image, ImageFilter
     planes, size = _planes(picture), 2 * int(min(7, max(1, radius))) + 1
-    made = np.stack([np.asarray(Image.fromarray(np.ascontiguousarray(np.clip(planes[..., i], 0, 1) * 255 + 0.5).astype(np.uint8))
-                                .filter(ImageFilter.MedianFilter(size)), np.float32) for i in range(planes.shape[2])], -1) / 255
+    if _depth.is_fine():
+        made = np.stack([np.asarray(Image.fromarray(np.ascontiguousarray(np.clip(planes[..., i], 0, 1), np.float32))
+                                    .filter(ImageFilter.MedianFilter(size)), np.float32) for i in range(planes.shape[2])], -1)
+    else:
+        made = np.stack([np.asarray(Image.fromarray(np.ascontiguousarray(np.clip(planes[..., i], 0, 1) * 255 + 0.5).astype(np.uint8))
+                                    .filter(ImageFilter.MedianFilter(size)), np.float32) for i in range(planes.shape[2])], -1) / 255
     return made[..., 0] if np.ndim(picture) == 2 else made
 
 

@@ -1,7 +1,7 @@
 # Install with: pip install -r requirements.txt
 
 # ── Core GUI Framework (PySide6 edition) ──────────────────────────────────────
-PySide6>=6.5.0
+PySide6>=6.9.0           # (older ones cannot open the Skin Maker)
 
 # ── Image Processing ──────────────────────────────────────────────────────────
 Pillow>=10.0.0

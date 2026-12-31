@@ -156,7 +156,19 @@ if %errorlevel% neq 0 (
 echo [5/7] Installing / upgrading required dependencies...
 
 call :install_if_missing "PIL"             "Pillow"          "Pillow - image processing"
-call :install_if_missing "PySide6"         "PySide6"         "PySide6 - GUI framework"
+:: (an older PySide6 is brought up to date: the Skin Maker needs 6.9)
+call :install_if_missing "PySide6; assert tuple(map(int, PySide6.__version__.split('.')[:2])) >= (6, 9)" "PySide6>=6.9.0" "PySide6 - GUI framework"
+:: (its packages share a few files, and pip deletes them when it replaces an old version: they are put back)
+%PY% -c "import PySide6.QtCore" >nul 2>&1
+if !errorlevel! neq 0 (
+    echo   Completing PySide6...
+    %PY% -c "import subprocess, sys; from importlib.metadata import version; sys.exit(subprocess.call([sys.executable, '-m', 'pip', 'install', '--quiet', '--force-reinstall', '--no-deps', 'PySide6_Essentials==' + version('PySide6_Essentials')]))"
+    %PY% -c "import PySide6.QtCore" >nul 2>&1
+    if !errorlevel! neq 0 (
+        echo [ERROR] PySide6 does not work on this computer!
+        call :manual_fallback
+    )
+)
 call :install_if_missing "requests"        "requests"        "requests - HTTP"
 call :install_if_missing "win32api"        "pywin32"         "pywin32 - Windows APIs"
 call :install_if_missing "imageio"         "imageio"         "imageio - extended DDS/texture support"
@@ -178,17 +190,18 @@ goto :after_helpers
 
 :install_if_missing
     set "_label=%~3"
+    set "_what=%~2"
     echo   Checking !_label!...
     %PY% -c "import %~1" >nul 2>&1
     if !errorlevel! neq 0 (
-        echo   Not found - installing %~2...
+        echo   Not found or too old - installing !_what!...
         %PY% -m pip install "%~2" --quiet
         if !errorlevel! neq 0 (
-            echo [ERROR] Failed to install %~2!
+            echo [ERROR] Failed to install !_what!
             call :manual_fallback
             exit /b 1
         )
-        echo   [OK] %~2 installed.
+        echo   [OK] !_what! installed.
     ) else (
         echo   [OK] !_label! already present - skipping.
     )

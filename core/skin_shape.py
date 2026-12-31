@@ -102,7 +102,7 @@ def shape_of_skins(carid: str, bases: Iterable[str]) -> Optional[float]:
         except Exception as e:
             print(f"[WARNING] skin_shape: {carid}: {type(e).__name__}: {e}")
             return None
-        shape = votes.most_common(1)[0][0] if votes else None
+        shape = max(votes, key=lambda ratio: (votes[ratio], -abs(np.log2(ratio / 2)))) if votes else None
         _known[carid, bases] = shape and _nearest(shape)
     return _known[carid, bases]
 

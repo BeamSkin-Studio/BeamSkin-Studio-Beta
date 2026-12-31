@@ -183,6 +183,93 @@ def vehicle_shapes(vfs, carid: str) -> list[str]:
     return list(dict.fromkeys(paths))
 
 
+_borrowed_cache: dict[tuple, dict] = {}
+
+
+def _common_window_parts(vfs) -> tuple[dict, set]:
+    from core.model_preview.jbeam_reader import _common_files
+    from core.window_parts import parse_sjson
+
+    files = _common_files(vfs)
+    key = ("common", *(stamp for _path, stamp in files))
+    if key not in _borrowed_cache:
+        texts = {path: raw.decode("utf-8-sig", errors="replace") if raw else ""
+                 for (path, _stamp), raw in zip(files, vfs.read_many([path for path, _stamp in files]))}
+
+        def parts(path):
+            try:
+                found = parse_sjson(texts[path])
+            except (IndexError, TypeError):
+                return {}
+            return {name: part for name, part in found.items() if isinstance(part, dict)}
+
+        def slot_types(part) -> set:
+            kinds = part.get("slotType")
+            return {kind for kind in (kinds if isinstance(kinds, list) else [kinds]) if isinstance(kind, str)}
+
+        found, types = {}, set()
+        for path, text in texts.items():
+            if breaking_window_materials([text], ""):
+                for name, part in parts(path).items():
+                    if breaking_window_materials([json.dumps(part.get("flexbodies"))], ""):
+                        found[name] = path
+                        types |= slot_types(part)
+        new = types
+        while new:
+            above = set()
+            for path, text in texts.items():
+                if any(f'"{kind}"' in text for kind in new):
+                    for part in parts(path).values():
+                        slots = json.dumps([part.get("slots"), part.get("slots2")])
+                        if any(f'"{kind}"' in slots for kind in new):
+                            above |= slot_types(part)
+            new = above - types
+            types |= new
+        _borrowed_cache.clear()
+        _borrowed_cache[key] = found, types
+    return _borrowed_cache[key]
+
+
+def borrowed_windows(vfs, carid: str) -> dict[str, set]:
+    from core.model_preview.dae_search import shape_files
+    from core.window_parts import find_glass_parts
+    from core.window_places import part_places
+
+    parts, types = _common_window_parts(vfs)
+    own_folder = f"vehicles/common/{carid}/".casefold()
+    parts = {name: path for name, path in parts.items() if not path.casefold().startswith(own_folder)}
+    if not parts:
+        return {}
+    named = [f'"{kind}"'.encode("utf-8") for kind in types]
+    own = vfs.files(f"vehicles/{carid}/", ".jbeam")
+    if not any(name in raw for raw in vfs.read_many(own) if raw for name in named):
+        return {}
+    usable = {name for name, places in part_places(vfs, carid, parts).items() if places}
+    known = set(vehicle_shapes(vfs, carid))
+    found: dict[str, set] = {}
+    for folder in sorted({parts[name].rsplit("/", 1)[0] + "/" for name in usable}):
+        for path in shape_files(vfs, folder):
+            if path in known or path in found:
+                continue
+            meshes = {mesh["node_name"].casefold() for mesh in shape_meshes(vfs, path)
+                      if not names_lamp(mesh["node_name"]) and _names_window(mesh["node_name"])}
+            shown = find_glass_parts(vfs, carid, meshes, (folder,)) if meshes else {}
+            present = set().union(*(names for part, (_, names) in shown.items() if part in usable))
+            if present:
+                found[path] = present
+    return found
+
+
+def glass_meshes(vfs, carid: str):
+    for path in vehicle_shapes(vfs, carid):
+        for mesh in shape_meshes(vfs, path):
+            yield path, mesh
+    for path, names in borrowed_windows(vfs, carid).items():
+        for mesh in shape_meshes(vfs, path):
+            if mesh["node_name"].casefold() in names:
+                yield path, mesh
+
+
 def shape_meshes(vfs, path: str) -> list[dict]:
     from core.model_preview.cdae_geometry import is_compiled_shape
 
@@ -222,15 +309,26 @@ def _make_key(dae_path: str, node_index: int, node_id: str, material_id: str) ->
     )
 
 
-def _shown_meshes(vfs, carid: str, meshes: set[str]) -> set[str]:
-    from core.window_parts import find_glass_parts
+def _shown_meshes(vfs, carid: str, meshes: set[str]) -> dict[str, dict]:
+    from core.model_preview.jbeam_reader import _row_options, _section_rows
+    from core.window_parts import _row_mesh, find_glass_parts
 
-    shown: set[str] = set()
+    shown: dict[str, dict] = {}
     for prefix in (f"vehicles/{carid}/", "vehicles/common/"):
-        missing = meshes - shown
-        if missing:
-            for _part, present in find_glass_parts(vfs, carid, missing, (prefix,)).values():
-                shown |= present
+        missing = meshes - shown.keys()
+        if not missing:
+            break
+        for part, present in find_glass_parts(vfs, carid, missing, (prefix,)).values():
+            for row in _section_rows(part["flexbodies"])[1:]:
+                if _row_mesh(row) not in present:
+                    continue
+                about = shown.setdefault(_row_mesh(row), {"lamp": True, "swapped": {}})
+                options = _row_options(row)
+                about["lamp"] &= names_lamp(str(options.get("deformGroup") or ""), carid)
+                pairs = options.get("materialOverride")
+                for pair in pairs if isinstance(pairs, list) else ():
+                    if isinstance(pair, list) and len(pair) == 2:
+                        about["swapped"].setdefault(str(pair[0]).casefold(), set()).add(str(pair[1]))
     return shown
 
 
@@ -247,29 +345,28 @@ def discover_window_mesh_targets(base_carid: str) -> list[dict]:
     targets = []
     vfs = _create_vehicle_vfs(base_carid)
     try:
-        for path in vehicle_shapes(vfs, base_carid):
-            for mesh in shape_meshes(vfs, path):
-                source_name = names.get(mesh["material"].casefold())
-                if source_name is None:
-                    continue
-                targets.append({
-                    "key": _make_key(path, mesh["node_index"], mesh["node_id"], mesh["material_id"]),
-                    "dae_path": path,
-                    "node_index": mesh["node_index"],
-                    "node_id": mesh["node_id"],
-                    "node_name": mesh["node_name"],
-                    "material_id": mesh["material_id"],
-                    "source_material": source_name,
-                    "label": f"{mesh['node_name']} ({source_name}) — {os.path.basename(path)}",
-                    "listed": source_name in windows,
-                })
+        for path, mesh in glass_meshes(vfs, base_carid):
+            source_name = names.get(mesh["material"].casefold())
+            if source_name is None:
+                continue
+            targets.append({
+                "key": _make_key(path, mesh["node_index"], mesh["node_id"], mesh["material_id"]),
+                "dae_path": path,
+                "node_index": mesh["node_index"],
+                "node_id": mesh["node_id"],
+                "node_name": mesh["node_name"],
+                "material_id": mesh["material_id"],
+                "source_material": source_name,
+                "label": f"{mesh['node_name']} ({source_name}) — {os.path.basename(path)}",
+                "listed": source_name in windows,
+            })
         listed = [target for target in targets if target["listed"]]
         shown = _shown_meshes(
             vfs, base_carid, {target["node_name"].casefold() for target in listed})
     finally:
         vfs.close()
 
-    pickable = {t["node_name"].casefold() for t in listed} & shown
+    pickable = {t["node_name"].casefold() for t in listed} & shown.keys()
     outer = {t["node_name"].casefold() for t in listed
              if not _INNER.search(t["source_material"].casefold())}
     for target in listed:
@@ -280,8 +377,12 @@ def discover_window_mesh_targets(base_carid: str) -> list[dict]:
         )
         target["listed"] = name in shown and not inner_copy
 
-    targets.sort(key=lambda target: (
-        names_lamp(target["node_name"], base_carid), target["label"].casefold(), target["key"]))
+    for target in targets:
+        about = shown.get(target["node_name"].casefold(), {})
+        target["lamp"] = names_lamp(target["node_name"], base_carid) or about.get("lamp", False)
+        swapped = about.get("swapped", {}).get(target["source_material"].casefold(), ())
+        target["swapped"] = sorted(name for name in swapped if name not in windows)
+    targets.sort(key=lambda target: (target["lamp"], target["label"].casefold(), target["key"]))
     if not any(target["listed"] for target in targets):
         raise FileNotFoundError(
             f"No selectable glass mesh groups were found for '{base_carid}'."
@@ -289,13 +390,29 @@ def discover_window_mesh_targets(base_carid: str) -> list[dict]:
     return targets
 
 
-def windows_beside_lamps(base_carid: str) -> dict[str, dict]:
+def _glass_has_other_uses(base_carid: str, glass: set[str]) -> bool:
+    from core.file_ops import _create_vehicle_vfs
+
+    names = b"|".join(re.escape(name.encode("utf-8")) for name in sorted(glass))
+    off = re.compile(rb'"off"\s*:\s*"(?:' + names + rb')"', re.I)
+    looks = re.compile(rb'"(?:' + names + rb')\.skin_\w+\.[^"]+"', re.I)
+    own, common = f"vehicles/{base_carid}/", "vehicles/common/"
+    vfs = _create_vehicle_vfs(base_carid)
+    try:
+        return (any(off.search(raw) for raw in vfs.read_many(vfs.files(own, ".jbeam")) if raw)
+                or any(looks.search(raw) for raw in vfs.read_many(
+                    [path for prefix in (own, common) for path in vfs.files(prefix, "materials.json")]) if raw))
+    finally:
+        vfs.close()
+
+
+def windows_needing_panes(base_carid: str, always: bool = False) -> dict[str, dict]:
     targets = discover_window_mesh_targets(base_carid)
-    windows = {target["key"]: target for target in targets
-               if target["listed"] and not names_lamp(target["node_name"], base_carid)}
+    windows = {target["key"]: target for target in targets if target["listed"] and not target["lamp"]}
     glass = {target["source_material"] for target in windows.values()}
-    if any(target["source_material"] in glass and names_lamp(target["node_name"], base_carid)
-           for target in targets):
+    if (always or any(target["source_material"] in glass and target["lamp"] for target in targets)
+            or any(target["swapped"] for target in windows.values())
+            or glass and _glass_has_other_uses(base_carid, glass)):
         return windows
     return {}
 

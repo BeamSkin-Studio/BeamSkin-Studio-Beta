@@ -541,7 +541,7 @@ class ProjectBrowserDialog(QDialog):
             t("project_browser.delete_confirm_title", default="Delete Project?"),
             t(
                 "project_browser.delete_confirm_message",
-                default=f"This will permanently delete '{mod_name}' from disk:\n\n{path}\n\n"
+                default="This will permanently delete '{name}' from disk:\n\n{path}\n\n"
                         "This cannot be undone.",
                 name=mod_name, path=path,
             ),
@@ -559,7 +559,7 @@ class ProjectBrowserDialog(QDialog):
                 print(f"[ERROR] ProjectBrowserDialog._remove_row: could not delete {path!r}: {e}")
                 banner_text = t(
                     "project_browser.delete_failed_banner",
-                    default=f"Could not delete '{mod_name}': {e}",
+                    default="Could not delete '{name}': {err}",
                     name=mod_name, err=str(e),
                 )
                 self._missing_banner.setText(banner_text)

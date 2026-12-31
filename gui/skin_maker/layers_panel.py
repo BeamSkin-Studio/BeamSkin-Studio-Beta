@@ -8,6 +8,7 @@ from PySide6.QtGui import QColor, QPainter, QPen
 from PySide6.QtWidgets import (QAbstractItemView, QComboBox, QHBoxLayout, QLabel, QLineEdit, QListWidget, QListWidgetItem, QMenu, QStyle,
                                QStyledItemDelegate, QToolButton, QVBoxLayout, QWidget)
 
+from core.skin_maker import depth
 from core.skin_maker import selection as sel
 from core.skin_maker import styles
 from core.skin_maker.blend import MODES
@@ -631,7 +632,7 @@ class LayersPanel(QWidget):
             if layer.mask is not None:
                 value = layer.mask.value((0, 0), level)
                 texels = np.full((TILE, TILE, 4), 255, np.uint8)
-                texels[..., :3] = value if isinstance(value, int) else value[..., None]
+                texels[..., :3] = depth.as_bytes(value)[..., None] if np.ndim(value) else round(value)
                 made = thumbnail(texels, w, h, self.thumb, self.windows)
                 made.setDevicePixelRatio(2)
                 there[(layer.id, "mask")] = made

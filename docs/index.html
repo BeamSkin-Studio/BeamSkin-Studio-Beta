@@ -430,9 +430,9 @@ footer nav{display:flex;flex-wrap:wrap;gap:8px 22px}
       <div class="three">
         <div><h3>A familiar layout</h3><p>Switch between a Photoshop, a GIMP and a Paint.NET workspace, each with its own tools, menus and shortcuts.</p></div>
         <div><h3>Made for cars</h3><p>The UV template lies on top while you paint. Mirror mode paints the other side of the car along with it, even where the two sides are far apart in the texture.</p></div>
-        <div><h3>Everything on layers</h3><p>Masks, blend modes, adjustments, filters and effects such as outlines and shadows. Write your own filters as plugins if you miss one.</p></div>
+        <div><h3>Everything on layers</h3><p>Masks, blend modes, adjustments, filters and effects such as outlines and shadows. Work with 8 or 16 bits per channel.</p></div>
         <div><h3>Your files open with their layers</h3><p>Open and save Photoshop, GIMP and Paint.NET files: PSD, PSB, XCF and PDN.</p></div>
-        <div><h3>Bring your brushes</h3><p>Drop in brushes, patterns, gradients, shapes and layer styles made for Photoshop, GIMP or Paint.NET.</p></div>
+        <div><h3>Bring your brushes and plugins</h3><p>Drop in brushes, patterns, gradients and styles made for Photoshop, GIMP or Paint.NET. On Windows, effects for Paint.NET and Photoshop run here, too.</p></div>
         <div><h3>Works with your editor</h3><p>Send one layer to Photoshop, GIMP or Paint.NET. Each time you save there, it's back in your skin.</p></div>
       </div>
     </div>
@@ -497,9 +497,9 @@ footer nav{display:flex;flex-wrap:wrap;gap:8px 22px}
   </section>
 
   <section class="wrap note">
-    <h2>It's a beta</h2>
+    <h2>Good to know</h2>
     <div>
-      <p>BeamSkin Studio is usable and updated often, but expect a rare crash. A game update can change a vehicle's textures, and skins for it may look wrong until the app catches up.</p>
+      <p>Since version 1.0, BeamSkin Studio is out of beta. A game update can still change a vehicle's textures, and skins for it may look wrong until the app catches up.</p>
       <p>The Linux version is untested, so reports from Linux users help a lot. Found a problem? <a href="#help">See the help page</a> for quick fixes and where to report it.</p>
     </div>
   </section>
@@ -899,7 +899,7 @@ async function cached(key, get) {
   return d;
 }
 const clean = tag => tag.replace(/^v\.?/i, '');
-const nice = v => v.replace(/\.?beta$/i, ' Beta');
+const nice = v => v.replace(/\.?stable$/i, '').replace(/\.?beta$/i, ' Beta');
 const mb = n => `${Math.max(1, Math.round(n / 1048576))} MB`;
 const repo = name => cached('rel:' + name, async () => {
   const r = await fetch(`https://api.github.com/repos/${name}/releases?per_page=100`);

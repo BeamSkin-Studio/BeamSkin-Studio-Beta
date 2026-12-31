@@ -14,6 +14,7 @@ from xml.sax.saxutils import quoteattr, unescape
 import numpy as np
 from PySide6.QtCore import QRect
 
+from core.skin_maker import depth
 from core.skin_maker.foreign import INFO, Damaged, Opened, Plainer, info_from, info_text, with_paint_areas
 from core.skin_maker.layers import GroupLayer, Layer, PixelLayer
 from core.skin_maker.tiles import MAX_SIDE, Surface, premultiplied, straight
@@ -415,7 +416,7 @@ def write_pdn(path: str, picture, progress: Callable = lambda done: None) -> set
             f.write(b"\0" + struct.pack(">I", piece))
 
             def packed(top, surface=layer.surface):
-                texels = straight(surface.read(QRect(0, top, width, min(rows, height - top))))
+                texels = depth.as_bytes(straight(surface.read(QRect(0, top, width, min(rows, height - top)))))
                 return gzip.compress(texels[..., [2, 1, 0, 3]].tobytes(), 3, mtime=0)
             waiting: deque = deque()
             tops = range(0, height, rows)

@@ -7,6 +7,7 @@ import numpy as np
 from PySide6.QtCore import QRect, QRectF, Qt
 from PySide6.QtGui import QColor, QImage, QPainter
 
+from core.skin_maker import fast
 from core.skin_maker.islands import Panels, Spread, drawn_fill, drawn_lines
 from core.skin_maker.tiles import Surface, image_of
 
@@ -62,11 +63,34 @@ class Template:
         if self.panels is not None and sharp > _COARSE:
             p.drawImage(screen.topLeft(), self._drawn(box, screen, ratio, color))
             return
+        level = self._level(sharp)
+        texels, place = self._cut(level, box, area, color)
+        self._put(p, texels, place, box, level, sharp < 2)
+
+    def show(self, screen: np.ndarray, areas: list, size: QRect, box: QRectF, ratio: float, color: str, opacity: float) -> None:
+        area = QRectF(size).intersected(box)
+        if area.isEmpty():
+            return
+        sharp = box.width() * ratio / self.width
+        frame = box.left() * ratio, box.top() * ratio, box.right() * ratio, box.bottom() * ratio
+        if self.panels is not None and sharp > _COARSE:
+            image = self._drawn(box, size, ratio, color)
+            texels = np.frombuffer(image.constBits(), np.uint8).reshape(image.height(), image.width(), 4)
+            at, step, smooth = (0.0, 0.0), 1.0, False
+        else:
+            level = self._level(sharp)
+            texels, place = self._cut(level, box, area, color)
+            width, height = self.picture.size_at(level)
+            step, smooth = (width / (box.width() * ratio), height / (box.height() * ratio)), sharp < 2
+            at = -frame[0] * step[0] - place.left(), -frame[1] * step[1] - place.top()
+        for part in areas:
+            fast.show(screen, part, texels, at, step, frame, smooth, None, color == "contrast", opacity)
+
+    def _level(self, sharp: float) -> int:
         level = max(0, math.floor(-math.log2(max(sharp, 1e-6)) + 0.3))
         while level and max(self.picture.size_at(level)) < 256:
             level -= 1
-        texels, place = self._cut(level, box, area, color)
-        self._put(p, texels, place, box, level, sharp < 2)
+        return level
 
     def _cut(self, level: int, box: QRectF, area: QRectF, color: str) -> tuple:
         width, height = self.picture.size_at(level)

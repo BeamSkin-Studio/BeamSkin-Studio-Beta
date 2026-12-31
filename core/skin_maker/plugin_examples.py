@@ -291,10 +291,11 @@ over(above, below), blend(below, above, mode, opacity), PluginError("a message f
 numpy and PIL can be imported, and the usual small modules of Python (math, random, colorsys, itertools ...).
 
 
-## Paint.NET
+## Paint.NET and Photoshop
 
-Plugins for Paint.NET (.dll) cannot run here: they need Paint.NET itself. The source of a CodeLab script (.cs) can be
-turned into a Python plugin: Plugins > Add plugins and presets. The result is a normal .py file that you can read and change.
+Plugins for Paint.NET (.dll) and Photoshop filters (.8bf) run here as they are, without these programs, on Windows: Plugins >
+Add plugins and presets. The source of a CodeLab script (.cs) can be turned into a Python plugin in the same place. The result
+is a normal .py file that you can read and change.
 What works: loops that store every pixel in dst[x,y], everything that is calculated with numbers, colors and arrays,
 src[x,y] of any pixel, functions of your own, blend modes, random numbers, a Gaussian blur in PreRender.
 What does not: text and drawing with Graphics, pointers, files, changing pixels next to x and y, and variables that

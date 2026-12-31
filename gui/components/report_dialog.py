@@ -7,12 +7,12 @@ import time
 import webbrowser
 from urllib.parse import quote
 
-from PySide6.QtCore import QBuffer, QIODevice, QMimeData, Qt, QUrl, Signal
+from PySide6.QtCore import QBuffer, QIODevice, QMimeData, Qt, QTimer, QUrl, Signal
 from PySide6.QtWidgets import (
-    QApplication, QGridLayout, QLabel, QPlainTextEdit, QVBoxLayout, QWidget,
+    QApplication, QFrame, QGridLayout, QLabel, QPlainTextEdit, QVBoxLayout, QWidget,
 )
 
-from core import problem_report
+from core import problem_report, self_check
 from core.localization import t
 from core.user_errors import describe
 from gui.components.dialog_kit import DialogShell, accent_button, make_checkbox, outline_button
@@ -20,6 +20,7 @@ from gui.theme import COLORS
 
 DISCORD = "https://discord.gg/mbr3YxZzrr"
 LIMIT_MB = 10
+_MOST_CAUSES = 4
 
 
 def _pictures() -> list:
@@ -57,18 +58,51 @@ def _project():
 
 class ReportDialog(DialogShell):
     _made = Signal(str, str, str)
+    _checked = Signal(object)
 
     def __init__(self, parent, pictures: list):
         super().__init__(parent, t("problem_report.title", default="Report a problem"), 560)
         self._taken = pictures
         self._busy = False
         self._path = ""
+        self._findings = None
         self._made.connect(self._on_made)
+        self._checked.connect(self._on_checked)
         self._pages = (self._build_question(), self._build_ready())
         for page in self._pages:
             self.body.addWidget(page)
         self.add_footer()
         self._show_page(0)
+        threading.Thread(target=self._look_for_causes, name="self-check", daemon=True).start()
+
+    def _look_for_causes(self) -> None:
+        try:
+            found = self_check.check(self._project_data)
+        except Exception as e:
+            print(f"[WARNING] report_dialog: nothing was checked: {type(e).__name__}: {e}")
+            return
+        try:
+            self._checked.emit(found)
+        except RuntimeError:
+            pass
+
+    def _on_checked(self, found: list) -> None:
+        self._findings = found
+        texts = list(dict.fromkeys(f.text for f in found if f.text and f.level != self_check.INFO))[:_MOST_CAUSES]
+        if not texts:
+            return
+        for text in texts:
+            self._causes.layout().addWidget(self._label(text))
+        self._causes.show()
+        QTimer.singleShot(0, self._fit)
+
+    def _fit(self) -> None:
+        middle = self.geometry().center()
+        self.adjustSize()
+        frame = self.frameGeometry()
+        frame.moveCenter(middle)
+        screen = self.screen().availableGeometry()
+        self.move(max(screen.left(), frame.left()), max(screen.top(), frame.top()))
 
     @staticmethod
     def _label(text: str = "", size: int = 13, quiet: bool = False, bold: bool = False) -> QLabel:
@@ -90,6 +124,15 @@ class ReportDialog(DialogShell):
         col = QVBoxLayout(page)
         col.setContentsMargins(0, 0, 0, 0)
         col.setSpacing(10)
+        self._causes = QFrame()
+        self._causes.setObjectName("causes")
+        self._causes.setStyleSheet(f"QFrame#causes {{ background:{COLORS['card_bg']}; border:1px solid {COLORS['warning']}; border-radius:8px; }}")
+        causes = QVBoxLayout(self._causes)
+        causes.setContentsMargins(12, 10, 12, 10)
+        causes.setSpacing(6)
+        causes.addWidget(self._label(t("self_check.title", default="This may be the cause"), 13, bold=True))
+        self._causes.hide()
+        col.addWidget(self._causes)
         col.addWidget(self._label(t("problem_report.question", default="What did you do, and what went wrong?"), 15, bold=True))
         self._note = QPlainTextEdit()
         self._note.setPlaceholderText(t("problem_report.example", default=(
@@ -125,8 +168,9 @@ class ReportDialog(DialogShell):
         about_mod.setVisible(self._project_data is not None)
         col.addWidget(about_mod)
         col.addWidget(self._label(t("problem_report.contents", default=(
-            "The report is a .zip file with the log, your settings, and details about your computer and folders. Your "
-            "Windows user name is removed from folder names. Nothing is sent until you share the file.")), 12, quiet=True))
+            "The report is a .zip file with the log, parts of BeamNG.drive’s log, your settings, and details about your "
+            "computer, folders and mods. The log notes what you click, but never what you type. Your Windows user name is "
+            "removed from folder names. Nothing is sent until you share the file.")), 12, quiet=True))
         self._error = self._label("", 12)
         self._error.hide()
         col.addWidget(self._error)
@@ -197,11 +241,13 @@ class ReportDialog(DialogShell):
         pictures = self._taken if self._with_pictures.isChecked() else []
         project = self._project_data if self._with_project.isChecked() else None
         mod_of = self._project_data if self._with_mod.isChecked() else None
+        findings = self._findings
 
         def run():
             no_mod = []
             try:
-                path, problem = problem_report.write(note, project, pictures, mod_of=mod_of, no_mod=no_mod.append), ""
+                path, problem = problem_report.write(note, project, pictures, mod_of=mod_of, no_mod=no_mod.append,
+                                                     findings=findings), ""
             except Exception as e:
                 print(f"[ERROR] report_dialog: {type(e).__name__}: {e}")
                 path, problem = "", describe(e)
@@ -249,7 +295,11 @@ class ReportDialog(DialogShell):
         from core.updater import get_github_repo
         note = problem_report.clean(self._note.toPlainText().strip())
         title = (note.splitlines() or ["Problem report"])[0][:80]
-        body = (f"{note[:2500]}\n\n---\n{problem_report.computer()}\n\n"
+        errors = "".join(f"\n- `{name[:150]}`" for name in problem_report.names_of_errors())
+        causes = "".join(f"\n- {f.key}: {problem_report.clean(f.detail)[:200]}" for f in (self._findings or [])[:_MOST_CAUSES]
+                         if f.level != self_check.INFO)
+        body = (f"{note[:2500]}\n\n---\n{problem_report.computer()}\n"
+                + (f"\nErrors in this session:{errors}\n" if errors else "") + (f"\nLikely causes:{causes}\n" if causes else "") + "\n"
                 f"**Paste or drag the report here:** {os.path.basename(self._path)}\n")
         webbrowser.open(f"{get_github_repo()}/issues/new?title={quote(title)}&body={quote(body)}")
 

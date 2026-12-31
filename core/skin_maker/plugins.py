@@ -13,15 +13,18 @@ from typing import Callable, Optional
 
 import numpy as np
 
+from core.skin_maker import depth
+from core.skin_maker import hosts as hosting
 from core.skin_maker import plugin_api as api
 from core.skin_maker.blend import MODES
 from core.skin_maker.expressions import BadFormula, check, evaluate
-from core.skin_maker.filters import FILTERS, Filter, Given, Once, Param, Place
+from core.skin_maker.filters import FILTERS, Filter, Given, Once, Param, Place, table_of, through
 from core.skin_maker.work import limited
 
 PREFIX = "plugin."
 JSON, PYTHON = "json", "python"
-READY, ASKING, BROKEN = "ready", "asking", "broken"
+READY, ASKING, BROKEN, EMPTY = "ready", "asking", "broken", "empty"
+_ENDINGS = {hosting.PAINTNET: ".dll", hosting.PHOTOSHOP: ".8bf"}
 _WHOLE_SIDE = 8192
 _PATIENCE = 10
 _KINDS = {"int": "int", "integer": "int", "float": "float", "number": "float", "bool": "bool", "switch": "bool",
@@ -50,6 +53,7 @@ class Plugin:
     digest: str = ""
     state: str = READY
     problem: str = ""
+    code: str = ""
     filters: list = field(default_factory=list)
     files: list = field(default_factory=list)
 
@@ -66,6 +70,8 @@ def find(folder: str) -> list:
         if name[0] in "._":
             continue
         if os.path.isdir(path):
+            if name in hosting.NAMES.values():
+                continue
             stem = name
             files = [os.path.join(path, n) for n in ("plugin.json", "plugin.py") if os.path.isfile(os.path.join(path, n))]
             if not files:
@@ -83,6 +89,27 @@ def find(folder: str) -> list:
         seen.setdefault(plugin.id, path)
         out.append(plugin)
     return out
+
+
+def find_hosted(folder: str) -> list:
+    out, seen = [], set()
+    for kind, name in hosting.NAMES.items():
+        for root, dirs, names in os.walk(os.path.join(folder, name)):
+            dirs[:] = sorted((d for d in dirs if d[0] not in "._"), key=str.casefold)
+            for file in sorted(names, key=str.casefold):
+                path, (stem, ext) = os.path.join(root, file), os.path.splitext(file)
+                if ext.lower() != _ENDINGS[kind] or not hosting.kind_of(path):
+                    continue
+                id_ = f"{PREFIX}{kind}.{_plain(stem)}"
+                while id_ in seen:
+                    id_ += "_"
+                seen.add(id_)
+                out.append(Plugin(id_, path, kind, stem, files=[path]))
+    return out
+
+
+def _plain(text: str) -> str:
+    return re.sub(r"[^a-z0-9]+", "_", text.lower()).strip("_") or hashlib.sha1(text.encode()).hexdigest()[:8]
 
 
 def _read(path: str) -> str:
@@ -122,6 +149,71 @@ def load(folder: str, allowed: Optional[dict] = None, language: str = "en") -> l
         except Exception as e:
             plugin.state, plugin.problem = BROKEN, explain(e, plugin)
     return out
+
+
+def load_hosted(folder: str, allowed: dict, hosts: hosting.Hosts, known: dict) -> list:
+    out, new = find_hosted(folder), {}
+    for plugin in out:
+        try:
+            plugin.digest = digest(plugin.files)
+            trusted = allowed.get(plugin.id) or {}
+            if trusted.get("digest") != plugin.digest and not trusted.get("always"):
+                plugin.state = ASKING
+                continue
+        except OSError as e:
+            plugin.state, plugin.problem = BROKEN, explain(e)
+            continue
+        stamp = [plugin.digest, hosting.stamp(plugin.kind)]
+        if known.get(plugin.path, {}).get("stamp") != stamp:
+            known.pop(plugin.path, None)
+            new.setdefault(plugin.kind, []).append((plugin, stamp))
+    for kind, some in new.items():
+        try:
+            found = hosts.look_into(kind, [plugin.path for plugin, _stamp in some])
+        except hosting.HostProblem as e:
+            for plugin, _stamp in some:
+                plugin.state, plugin.code = BROKEN, e.code
+            continue
+        for plugin, stamp in some:
+            said = found.get(plugin.path, {"error": "crashed"})
+            if said.get("error") in ("crashed", "late", "start", "part", "room"):
+                plugin.state, plugin.code = BROKEN, said["error"]
+            else:
+                known[plugin.path] = {**said, "stamp": stamp}
+    for plugin in out:
+        if plugin.state == READY:
+            _take_in(plugin, known[plugin.path])
+    for path in known.keys() - {plugin.path for plugin in out}:
+        del known[path]
+    return out
+
+
+_COPYRIGHT = re.compile(r"(?i)^\s*(copyright)?\s*(\(c\)|©)?\s*(\d{4}(\s*-\s*\d{4})?)?\s*(by\b)?")
+
+
+def _take_in(plugin: Plugin, found: dict) -> None:
+    effects = [e for e in found.get("effects", ()) if not e.get("why")]
+    if not effects:
+        why = found.get("error") or next((e["why"] for e in found.get("effects", ()) if e.get("why")), "none")
+        plugin.state, plugin.code = (EMPTY, "") if why == "none" else (BROKEN, why)
+        plugin.problem = found.get("said") or found.get("name") or ""
+        return
+    names = set()
+    for effect in effects:
+        name = _plain(effect["type"].rpartition(".")[2])
+        while name in names:
+            name += "_"
+        names.add(name)
+        effect = {**effect, "file": plugin.path, "bits": found.get("bits", 64)}
+        label = effect["name"].removesuffix("...").removesuffix("…").strip()
+        plugin.filters.append(Filter(f"{plugin.id}.{name}", Given(label), None, (), "adjust" if effect.get("adjustment") else "effect",
+                                     premultiplied=True, placed=True, menu=effect.get("menu", ""), owner=plugin, host=effect))
+        plugin.author = plugin.author or _COPYRIGHT.sub("", effect.get("author", "")).strip()
+        plugin.version = plugin.version or re.sub(r"^[0.]+$", "", effect.get("version", ""))
+    if len(effects) == 1:
+        plugin.name, plugin.about = plugin.filters[0].label, effects[0].get("about", "")
+    else:
+        plugin.about = ", ".join(f.label for f in plugin.filters)
 
 
 def register(plugins: list) -> None:
@@ -436,23 +528,22 @@ def _filter_step(step: dict, where: str, names: set, known: set) -> Callable:
 
     def make(read, numbers, place):
         values = filter_.scaled(values_of(numbers), place.level)
-        table = filter_.apply(values) if filter_.table else None
+        table = table_of(filter_, values, 16 if place.fine else 8) if filter_.table else None
         reach = filter_.reach(values)
 
         def after(left, top, width, height):
             if filter_.placed:
                 made = filter_.apply(_here(read, place, make, left, top, width, height), values)[:height, :width]
+                made = depth.worked(made)
                 return api.floats(made) if filter_.premultiplied else np.asarray(made, np.float32) / 255
             picture = read(left - reach, top - reach, width + 2 * reach, height + 2 * reach)
             if filter_.premultiplied:
-                made = api.floats(filter_.apply(api.texels(picture), values))
+                made = api.floats(depth.worked(filter_.apply(api.texels(picture), values)))
             else:
-                texels = (np.clip(np.nan_to_num(picture), 0, 1) * 255 + 0.5).astype(np.uint8)
-                if table is not None:
-                    texels[..., :3] = np.stack([table[i][texels[..., i]] for i in range(3)], -1)
-                else:
-                    texels = filter_.apply(texels, values)
-                made = texels.astype(np.float32) / 255
+                texels = np.clip(np.nan_to_num(picture), 0, 1) * np.float32(255)
+                texels = texels.astype(np.float32) if place.fine else (texels + 0.5).astype(np.uint8)
+                texels = through(table, texels) if table is not None else filter_.apply(texels, values)
+                made = depth.worked(texels).astype(np.float32) / 255
             return made[reach:reach + height, reach:reach + width]
         return after
     return make
@@ -464,9 +555,9 @@ def _here(read, place: Place, step, left, top, width, height) -> Place:
             return place._read(x, y, w, h, level)
         factor = 1 << (level - place.level)
         made = api.texels(read(x * factor, y * factor, w * factor, h * factor))
-        return made if factor == 1 else made.reshape(h, factor, w, factor, 4).mean((1, 3)).astype(np.uint8)
+        return made if factor == 1 else made.reshape(h, factor, w, factor, 4).mean((1, 3)).astype(made.dtype)
     return Place(read_on, left, top, max(width, height), place.level, place.size, place.selection, (place.first, place.second),
-                 place.once(("step", step), Once))
+                 place.once(("step", step), Once), bits=16 if place.fine else 8)
 
 
 def _around(left, top, width, height, place: Place) -> dict:
@@ -590,14 +681,20 @@ def _load_python(plugin: Plugin, language: str) -> None:
         picture = api.floats(texels)
         return (picture * 255 + 0.5).astype(np.uint8) if bytes_ else picture
 
+    def rendered(place, texels, about_it):
+        source = picture_of(texels)
+        if not bytes_:
+            return api.finished(render(source, about_it), source, bytes_)
+        seen, floats = source.copy() if place.fine else None, api.floats(texels)
+        made = api.finished(render(source, about_it), floats, bytes_)
+        return api.kept(made, seen, floats) if place.fine else made
+
     def apply(place: Place, values: dict) -> np.ndarray:
         if whole:
             return _part_of(place, place.once(("made", place.level), lambda: _all_at_once(place, values)))
         far = float(np.max(evaluate(reach, _numbers(settings_of(params, values, place), place))))
         margin = min(2048, int(np.ceil(max(0.0, far) * place.scale)))
-        texels = place.texels(margin)
-        source = picture_of(texels)
-        made = api.finished(render(source, context(place, values, margin)), api.floats(texels) if bytes_ else source, bytes_)
+        made = rendered(place, place.texels(margin), context(place, values, margin))
         inside = slice(margin, margin + place.side)
         return api.texels(made[inside, inside])
 
@@ -606,15 +703,15 @@ def _load_python(plugin: Plugin, language: str) -> None:
             raise api.PluginError(f"This plugin works on the whole picture at once and can only do that up to {_WHOLE_SIDE} × {_WHOLE_SIDE} pixels.")
         texels = place.whole(place.level)
         everything = _Everything(place, texels.shape)
-        source = picture_of(texels)
-        return api.texels(api.finished(render(source, context(everything, values, 0)), api.floats(texels) if bytes_ else source, bytes_))
+        return api.texels(rendered(place, texels, context(everything, values, 0)))
     plugin.filters = [_as_filter(plugin, apply, params)]
 
 
 class _Everything(Place):
 
     def __init__(self, place: Place, shape: tuple):
-        super().__init__(place._read, 0, 0, max(shape[:2]), place.level, place.size, place.selection, (place.first, place.second), place.once)
+        super().__init__(place._read, 0, 0, max(shape[:2]), place.level, place.size, place.selection, (place.first, place.second), place.once,
+                         bits=16 if place.fine else 8)
         self._shape = shape
 
     def grid(self, reach: int = 0) -> tuple:
@@ -623,7 +720,7 @@ class _Everything(Place):
 
 
 def _part_of(place: Place, whole: np.ndarray) -> np.ndarray:
-    out = np.zeros((place.side, place.side, 4), np.uint8)
+    out = np.zeros((place.side, place.side, 4), whole.dtype)
     part = whole[place.top:place.top + place.side, place.left:place.left + place.side]
     out[:part.shape[0], :part.shape[1]] = part
     return out

@@ -1,0 +1,20 @@
+{
+  "Configuration": "SKIN NAME",
+  "Config Type": "Factory",
+  "Description": "DESCRIPTION",
+  "Drivetrain": "4WD",
+  "Transmission": "Automatic",
+  "Fuel Type": "Diesel",
+  "Induction Type": "Turbo",
+  "Propulsion": "ICE",
+  "Power": 459,
+  "PowerPeakRPM": 1900,
+  "Torque": 1945,
+  "TorquePeakRPM": 1100,
+  "Weight": 51546,
+  "Weight/Power": 112.3007,
+  "Top Speed": 9.5285,
+  "Off-Road Score": 38,
+  "Value": 1100000,
+  "Population": 0
+}

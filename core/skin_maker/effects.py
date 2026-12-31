@@ -4,7 +4,9 @@ import math
 
 import numpy as np
 
+from core.skin_maker import depth, fast
 from core.skin_maker.blend import blend
+from core.skin_maker.fast import loops
 from core.skin_maker.filters import FILTERS, Filter, Param, Place, _blurred
 from core.skin_maker.plugin_api import _hash, noise
 
@@ -12,6 +14,10 @@ _LUMA = np.array([0.114, 0.587, 0.299], np.float32)
 
 
 def _bytes(texels: np.ndarray) -> np.ndarray:
+    if depth.is_fine():
+        out = np.clip(texels, 0, 255).astype(np.float32)
+        out[..., :3] = np.minimum(out[..., :3], out[..., 3:])
+        return out
     out = np.clip(texels + 0.5, 0, 255).astype(np.uint8)
     out[..., :3] = np.minimum(out[..., :3], out[..., 3:])
     return out
@@ -19,7 +25,7 @@ def _bytes(texels: np.ndarray) -> np.ndarray:
 
 def _straight(texels: np.ndarray) -> tuple:
     wide = texels.astype(np.float32)
-    return wide[..., :3] / np.maximum(wide[..., 3:], 1), wide[..., 3:] / 255
+    return wide[..., :3] / np.maximum(wide[..., 3:], 1 if texels.dtype == np.uint8 else 1e-3), wide[..., 3:] / 255
 
 
 def _joined(color: np.ndarray, alpha: np.ndarray) -> np.ndarray:
@@ -139,15 +145,20 @@ def _ranked(texels: np.ndarray, radius: float, share: float, reach: int) -> np.n
     if radius <= 3:
         from PIL import Image, ImageFilter
         side = 2 * max(1, round(radius)) + 1
-        rank = ImageFilter.RankFilter(side, min(side * side - 1, int(share * side * side)))
+        place = min(side * side - 1, int(share * side * side))
+        if fast.ON:
+            return loops.rank(texels, side, place, reach)
+        rank = ImageFilter.RankFilter(side, place)
         cut = texels[reach - 3:texels.shape[0] - reach + 3, reach - 3:texels.shape[1] - reach + 3]
         return np.stack([np.asarray(Image.fromarray(np.ascontiguousarray(cut[..., i])).filter(rank)) for i in range(texels.shape[2])],
                         -1)[3:-3, 3:-3].astype(np.float32)
     out = []
     share = min(max(share, 1e-3), 1 - 1e-3)
+    if fast.ON and radius <= loops.LARGEST:
+        return loops.ranked(texels, radius, share, reach)
     for i in range(texels.shape[2]):
         plane = texels[..., i]
-        first, last = int(plane.min()), int(plane.max())
+        first, last = plane.min().item(), plane.max().item()
         if first == last:
             out.append(np.full((plane.shape[0] - 2 * reach, plane.shape[1] - 2 * reach), float(first), np.float32))
             continue
@@ -173,6 +184,8 @@ def _smoothed(texels: np.ndarray, radius: float, threshold: float, reach: int) -
     out = []
     count = int(min(52, max(5, math.ceil(255 / (1.25 * max(threshold, 1))) + 1)))
     marks = np.linspace(0, 255, count, dtype=np.float32)
+    if fast.ON and radius <= loops.LARGEST:
+        return loops.similar(texels, radius, threshold, marks, reach)
     inner = _inner(texels, reach).astype(np.float32)
     for i in range(texels.shape[2]):
         plane = texels[..., i].astype(np.float32)
@@ -201,6 +214,8 @@ def _box_blur(texels, v):
     from PIL import Image, ImageFilter
     if v["radius"] < 0.05:
         return texels
+    if texels.dtype != np.uint8:
+        return depth.blurred(texels, v["radius"], 1)
     return np.asarray(Image.fromarray(texels, "RGBA").filter(ImageFilter.BoxBlur(v["radius"])))
 
 
@@ -264,11 +279,8 @@ def _motion_blur(texels, v):
     return texels if v["distance"] < 0.3 else _bytes(_with_kernel(texels, _line_kernel(v["angle"], v["distance"], v["centered"])))
 
 
-def _mean_of(place: Place, spots, count: int, gap: float) -> np.ndarray:
-    total = np.zeros((place.side, place.side, 4), np.float32)
-    for t in (np.arange(count) + 0.5) / count - 0.5:
-        total += place.sample(*spots(t), "clamp", area=gap)
-    return _bytes(total / count)
+def _mean_of(place: Place, way, count: int, gap: float) -> np.ndarray:
+    return _bytes(place.mean([way((i + 0.5) / count - 0.5) for i in range(count)], gap))
 
 
 def _steps(place: Place, way: float) -> tuple:
@@ -284,11 +296,11 @@ def _radial_blur(place, v):
     if count < 2:
         return place.texels()
 
-    def spots(t):
+    def way(t):
         turn = math.radians(v["angle"]) * t
         c, s = math.cos(turn), math.sin(turn)
-        return mx + dx * c - dy * s, my + dx * s + dy * c
-    return _mean_of(place, spots, count, gap)
+        return c, -s, mx - mx * c + my * s, s, c, my - mx * s - my * c
+    return _mean_of(place, way, count, gap)
 
 
 def _zoom_blur(place, v):
@@ -298,7 +310,11 @@ def _zoom_blur(place, v):
     count, gap = _steps(place, float(np.hypot(dx, dy).max()) * strength)
     if count < 2:
         return place.texels()
-    return _mean_of(place, lambda t: (mx + dx * (1 - strength * (t + 0.5)), my + dy * (1 - strength * (t + 0.5))), count, gap)
+
+    def way(t):
+        size = 1 - strength * (t + 0.5)
+        return size, 0, mx - mx * size, 0, size, my - my * size
+    return _mean_of(place, way, count, gap)
 
 
 def _surface_blur(place, v):
@@ -519,7 +535,8 @@ def widened(alpha: np.ndarray, by: float) -> np.ndarray:
         if dx:
             for left in (reach - dx, reach + dx):
                 np.maximum(line, wide[:, left:left + width], out=line)
-        less = np.clip(np.ceil((np.hypot(rows, dx) - by) * 255), 0, 255).astype(np.uint8)
+        less = (np.hypot(rows, dx) - by) * 255
+        less = np.clip(np.ceil(less), 0, 255).astype(np.uint8) if alpha.dtype == np.uint8 else np.clip(less, 0, 255).astype(np.float32)
         further = np.hypot(rows, dx + 1) > by
         for dy in np.flatnonzero((less < 255) & ((less > 0) | further)):
             for top in {reach + dy, reach - dy}:
@@ -663,7 +680,7 @@ def _drop_shadow(texels, v):
     for dx, dy, part in ((0, 0, (1 - fx) * (1 - fy)), (1, 0, fx * (1 - fy)), (0, 1, (1 - fx) * fy), (1, 1, fx * fy)):
         if part > 0:
             shade += _moved(_moved(alpha, -(whole_y + dy), 0), -(whole_x + dx), 1) * np.float32(part)
-    soft = _gauss(np.repeat(shade.astype(np.uint8), 4, -1), v["blur"])[..., 3:].astype(np.float32) / 255
+    soft = _gauss(np.repeat(shade.astype(texels.dtype), 4, -1), v["blur"])[..., 3:].astype(np.float32) / 255
     shadow = soft * (v["opacity"] / 100) * _flat(v["color"])
     return _bytes(shadow) if v["only"] else _bytes(_over(texels.astype(np.float32), shadow))
 
@@ -690,9 +707,9 @@ def _drawn(place: Place, made: np.ndarray, v: dict) -> np.ndarray:
     made = _bytes(made)
     if v.get("blend", "normal") == "normal" and made[..., 3].min() == 255:
         return made
-    out = np.array(place.texels())
+    out = depth.as_words(place.texels()) if place.fine else np.array(place.texels())
     blend(out, made, v.get("blend", "normal"))
-    return out
+    return depth.worked(out)
 
 
 def _between(place: Place, t: np.ndarray, v: dict) -> np.ndarray:
@@ -763,6 +780,11 @@ def _escape(x, y, cx, cy, most: int, bound: float, never=None) -> np.ndarray:
     if never is not None:
         left = left[~never.ravel()]
         x, y, cx, cy = x[left], y[left], cx[left], cy[left]
+    if fast.ON:
+        step, far = loops.escape(x, y, cx, cy, most, bound)
+        gone = step < most
+        out[left[gone]] = np.maximum(step[gone] + 1 - np.log2(np.log(far[gone]) / math.log(bound)), 0)
+        return out
     for step in range(most):
         square_x, square_y = x * x, y * y
         gone = square_x + square_y >= bound
@@ -856,9 +878,12 @@ def _outline(place, v):
 
 def _oil_painting(texels, v):
     size, steps = max(1, round(v["size"])), int(v["coarseness"])
-    planes = np.moveaxis(texels, -1, 0).astype(np.int32)
+    kind = np.int32 if texels.dtype == np.uint8 else np.float64
+    planes = np.moveaxis(texels, -1, 0).astype(kind)
     grey = np.minimum(np.tensordot(_LUMA, planes[:3], 1) * steps / 256, steps - 1).astype(np.uint8)
     window, height, width = 2 * size + 1, *grey.shape
+    if fast.ON and steps <= 256:
+        return _bytes(loops.oil(texels, grey, size, steps))
 
     def sums(plane):
         total = np.zeros((height + 1, width + 1), np.int32)
@@ -877,8 +902,8 @@ def _oil_painting(texels, v):
         there, mask = np.nonzero(best == step), grey == step
         ends = there[0] + window, there[1] + window
         for i in range(4):
-            total = np.zeros((height + 1, width + 1), np.int32)
-            np.cumsum(np.cumsum(np.where(mask, planes[i], 0), 0, np.int32), 1, out=total[1:, 1:])
+            total = np.zeros((height + 1, width + 1), kind)
+            np.cumsum(np.cumsum(np.where(mask, planes[i], 0), 0, kind), 1, out=total[1:, 1:])
             inner[there[0], there[1], i] = total[ends] - total[there[0], ends[1]] - total[ends[0], there[1]] + total[there]
     inner /= np.maximum(most, 1)[..., None]
     return _bytes(out)
