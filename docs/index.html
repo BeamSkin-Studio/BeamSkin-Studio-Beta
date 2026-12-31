@@ -196,6 +196,7 @@ dialog.zoom button{position:fixed;top:14px;right:14px}
 .vid i{position:absolute;left:14px;bottom:14px;width:52px;height:40px;border-radius:6px;background:var(--orange);display:grid;place-items:center}
 .vid i::before{content:"";border-left:14px solid var(--ink);border-block:9px solid transparent;margin-left:3px}
 .vid:hover i{background:var(--orange-lit)}
+.vid.big{margin-top:30px}
 .vids h3{margin-top:12px;font-size:1.3rem}
 .vids p{color:var(--mute);font-size:1rem}
 
@@ -363,6 +364,11 @@ footer nav{display:flex;flex-wrap:wrap;gap:8px 22px}
     </div>
   </section>
 
+  <section class="wrap" id="trailer">
+    <h2>Watch the trailer</h2>
+    <button class="vid big" data-yt="Cc5ZFuUw7ds" aria-label="Play: BeamSkin Studio 1.0 trailer"><img src="assets/trailer.webp" width="1600" height="900" loading="lazy" alt=""><i></i></button>
+  </section>
+
   <section class="wrap how">
     <h2>From a flat texture to a car you can drive</h2>
     <figure class="art">
@@ -372,7 +378,7 @@ footer nav{display:flex;flex-wrap:wrap;gap:8px 22px}
         <span>UV template</span><span>Your skin</span>
         <input type="range" min="0" max="100" value="50" aria-label="Compare the UV template with the painted skin">
       </div>
-      <figcaption>The template came out of the UV Exporter. The skin painted on it is the one on the car above.</figcaption>
+      <figcaption>The template came out of the UV Exporter. The skin painted on it is the one on the car at the top.</figcaption>
     </figure>
     <ol class="steps">
       <li><h3>Get the template</h3><p>Find your vehicle in the Car List and save its UV map, or let the UV Exporter draw a clean template from the 3D model.</p></li>
@@ -869,7 +875,7 @@ $('#zoom').addEventListener('click', e => { if (e.target.tagName !== 'IMG') e.cu
 /* videos load from YouTube only when you press play */
 $$('.vid').forEach(b => b.addEventListener('click', () => {
   const f = el('iframe', { src: `https://www.youtube-nocookie.com/embed/${b.dataset.yt}?autoplay=1`, allow: 'autoplay; encrypted-media; picture-in-picture; fullscreen', title: b.getAttribute('aria-label').replace('Play: ', '') });
-  const d = el('div', { className: 'vid' }, f); b.replaceWith(d);
+  const d = el('div', { className: b.className }, f); b.replaceWith(d);
 }));
 
 /* install page */
@@ -934,7 +940,7 @@ function parseNotes(py) {
   }
   return out;
 }
-function inline(node, text) { text.split(/`([^`]+)`/).forEach((t, i) => t && node.append(i % 2 ? el('code', { textContent: t }) : t)); return node; }
+function inline(node, text) { text.split(/`([^`]+)`|(https?:\/\/[^\s<>"]+)/).forEach((t, i) => t && node.append(i % 3 === 1 ? el('code', { textContent: t }) : i % 3 === 2 ? el('a', { href: t, textContent: t }) : t)); return node; }
 function renderNotes(list) {
   const box = el('div', { className: 'notes' }); let ul = null;
   for (const [type, raw] of list) {
