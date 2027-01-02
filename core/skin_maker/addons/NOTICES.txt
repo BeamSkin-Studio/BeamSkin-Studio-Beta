@@ -7,7 +7,10 @@ file of Paint.NET or Photoshop is included. BeamSkin Studio is not affiliated wi
 addon_host64.exe, addon_host32.exe   BeamSkin Studio's own programs: the process a plugin runs in
 PluginHost.dll                       BeamSkin Studio's own classes with the names that Paint.NET's plugins ask for. Parts of it are
                                      the source code of Paint.NET 3.36, which its authors published under the licence below
-runtime.tar.xz                       the .NET runtime of Microsoft, unchanged (its licences and notices are in the file as well)
+runtime.tar.xz                       the .NET runtime of Microsoft with its Windows Desktop part, unchanged (this includes D3DCompiler_47_cor3.dll;
+                                     its licences and notices are in the file as well), and the libraries named below
+
+The source code of all three programs is in the folder native/ of https://github.com/BeamSkin-Studio/BeamSkin-Studio-Beta
 
 ----------------------------------------------------------------------------------------------------------------------------
 Paint.NET 3.36
@@ -45,3 +48,21 @@ CommunityToolkit.HighPerformance
 
 Copyright (c) .NET Foundation and Contributors. All rights reserved. MIT License (the same terms as above).
 https://github.com/CommunityToolkit/dotnet
+
+----------------------------------------------------------------------------------------------------------------------------
+ComputeSharp.Core, ComputeSharp.D2D1 (effects that run on the graphics card)
+
+Copyright (c) 2024 Sergio Pedri. MIT License (the same terms as above).
+https://github.com/Sergio0694/ComputeSharp
+
+----------------------------------------------------------------------------------------------------------------------------
+Microsoft.CodeAnalysis, Microsoft.CodeAnalysis.CSharp ("Roslyn", the compiler for effects that come as C#)
+
+Copyright (c) .NET Foundation and Contributors. All rights reserved. MIT License (the same terms as above).
+https://github.com/dotnet/roslyn
+
+----------------------------------------------------------------------------------------------------------------------------
+CodeLab (what it puts around a script is what PluginHost.dll puts around it)
+
+Copyright (c) 2018 David Issel. MIT License (the same terms as above).
+https://github.com/BoltBait/CodeLab

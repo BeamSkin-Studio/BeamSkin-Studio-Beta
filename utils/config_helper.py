@@ -12,7 +12,7 @@ _BEAMNG_APP_ID = "284160"
 def app_dir() -> str:
     if getattr(sys, "frozen", False):
         return os.path.dirname(sys.executable)
-    return os.getcwd()
+    return os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 
 def load_config_types(config_file=None):

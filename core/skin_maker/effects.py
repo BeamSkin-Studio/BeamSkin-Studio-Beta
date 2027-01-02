@@ -38,7 +38,7 @@ def _bgr(color) -> np.ndarray:
 
 
 def _flat(color, alpha=1.0) -> np.ndarray:
-    return np.append(_bgr(color), 1.0).astype(np.float32) * alpha * 255
+    return np.array([*_bgr(color), 1.0], np.float32) * alpha * 255
 
 
 def _over(above: np.ndarray, below: np.ndarray) -> np.ndarray:

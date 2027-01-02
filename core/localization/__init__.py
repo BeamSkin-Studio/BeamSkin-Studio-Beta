@@ -201,7 +201,7 @@ try:
     from core.settings import app_settings
     saved_language = app_settings.get("language", DEFAULT_LANGUAGE)
     if saved_language and saved_language != DEFAULT_LANGUAGE:
-        set_language(saved_language)
+        _localization.set_language(saved_language)
         print(f"[DEBUG] Loaded language from settings: {saved_language}")
 except Exception as e:
     print(f"[WARNING] Could not load language from settings: {e}")

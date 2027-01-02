@@ -129,11 +129,11 @@ def texture_problem(path: str) -> str:
     kind = os.path.splitext(path)[1].lower()
     if kind == ".png":
         if head[:8] != b"\x89PNG\r\n\x1a\n":
-            return f"not a PNG file, it starts with {head[:8]!r}"
+            return f"not a PNG file, it starts with {head[:4]!r}"
         width, height = struct.unpack_from(">2I", head, 16)
     elif kind == ".dds":
         if head[:4] != b"DDS " or len(head) < 128:
-            return f"not a DDS file, it starts with {head[:8]!r}"
+            return f"not a DDS file, it starts with {head[:4]!r}"
         height, width = struct.unpack_from("<2I", head, 12)
         from core import color_dds
         from core.report_mod import _dds_bytes

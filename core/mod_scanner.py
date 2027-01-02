@@ -9,7 +9,7 @@ import zipfile
 from dataclasses import dataclass, field
 from typing import List, Optional, Tuple
 
-from core import skin_finder
+from core import mod_kinds, skin_finder
 
 try:
     from core.localization import t as _t
@@ -63,6 +63,8 @@ class DiscoveredVariant:
     single_layer: bool = False
     new_materials: List[str] = field(default_factory=list)
     plan:         Optional[skin_finder.SkinPlan] = None
+    car_name:     str = ""
+    configs:      List[str] = field(default_factory=list)
 
     @property
     def ready(self) -> bool:
@@ -73,11 +75,14 @@ class DiscoveredVariant:
         return f"vehicles/{self.carid}/SKINNAME{self.suffix.upper()}/"
 
 
-ScanResult = Tuple[List[DiscoveredVehicle], List[DiscoveredVariant], Optional[str]]
-
-ScanResultWithReason = Tuple[
-    List[DiscoveredVehicle], List[DiscoveredVariant], Optional[str], Optional[str]
-]
+@dataclass
+class Found:
+    vehicles: List[DiscoveredVehicle] = field(default_factory=list)
+    variants: List[DiscoveredVariant] = field(default_factory=list)
+    addons:   List[mod_kinds.DiscoveredAddon] = field(default_factory=list)
+    known:    List[str] = field(default_factory=list)
+    temp_dir: Optional[str] = None
+    reason:   Optional[str] = None
 
 
 class ScanStopped(Exception):
@@ -117,93 +122,36 @@ def mods_in(path: str) -> List[str]:
 
 
 def scan_mod(path: str, known_carids: Optional[set] = None,
-             progress=_nothing, stopped=_nothing) -> ScanResultWithReason:
+             progress=_nothing, stopped=_nothing, beside=()) -> Found:
     print(f"[mod_scanner] scan_mod: path={path!r} known_carids={len(known_carids) if known_carids else 0}")
 
     if not os.path.exists(path):
-        print(f"[mod_scanner] scan_mod: path does not exist: {path!r}")
-        return [], [], None, _t("mod_scanner.path_not_exist")
-
+        return Found(reason=_t("mod_scanner.path_not_exist"))
+    garage = mod_kinds.Garage(beside)
     if os.path.isfile(path):
         if zipfile.is_zipfile(path):
-            return _scan_zip(path, known_carids, progress, stopped)
+            return _scan_zip(path, known_carids, progress, stopped, garage)
         print(f"[mod_scanner] scan_mod: file is not a zip: {path!r}")
-        return [], [], None, _t("mod_scanner.not_a_zip")
-
+        return Found(reason=_t("mod_scanner.zip_cut_off") if _is_cut_off(path) else _t("mod_scanner.not_a_zip"))
     if os.path.isdir(path):
-        vehicles, variants, reason = _scan_folder(path, known_carids, progress, stopped, _folder_files)
-        print(f"[mod_scanner] scan_mod: folder scan of {path!r} -> "
-              f"{len(vehicles)} vehicle(s), {len(variants)} variant(s), reason={reason!r}")
-        return vehicles, variants, None, reason
-
+        found = _scan_folder(path, known_carids, progress, stopped, _folder_files, garage, path)
+        print(f"[mod_scanner] scan_mod: folder {path!r} -> {_summary(found)}")
+        return found
     print(f"[mod_scanner] scan_mod: unrecognised path type for {path!r}")
-    return [], [], None, _t("mod_scanner.unknown_path_type")
+    return Found(reason=_t("mod_scanner.unknown_path_type"))
 
 
-def scan_mod_for_multiselect(
-    path: str,
-    known_carids: Optional[set] = None,
-) -> dict:
-    print(f"[DEBUG] scan_mod_for_multiselect: path={path!r} "
-          f"known_carids={len(known_carids) if known_carids else 0}")
-    vehicles_raw, variants_raw, temp_dir, _reason = scan_mod(path, known_carids)
-    print(f"[DEBUG] scan_mod_for_multiselect: scan_mod returned "
-          f"{len(vehicles_raw)} vehicle(s), {len(variants_raw)} variant(s), "
-          f"temp_dir={temp_dir!r} reason={_reason!r}")
+def _is_cut_off(path: str) -> bool:
+    try:
+        with open(path, "rb") as f:
+            return f.read(4) == b"PK\x03\x04"
+    except OSError:
+        return False
 
-    vehicles_out: List[dict] = []
-    variants_out: List[dict] = []
 
-    for v in vehicles_raw:
-        vehicles_out.append({
-            "key":          f"vehicle::{v.carid}",
-            "type":         "vehicle",
-            "carid":        v.carid,
-            "display_name": v.display_name,
-            "json_path":    v.json_path,
-            "jbeam_path":   v.jbeam_path,
-            "image_path":   v.image_path,
-            "uv_map_paths": v.uv_map_paths,
-            "ready":        v.ready,
-            "warnings":     v.warnings,
-            "from_zip":     v.from_zip,
-            "temp_dir":     v.temp_dir,
-            "info_json_path": v.info_json_path,
-        })
-
-    for var in variants_raw:
-        variants_out.append({
-            "key":          f"variant::{var.carid}::{var.suffix}",
-            "type":         "variant",
-            "carid":        var.carid,
-            "suffix":       var.suffix,
-            "display_name": var.display_name,
-            "json_path":    var.json_path,
-            "jbeam_path":   var.jbeam_path,
-            "image_path":   var.image_path,
-            "uv_map_paths": var.uv_map_paths,
-            "ready":        var.ready,
-            "warnings":     var.warnings,
-            "from_zip":     var.from_zip,
-            "temp_dir":     var.temp_dir,
-            "info_json_path": var.info_json_path,
-            "kind":         var.kind,
-            "single_layer": var.single_layer,
-            "new_materials": list(var.new_materials),
-        })
-
-    all_items   = vehicles_out + variants_out
-    ready_count = sum(1 for item in all_items if item["ready"])
-    print(f"[DEBUG] scan_mod_for_multiselect: total_count={len(all_items)} "
-          f"ready_count={ready_count}")
-
-    return {
-        "vehicles":    vehicles_out,
-        "variants":    variants_out,
-        "temp_dir":    temp_dir,
-        "ready_count": ready_count,
-        "total_count": len(all_items),
-    }
+def _summary(found: Found) -> str:
+    return (f"{len(found.vehicles)} vehicle(s), {len(found.variants)} variant(s), known={found.known}, "
+            f"addons={[(a.kind, [c.carid for c in a.cars], a.fits) for a in found.addons]}, reason={found.reason!r}")
 
 
 _READ_EXTS = (".json", ".jbeam", ".pc", ".jpg", ".jpeg", "materials.cs")
@@ -214,6 +162,9 @@ def _unpack_needed(z: zipfile.ZipFile, target: str, progress, stopped) -> None:
     wanted = []
     for info in z.infolist():
         name = info.filename.lower()
+        if "/mod_info/" in "/" + name and name.endswith("/info.json"):
+            wanted.append((info, True))
+            continue
         if info.is_dir() or "/vehicles/" not in "/" + name:
             continue
         base = name.rsplit("/", 1)[-1]
@@ -245,36 +196,32 @@ def _unpack_needed(z: zipfile.ZipFile, target: str, progress, stopped) -> None:
         raise error
 
 
-def _scan_zip(zip_path: str, known_carids: Optional[set],
-              progress=_nothing, stopped=_nothing) -> "ScanResultWithReason":
+def _scan_zip(zip_path: str, known_carids: Optional[set], progress, stopped, garage: mod_kinds.Garage) -> Found:
     tmp = tempfile.mkdtemp(prefix="bss_scan_")
     print(f"[mod_scanner] _scan_zip: reading {zip_path!r} -> {tmp!r}")
     try:
         with zipfile.ZipFile(zip_path, "r") as z:
             _unpack_needed(z, tmp, progress, stopped)
             names = [name.lower() for name in z.namelist()]
-        vehicles, variants, reason = _scan_folder(
+        found = _scan_folder(
             tmp, known_carids, lambda part: progress(0.8 + 0.2 * part), stopped,
-            lambda vehicles_dir: _zip_files(zip_path, tmp, vehicles_dir))
+            lambda vehicles_dir: _zip_files(zip_path, tmp, vehicles_dir), garage, zip_path)
         if any(name.endswith(".zip") for name in names) and not any("vehicles/" in name for name in names):
-            reason = _t("mod_scanner.zip_in_zip")
+            found.reason = _t("mod_scanner.zip_in_zip")
     except ScanStopped:
         shutil.rmtree(tmp, ignore_errors=True)
         raise
     except Exception as e:
         print(f"[ERROR] mod_scanner: failed to read ZIP {zip_path!r}: {type(e).__name__}: {e}")
         shutil.rmtree(tmp, ignore_errors=True)
-        return [], [], None, _t("mod_scanner.extract_failed", error=str(e))
+        return Found(reason=_t("mod_scanner.extract_failed", error=str(e)))
 
-    for v in vehicles:
-        v.from_zip = True
-        v.temp_dir = tmp
-    for v in variants:
-        v.from_zip = True
-        v.temp_dir = tmp
-    print(f"[mod_scanner] _scan_zip: {zip_path!r} -> "
-          f"{len(vehicles)} vehicle(s), {len(variants)} variant(s), reason={reason!r}")
-    return vehicles, variants, tmp, reason
+    found.temp_dir = tmp
+    for item in (*found.vehicles, *found.variants):
+        item.from_zip = True
+        item.temp_dir = tmp
+    print(f"[mod_scanner] _scan_zip: {zip_path!r} -> {_summary(found)}")
+    return found
 
 
 def _folder_files(vehicles_dir: str):
@@ -295,75 +242,172 @@ def _zip_files(zip_path: str, unpacked: str, vehicles_dir: str):
     return VehicleFS([os.path.dirname(vehicles_dir)])
 
 
-def _scan_folder(
-    root: str,
-    known_carids: Optional[set],
-    progress=_nothing,
-    stopped=_nothing,
-    open_files=_folder_files,
-) -> Tuple[List[DiscoveredVehicle], List[DiscoveredVariant], Optional[str]]:
+def _scan_folder(root: str, known_carids: Optional[set], progress, stopped, open_files,
+                 garage: mod_kinds.Garage, mod_path: str) -> Found:
     vehicles_dir = _find_vehicles_dir(root)
     if not vehicles_dir:
         print(f"[mod_scanner] _scan_folder: no vehicles/ directory found under {root!r}")
-        return [], [], _t("mod_scanner.no_vehicles_dir")
-
-    print(f"[mod_scanner] _scan_folder: vehicles dir = {vehicles_dir!r}")
-
-    vehicles: List[DiscoveredVehicle] = []
-    variants: List[DiscoveredVariant] = []
-
+        return Found(reason=_t("mod_scanner.no_vehicles_dir"))
     try:
-        entries = sorted(os.listdir(vehicles_dir))
+        entries = sorted(e.name for e in os.scandir(vehicles_dir) if e.is_dir())
     except OSError as e:
         print(f"[ERROR] mod_scanner: cannot list {vehicles_dir!r}: {type(e).__name__}: {e}")
-        return [], [], _t("mod_scanner.cannot_read_dir")
+        return Found(reason=_t("mod_scanner.cannot_read_dir"))
+    print(f"[mod_scanner] _scan_folder: {vehicles_dir!r} has {entries}")
 
-    print(f"[mod_scanner] _scan_folder: {len(entries)} entries in vehicles dir: {entries}")
-
+    found = Found()
     known = {k.lower(): k for k in known_carids or ()}
     texts = _folder_files(vehicles_dir)
     opened: list = []
+    read: dict = {}
 
     def models():
         if not opened:
             opened.append(open_files(vehicles_dir))
         return opened[0]
 
+    about = _mod_info(os.path.dirname(vehicles_dir))
+    cars = [e for e in entries if e.lower() not in mod_kinds.SHARED_FOLDERS]
     try:
-        for number, carid in enumerate(entries):
+        for number, carid in enumerate(cars):
             if stopped():
                 raise ScanStopped()
-            progress(number / len(entries))
-            if carid.lower() in ("common", "simple_traffic"):
-                continue
+            progress(number / len(cars))
             car_dir = os.path.join(vehicles_dir, carid)
-            if not os.path.isdir(car_dir):
-                print(f"[mod_scanner] _scan_folder: skipping {carid!r} (not a directory: {car_dir!r})")
-                continue
-
             files = skin_finder.CarFiles(texts, carid)
-            meshes = _once(lambda: skin_finder.Meshes(models(), carid))
-            if carid.lower() in known:
-                files.carid = carid = known[carid.lower()]
-                found = _scan_for_variants(carid, car_dir)
-                have = {v.suffix.lower() for v in found}
-                found += [v for v in _scan_for_addon_variants(carid, car_dir)
-                          if v.suffix.lower() not in have]
-                found += _scan_for_slot_variants(carid, car_dir, files, meshes, taken={v.suffix for v in found})
-                print(f"[mod_scanner] _scan_folder: {carid!r} is known -> "
-                      f"{len(found)} variant(s) found")
-                variants.extend(found)
+            meshes = _once(lambda: skin_finder.Meshes(models(), carid, read))
+            listed = known.get(carid.lower())
+            if listed:
+                files.carid = carid = listed
+            car = garage.find(carid, mod_path)
+            if mod_kinds.holds_vehicle(files) and car.origin != mod_kinds.GAME:
+                _scan_own_vehicle(found, carid, car_dir, files, meshes, bool(listed))
             else:
-                v = _scan_vehicle_dir(carid, car_dir, files, meshes)
-                if v is not None:
-                    vehicles.append(v)
-                    variants.extend(_scan_for_slot_variants(
-                        carid, car_dir, files, meshes, not_these=(v.plan.slot, *v.plan.slot_types)))
+                _scan_addon(found, car, bool(listed), car_dir, files, meshes, models, about, mod_path)
+        if not (found.vehicles or found.variants or found.addons or found.known):
+            _scan_shared(found, vehicles_dir, entries, texts, about, mod_path)
     finally:
         for vfs in (texts, *opened):
             vfs.close()
+    found.addons = _together(found.addons)
+    return found
 
-    return vehicles, variants, None
+
+def _scan_own_vehicle(found: Found, carid: str, car_dir: str, files, meshes, listed: bool) -> None:
+    if listed:
+        found.known.append(carid)
+        found.variants += _scan_for_slot_variants(carid, car_dir, files, meshes, not_these=skin_finder.main_slot(files))
+        return
+    vehicle = _scan_vehicle_dir(carid, car_dir, files, meshes)
+    found.vehicles.append(vehicle)
+    found.variants += _scan_for_slot_variants(carid, car_dir, files, meshes,
+                                              not_these=(vehicle.plan.slot, *vehicle.plan.slot_types))
+
+
+def _scan_addon(found: Found, car: mod_kinds.Car, listed: bool, car_dir: str, files, meshes, models, about: dict,
+                mod_path: str) -> None:
+    carid = car.carid
+    bodies = _scan_for_variants(carid, car_dir)
+    have = {v.suffix.lower() for v in bodies}
+    bodies += [v for v in _scan_for_addon_variants(carid, car_dir) if v.suffix.lower() not in have]
+    bodies += _scan_for_slot_variants(carid, car_dir, files, meshes, taken={v.suffix for v in bodies})
+    addon = mod_kinds.Addon(files, car, models, meshes)
+    try:
+        kind = mod_kinds.BODY if bodies else addon.kind
+        if kind == mod_kinds.BODY and car.origin == mod_kinds.GAME and not listed:
+            kind = mod_kinds.PARTS
+        if not kind:
+            print(f"[mod_scanner] _scan_addon: {carid!r}: nothing that matters here")
+            return
+        covered = set()
+        if kind == mod_kinds.BODY and not bodies:
+            covered = _template_skin_bases(carid) or addon.skinned_by_car()
+            body = addon.own_body(covered)
+            if body is not None:
+                bodies = [_own_body(addon, car, car_dir, about, *body)]
+        print(f"[mod_scanner] _scan_addon: {carid!r} of {car.origin or 'nowhere'} {car.mod!r}: {kind}, "
+              f"{len(addon.parts)} part(s), {addon.skins} skin(s), {len(addon.configs)} configuration(s), "
+              f"bodywork={addon.work if kind != mod_kinds.SKINS else {}}, bodies={[v.suffix for v in bodies]}")
+        for body in bodies:
+            body.car_name = car.name
+        found.variants += bodies
+        if not bodies:
+            word = addon.word() if kind == mod_kinds.BODY else ""
+            found.addons.append(mod_kinds.DiscoveredAddon(
+                kind, [car], _addon_name(about, car_dir, car, mod_path), _picture_with(car_dir, word),
+                len(addon.configs), addon.skins, about.get("tag_line", ""), bool(covered)))
+    finally:
+        addon.close()
+
+
+def _own_body(addon: mod_kinds.Addon, car: mod_kinds.Car, car_dir: str, about: dict, plan, stems: list) -> DiscoveredVariant:
+    word = addon.word() or "addon"
+    stems = sorted(stems) or addon.configs
+    info = next((p for p in (os.path.join(car_dir, f"info_{stem}.json") for stem in stems) if os.path.isfile(p)), None)
+    return DiscoveredVariant(
+        carid=car.carid, suffix=word, display_name=_addon_name(about, car_dir, car, "") or word.title(),
+        json_path=None, jbeam_path=None, image_path=_picture_with(car_dir, word, stems), info_json_path=info,
+        kind="addon", single_layer=True, plan=plan, configs=stems,
+        new_materials=[name.rsplit(".", 2)[0] for name in plan.materials])
+
+
+def _scan_shared(found: Found, vehicles_dir: str, entries: list, texts, about: dict, mod_path: str) -> None:
+    for folder in entries:
+        if folder.lower() in mod_kinds.SHARED_FOLDERS and texts.files(f"vehicles/{folder}/"):
+            car_dir = os.path.join(vehicles_dir, folder)
+            car = mod_kinds.Car(folder, "", mod_kinds.GAME)
+            found.addons.append(mod_kinds.DiscoveredAddon(
+                mod_kinds.SHARED, [car], _addon_name(about, car_dir, car, mod_path), _picture_with(car_dir),
+                len(_config_stems(car_dir)), 0, about.get("tag_line", "")))
+            return
+
+
+def _together(addons: list) -> list:
+    rows: dict = {}
+    for addon in addons:
+        key = addon.kind if addon.kind != mod_kinds.BODY and addon.cars[0].origin else (addon.kind, addon.cars[0].carid)
+        if key not in rows:
+            rows[key] = addon
+            continue
+        rows[key].cars += addon.cars
+        rows[key].configs += addon.configs
+        rows[key].skins += addon.skins
+        rows[key].image_path = rows[key].image_path or addon.image_path
+    return list(rows.values())
+
+
+def _mod_info(root: str) -> dict:
+    folder = os.path.join(root, "mod_info")
+    try:
+        names = sorted(os.listdir(folder))
+    except OSError:
+        return {}
+    for name in names:
+        data = _read_json_lenient(os.path.join(folder, name, "info.json"))
+        if isinstance(data, dict):
+            return {k: " ".join(data[k].split()) for k in ("title", "tag_line") if isinstance(data.get(k), str)}
+    return {}
+
+
+def _addon_name(about: dict, car_dir: str, car: mod_kinds.Car, mod_path: str) -> str:
+    if about.get("title"):
+        return about["title"]
+    shown = re.sub(r"[\[\](){}]", "", _config_selector_name(car_dir, ""))
+    words = list(dict.fromkeys(shown.split()))
+    if len(words) > 1 and " ".join(words).casefold() != car.name.casefold():
+        return " ".join(words)
+    name = os.path.basename(mod_path.rstrip("/\\"))
+    return name[:-4] if name.lower().endswith(".zip") else name
+
+
+def _picture_with(car_dir: str, word: str = "", stems=()) -> Optional[str]:
+    try:
+        pictures = [f for f in sorted(os.listdir(car_dir)) if f.lower().endswith((".jpg", ".jpeg"))]
+    except OSError:
+        return None
+    best = ([f for f in pictures if os.path.splitext(f)[0] in stems]
+            or [f for f in pictures if word and word in f.lower()] or pictures)
+    return os.path.join(car_dir, best[0]) if best else None
 
 
 def _once(make):
@@ -394,19 +438,8 @@ def _find_vehicles_dir(root: str) -> Optional[str]:
     return None
 
 
-def car_ids_in(root: str) -> List[str]:
-    vehicles_dir = _find_vehicles_dir(root) if root and os.path.isdir(root) else None
-    if not vehicles_dir:
-        return []
-    with os.scandir(vehicles_dir) as found:
-        return sorted(e.name for e in found if e.is_dir())
-
-
-def _scan_vehicle_dir(carid: str, car_dir: str, files, meshes) -> Optional[DiscoveredVehicle]:
+def _scan_vehicle_dir(carid: str, car_dir: str, files, meshes) -> DiscoveredVehicle:
     plan = skin_finder.find(files, meshes)
-    if plan.problem and not files.is_vehicle:
-        print(f"[mod_scanner] _scan_vehicle_dir: {carid!r} holds no vehicle and no skins")
-        return None
     root = os.path.dirname(os.path.dirname(car_dir))
     found = DiscoveredVehicle(
         carid=carid, display_name=_read_display_name(car_dir, carid),
@@ -465,17 +498,19 @@ def _scan_for_variants(carid: str, car_dir: str) -> List[DiscoveredVariant]:
             print(f"[DEBUG] _scan_for_variants: skipping suffix {suffix!r} "
                   f"(in skip list or too short)")
             continue
-        if suffix not in jbeam_by_suffix and _skins_only_own_materials(carid, json_by_suffix[suffix]):
-            print(f"[DEBUG] _scan_for_variants: skipping suffix {suffix!r} "
-                  f"(skin materials of the car's own body, no skin jbeam)")
-            continue
         json_path, jbeam_path = json_by_suffix.get(suffix), jbeam_by_suffix.get(suffix)
+        if not json_path or not jbeam_path:
+            print(f"[DEBUG] _scan_for_variants: skipping suffix {suffix!r} (json={json_path!r} jbeam={jbeam_path!r})")
+            continue
+        if _skins_only_own_materials(carid, json_path):
+            print(f"[DEBUG] _scan_for_variants: skipping suffix {suffix!r} (skin materials of the car's own body)")
+            continue
         results.append(DiscoveredVariant(
             carid=carid, suffix=suffix,
             display_name=suffix.replace("_", " ").title(),
             json_path=json_path,
             jbeam_path=jbeam_path,
-            plan=skin_finder.find_in_files(carid, json_path, jbeam_path) if json_path and jbeam_path else None,
+            plan=skin_finder.find_in_files(carid, json_path, jbeam_path),
             image_path=_find_preview_image(car_dir),
             uv_map_paths=uv_maps,
             info_json_path=info_json_path,
@@ -650,24 +685,6 @@ def _scan_for_addon_variants(carid: str, car_dir: str) -> List[DiscoveredVariant
             plan=skin_finder.find_in_files(carid, json_path, jbeam_path) if jbeam_path else None,
         ))
     return results
-
-
-def scan_config_packs(root: str, known_carids: Optional[set]) -> dict:
-    vehicles_dir = _find_vehicles_dir(root) if root and os.path.isdir(root) else None
-    out: dict = {}
-    if not vehicles_dir:
-        return out
-    try:
-        entries = os.listdir(vehicles_dir)
-    except OSError:
-        return out
-    for carid in entries:
-        if known_carids is not None and carid not in known_carids:
-            continue
-        count = len(_config_stems(os.path.join(vehicles_dir, carid)))
-        if count:
-            out[carid] = count
-    return out
 
 
 def _list_vehicle_files(car_dir: str, suffix: str) -> List[str]:

@@ -1,7 +1,11 @@
 
 import os
 import sys
-import threading
+
+if len(sys.argv) > 1 and sys.argv[1].startswith("--start-"):
+    from utils import start_watch
+    sys.exit(start_watch.run(sys.argv[1:]))
+
 from importlib.util import find_spec
 
 if getattr(sys, "frozen", False):
@@ -12,7 +16,16 @@ else:
 from utils import session_log
 session_log.start()
 
-os.chdir(script_dir)
+from utils import start_watch
+start_watch.begin()
+
+from utils import packed
+if packed.appimage():
+    script_dir = os.path.expanduser("~")
+try:
+    os.chdir(script_dir)
+except OSError as _e:
+    print(f"[WARNING] Could not go to {script_dir}: {_e}")
 
 os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")
 
@@ -25,50 +38,33 @@ except Exception as _e:
 print(f"[DEBUG] Working directory: {os.getcwd()}")
 print(f"[DEBUG] Platform: {sys.platform}")
 print(f"[DEBUG] Frozen: {getattr(sys, 'frozen', False)}")
-
-
-def tell_splash_screen():
-    try:
-        import tempfile
-        path = os.path.join(tempfile.gettempdir(), "BeamSkinStudio_ready.signal")
-        with open(path, "w") as f:
-            f.write("ready")
-        print(f"[DEBUG] Wrote ready signal to: {path}")
-    except Exception as e:
-        print(f"[DEBUG] Could not write ready signal: {e}")
+print(f"[DEBUG] One file: {packed.one_file() or 'no'}")
 
 
 def show_error_and_exit(title: str, message: str, detail: str = None):
-    full_message = message
-    if detail:
-        full_message += f"\n\nDetails:\n{detail}"
-
-    tell_splash_screen()
+    session_log.no_window_expected()
     print(f"\n[FATAL] {title}")
     print(f"        {message}")
-    if detail:
-        print(f"        {detail}")
+    if sys.exc_info()[1] is not None:
+        session_log.note_error(sys.exc_info()[1])
 
+    if detail:
+        start_watch.give_up(title)
+        sys.exit(1)
+
+    start_watch.tell(start_watch.OVER)
+    start_watch.tell_splash_screen()
     try:
         from PySide6.QtWidgets import QApplication, QMessageBox
         _app = QApplication.instance() or QApplication(sys.argv)
         box = QMessageBox()
         box.setWindowTitle(f"BeamSkin Studio — {title}")
         box.setText(message)
-        if detail:
-            box.setDetailedText(detail)
         box.setIcon(QMessageBox.Critical)
-        report = None
-        if detail:
-            box.setInformativeText("Create a report and send it to us on Discord or GitHub, so that we can fix it.")
-            report = box.addButton("Create report", QMessageBox.AcceptRole)
-            box.addButton(QMessageBox.Close)
         box.exec()
-        if report is not None and box.clickedButton() is report:
-            from core import problem_report
-            problem_report.show_in_folder(problem_report.write(f"(from the error message at the start: {title})"))
     except Exception as e:
         print(f"[WARNING] show_error_and_exit: {type(e).__name__}: {e}")
+        start_watch.message(f"BeamSkin Studio — {title}", message)
 
     sys.exit(1)
 
@@ -101,11 +97,13 @@ if sys.platform == "win32":
         print(f"[DEBUG] Failed to set AppUserModelID: {e}")
 
 
-if __name__ == "__main__":
+def run():
+    global app, window
 
     try:
         from core.updater import finish_pending_update
         finish_pending_update(sys.argv)
+        start_watch.tell(start_watch.STEP)
     except Exception as e:
         print(f"[WARNING] finish_pending_update failed: {e}")
 
@@ -190,55 +188,10 @@ if __name__ == "__main__":
     window.raise_()
     window.activateWindow()
 
-    tell_splash_screen()
+    start_watch.tell_splash_screen()
+    start_watch.tell(start_watch.SHOWN)
+    QTimer.singleShot(start_watch.UP_AFTER_S * 1000, lambda: start_watch.tell(start_watch.UP))
     QTimer.singleShot(2500, window.look_at_last_session)
-
-    def _do_connection_check():
-        from utils.connection import check_connection
-        from gui.components.connection_dialog import show_connection_dialog
-
-        def on_success():
-            print("[DEBUG] Server connection: OK")
-            report_tab = window.tabs.get("report")
-            if report_tab and hasattr(report_tab, "_refresh_status_badge"):
-                QTimer.singleShot(0, report_tab._refresh_status_badge)
-                QTimer.singleShot(0, report_tab._update_cooldown_ui)
-
-        def on_failure():
-            print("[DEBUG] Server connection: FAILED — showing dialog")
-            QTimer.singleShot(0, lambda: show_connection_dialog(
-                window,
-                on_retry=_do_connection_check,
-                on_offline=_go_offline,
-            ))
-
-        check_connection(on_success=on_success, on_failure=on_failure)
-
-    def _do_connection_check_bg():
-        try:
-            from utils.connection import check_connection
-        except ImportError:
-            print("[DEBUG] No Online page in this version")
-            return
-
-        def on_success():
-            print("[DEBUG] Server connection (bg): OK")
-            report_tab = window.tabs.get("report")
-            if report_tab and hasattr(report_tab, "_refresh_status_badge"):
-                QTimer.singleShot(0, report_tab._refresh_status_badge)
-                QTimer.singleShot(0, report_tab._update_cooldown_ui)
-
-        def on_failure():
-            print("[DEBUG] Server connection (bg): FAILED")
-
-        check_connection(on_success=on_success, on_failure=on_failure)
-
-    def _go_offline():
-        print("[DEBUG] User chose offline mode")
-        report_tab = window.tabs.get("report")
-        if report_tab and hasattr(report_tab, "_refresh_status_badge"):
-            report_tab._refresh_status_badge()
-            report_tab._update_cooldown_ui()
 
     def show_startup_sequence():
         print("[DEBUG] show_startup_sequence called")
@@ -255,23 +208,13 @@ if __name__ == "__main__":
             return
 
         try:
-            threading.Thread(target=_do_connection_check_bg, daemon=True).start()
-
             def _after_legacy_check():
                 if not is_setup_complete():
                     print("[DEBUG] First-time setup not complete, showing setup wizard...")
                     QTimer.singleShot(200, window.show_setup_wizard)
                     return
 
-                def _show_offline_dialog():
-                    from gui.components.connection_dialog import show_connection_dialog
-                    show_connection_dialog(
-                        window,
-                        on_retry=_do_connection_check,
-                        on_offline=_go_offline,
-                    )
-
-                run_startup_sequence(window, show_offline_dialog_fn=_show_offline_dialog)
+                run_startup_sequence(window)
 
             window.show_legacy_migration_prompt(_after_legacy_check)
 
@@ -295,6 +238,7 @@ if __name__ == "__main__":
         )
     finally:
         print("[DEBUG] Application closed")
+        start_watch.tell(start_watch.OVER)
         try:
             release_global_lock()
         except Exception:
@@ -302,3 +246,12 @@ if __name__ == "__main__":
         session_log.ended()
 
     sys.exit(exit_code)
+
+
+if __name__ == "__main__":
+    try:
+        run()
+    except Exception:
+        import traceback
+        show_error_and_exit("Startup Error", "BeamSkin Studio encountered an error while starting up.", traceback.format_exc())
+

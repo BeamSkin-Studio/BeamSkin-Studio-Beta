@@ -1,4 +1,5 @@
 from __future__ import annotations
+import importlib.util
 import os
 from typing import Callable, Dict, List, Optional, Tuple
 
@@ -314,6 +315,13 @@ class NavPill(QPushButton):
             self._apply(active)
 
 
+def online_page_there() -> bool:
+    try:
+        return importlib.util.find_spec("gui.online.page") is not None
+    except ImportError:
+        return False
+
+
 class Topbar(QFrame):
     view_changed     = Signal(str)
     generate_clicked = Signal()
@@ -327,7 +335,7 @@ class Topbar(QFrame):
         self.logo_pixmap  = logo_pixmap
         self.menu_buttons: Dict[str, NavPill] = {}
         self._active_view = "generator"
-        self._online_available = True
+        self._online_available = online_page_there()
 
         self.setFixedHeight(60)
         self.setStyleSheet(f"""

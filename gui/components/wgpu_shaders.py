@@ -206,14 +206,19 @@ struct VIn {
     @location(4) uv1: vec2<f32>,
     @location(5) col: vec4<f32>,
 };
+// A pixel at the edge of a part is drawn even if its middle lies beside the part. There its textures
+// would be read next to the part's place in them, where there often is no paint: "centroid" takes a
+// point of the part instead. How the places change from pixel to pixel needs the middles (mid).
 struct VOut {
     @builtin(position) clip: vec4<f32>,
-    @location(0) n: vec3<f32>,
+    @location(0) @interpolate(perspective, centroid) n: vec3<f32>,
     @location(1) pos: vec3<f32>,
-    @location(2) uv: vec2<f32>,
-    @location(3) uv0: vec2<f32>,
-    @location(4) uv1: vec2<f32>,
-    @location(5) col: vec4<f32>,
+    @location(2) @interpolate(perspective, centroid) uv: vec2<f32>,
+    @location(3) @interpolate(perspective, centroid) uv0: vec2<f32>,
+    @location(4) @interpolate(perspective, centroid) uv1: vec2<f32>,
+    @location(5) @interpolate(perspective, centroid) col: vec4<f32>,
+    @location(6) mid01: vec4<f32>,
+    @location(7) mid: vec2<f32>,
 };
 
 @vertex
@@ -225,6 +230,8 @@ fn vs_main(v: VIn) -> VOut {
     o.uv = v.uv;
     o.uv0 = v.uv0;
     o.uv1 = v.uv1;
+    o.mid01 = vec4<f32>(v.uv0, v.uv1);
+    o.mid = v.uv;
     o.clip = fr.view_proj * vec4<f32>(v.pos, 1.0);
     return o;
 }
@@ -414,8 +421,9 @@ fn eval_skin(v: VOut, u: UvSet) -> Surf {
     let fl = u32(m.s_under.z + 0.5);
     let use_main = m.s_det.w < 0.5;
     let uvc = select(u.uv0, v.uv, use_main);
-    let gcx = dpdx(uvc);
-    let gcy = dpdy(uvc);
+    let uvm = select(v.mid01.xy, v.mid, use_main);
+    let gcx = dpdx(uvm);
+    let gcy = dpdy(uvm);
     let uv_mask = select(uvc, u.uv0, (fl & 2u) != 0u);
     let uv_surf = select(uvc, u.uv0, (fl & 4u) != 0u);
     let uv_under = select(uvc, u.uv0, (fl & 8u) != 0u);
@@ -616,10 +624,10 @@ fn uv_set(v: VOut) -> UvSet {
     // vertex colours are 8-bit sRGB values (like the game's vertex colour stream): linear for lighting
     let vc = v.col.rgb;
     u.vc = select(pow((vc + vec3<f32>(0.055)) / 1.055, vec3<f32>(2.4)), vc / 12.92, vc <= vec3<f32>(0.04045));
-    u.d0x = dpdx(v.uv0);
-    u.d0y = dpdy(v.uv0);
-    u.d1x = dpdx(v.uv1);
-    u.d1y = dpdy(v.uv1);
+    u.d0x = dpdx(v.mid01.xy);
+    u.d0y = dpdy(v.mid01.xy);
+    u.d1x = dpdx(v.mid01.zw);
+    u.d1y = dpdy(v.mid01.zw);
     return u;
 }
 

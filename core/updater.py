@@ -2,9 +2,8 @@ from __future__ import annotations
 
 import os
 import re
+import shlex
 import sys
-import shutil
-import zipfile
 import logging
 import subprocess
 import threading
@@ -26,6 +25,10 @@ except ImportError as _exc:
     def t(key, **kw):
         return kw.get('default', key)
 
+from core import github
+from core import update_safety as safety
+from utils import packed
+from utils.packed import independent_env, launch_detached
 from utils.later import later
 
 requests = later("requests")
@@ -54,70 +57,36 @@ except ImportError as _exc:
 
 
 def get_github_repo():
-    result = ("https://github.com/BeamSkin-Studio/BeamSkin-Studio-Beta"
-              if sys.platform == "win32"
-              else "https://github.com/BeamSkin-Studio/BeamSkin-Studio-Linux-Beta")
-    log.debug("get_github_repo: platform=%s -> %s", sys.platform, result)
-    return result
+    return github.page()
 
-def get_releases_api_url():
-    repo = "BeamSkin-Studio-Beta" if sys.platform == "win32" else "BeamSkin-Studio-Linux-Beta"
-    url = f"https://api.github.com/repos/BeamSkin-Studio/{repo}/releases/latest"
-    log.debug("get_releases_api_url: repo=%s -> %s", repo, url)
-    return url
 
-_latest_release_zip_url: str = ""
-_latest_release_exe_url: str = ""
+_LATEST = "https://api.github.com/repos/{}/releases/latest"
+_published: dict = {}
 
-def get_zip_url():
-    if _latest_release_zip_url:
-        log.debug("get_zip_url: returning cached %s", _latest_release_zip_url)
-        return _latest_release_zip_url
-    repo = "BeamSkin-Studio-Beta" if sys.platform == "win32" else "BeamSkin-Studio-Linux-Beta"
-    url = f"https://github.com/BeamSkin-Studio/{repo}/releases/latest/download/BeamSkin-Studio.zip"
-    log.debug("get_zip_url: no cached URL, falling back to %s", url)
-    return url
 
-def get_exe_url():
-    log.debug("get_exe_url: returning cached %r", _latest_release_exe_url)
-    return _latest_release_exe_url
+def published_file(ending: str = ""):
+    return _published.get(ending or packed.ending())
+
 
 def fetch_latest_release():
-    global _latest_release_zip_url, _latest_release_exe_url
-    log.debug("fetch_latest_release: GET %s", get_releases_api_url())
-    resp = requests.get(
-        get_releases_api_url(),
+    resp = github.ask(
+        _LATEST, requests.get,
         timeout=10,
         headers={"Accept": "application/vnd.github+json"},
     )
-    log.debug("fetch_latest_release: status_code=%s", resp.status_code)
+    log.debug("fetch_latest_release: %s -> status_code=%s", resp.url, resp.status_code)
     resp.raise_for_status()
     data = resp.json()
     log.debug("fetch_latest_release: tag_name=%r asset_count=%s",
               data.get("tag_name"), len(data.get("assets", [])))
 
-    tag = re.sub(r"^[Vv]\.?", "", data["tag_name"])
-    version = _format_version_string(tag)
-
-    zip_url = data.get("zipball_url", "")
-    exe_url = ""
-    for asset in data.get("assets", []):
-        name = asset.get("name", "")
-        if name.endswith(".zip") and not zip_url_is_asset(zip_url):
-            zip_url = asset["browser_download_url"]
-            log.debug("fetch_latest_release: matched .zip asset %r", name)
-        elif name.endswith(".exe"):
-            exe_url = asset["browser_download_url"]
-            log.debug("fetch_latest_release: matched .exe asset %r", name)
-
-    _latest_release_zip_url = zip_url
-    _latest_release_exe_url = exe_url
-    log.debug("fetch_latest_release: version=%s  zip_url=%s  exe_url=%s",
-              version, zip_url, exe_url)
-    return version, zip_url
-
-def zip_url_is_asset(url: str) -> bool:
-    return "/releases/download/" in url or "/releases/latest/download/" in url
+    version = _format_version_string(re.sub(r"^[Vv]\.?", "", data["tag_name"]))
+    _published.clear()
+    if is_newer_version(version, CURRENT_VERSION):
+        _published.update(safety.signed_files(data, github.MINE, lambda text: parse_version(text) == parse_version(version),
+                                              requests.get))
+    log.debug("fetch_latest_release: version=%s  files=%s", version, _published)
+    return version
 
 
 def get_base_path():
@@ -151,13 +120,22 @@ def get_downloads_folder():
                 return result
         except Exception as e:
             log.debug("get_downloads_folder: registry lookup failed: %s", e)
+    if sys.platform.startswith("linux"):
+        from PySide6.QtCore import QStandardPaths
+        result = QStandardPaths.writableLocation(QStandardPaths.DownloadLocation)
+        try:
+            os.makedirs(result, exist_ok=True)
+            log.debug("get_downloads_folder: %s", result)
+            return result
+        except OSError as e:
+            log.debug("get_downloads_folder: %r can't be used: %s", result, e)
     result = os.path.join(os.path.expanduser("~"), "Downloads")
     log.debug("get_downloads_folder: falling back to %s", result)
     return result
 
 
 def is_frozen_build() -> bool:
-    return bool(getattr(sys, "frozen", False))
+    return bool(packed.one_file())
 
 
 def _format_version_string(raw: str) -> str:
@@ -183,6 +161,7 @@ def _format_version_string(raw: str) -> str:
 def read_version():
     log.debug("read_version called")
     for p in [os.path.join(get_base_path(), "version.txt"),
+              os.path.join(os.path.dirname(get_base_path()), "version.txt"),
               os.path.join(os.getcwd(), "version.txt"), "version.txt"]:
         log.debug("read_version: checking %s", p)
         if not os.path.exists(p):
@@ -275,46 +254,40 @@ class _DownloadWorker(QThread):
     finished = Signal(str)
     failed   = Signal(str)
 
-    def __init__(self, url: str, dest: str):
+    def __init__(self, file: safety.Published, dest: str):
         super().__init__()
-        self._url  = url
+        self._file = file
         self._dest = dest
 
     def run(self):
-        log.debug("_DownloadWorker.run: url=%s dest=%s", self._url, self._dest)
+        log.debug("_DownloadWorker.run: %s dest=%s", self._file, self._dest)
         try:
-            r = requests.get(self._url, stream=True, timeout=30)
-            r.raise_for_status()
-            total = int(r.headers.get("content-length", 0))
-            log.debug("_DownloadWorker.run: content-length=%s", total)
-            done  = 0
-            with open(self._dest, "wb") as f:
-                for chunk in r.iter_content(chunk_size=8192):
-                    if self.isInterruptionRequested():
-                        log.debug("_DownloadWorker.run: interruption requested at done=%s", done)
-                        break
-                    f.write(chunk)
-                    done += len(chunk)
-                    self.progress.emit(done, total)
-            if self.isInterruptionRequested():
-                self._discard()
-                return
-            log.debug("_DownloadWorker.run: complete, %s bytes written to %s", done, self._dest)
-            self.finished.emit(self._dest)
+            if safety.fetch(self._file, self._dest, requests.get, self.progress.emit, self.isInterruptionRequested):
+                self.finished.emit(self._dest)
         except Exception as e:
-            log.debug("_DownloadWorker.run: failed: %s", e)
-            self._discard()
+            log.warning("_DownloadWorker.run: failed: %s", e)
             self.failed.emit(_describe(e))
 
-    def _discard(self):
-        try:
-            if os.path.exists(self._dest):
-                os.remove(self._dest)
-        except OSError as e:
-            log.debug("_DownloadWorker: could not remove partial %s: %s", self._dest, e)
+
+_PROBLEMS = {
+    "unsigned": ("update.err_unsigned", "There is a newer version on GitHub, but it isn\u2019t signed by the maker of BeamSkin Studio, so it isn\u2019t "
+                                        "used. Don\u2019t install it by hand either."),
+    "address": ("update.err_address", "The update would have come from an address that isn\u2019t GitHub. Nothing was installed."),
+    "changed": ("update.err_changed", "The download isn\u2019t the file that was signed, so it isn\u2019t used. Nothing was installed. Try again later."),
+    "short":   ("update.err_download_broken", "The download didn\u2019t finish properly. Download it again."),
+    "damaged": ("update.err_damaged", "The update is damaged or incomplete. Nothing was changed."),
+    "older":   ("update.err_older", "The file holds an older version than the one you have. Nothing was changed."),
+    "locked":  ("update.err_undone", "Some files couldn\u2019t be replaced, so everything was put back as it was. Close other programs that "
+                                     "use the BeamSkin Studio folder and try again."),
+    "disk":    ("update.err_undone", "Some files couldn\u2019t be replaced, so everything was put back as it was. Close other programs that "
+                                     "use the BeamSkin Studio folder and try again."),
+}
 
 
 def _describe(exc) -> str:
+    if isinstance(exc, safety.UpdateProblem):
+        key, text = _PROBLEMS[exc.code]
+        return t(key, default=text)
     try:
         from core.user_errors import describe
         return describe(exc)
@@ -333,37 +306,18 @@ def _old_exe_path(current_exe: str) -> str:
     return current_exe + ".old"
 
 
-def independent_env() -> dict:
-    env = os.environ.copy()
-    for key in list(env):
-        if key.startswith("_PYI_") or key in ("_MEIPASS2", "PYTHONHOME", "PYTHONPATH"):
-            env.pop(key, None)
-    meipass = getattr(sys, "_MEIPASS", "")
-    if meipass:
-        for key in list(env):
-            value = env[key]
-            if meipass.lower() in value.lower():
-                kept = [p for p in value.split(os.pathsep) if meipass.lower() not in p.lower()]
-                if kept:
-                    env[key] = os.pathsep.join(kept)
-                else:
-                    env.pop(key, None)
-    env["PYINSTALLER_RESET_ENVIRONMENT"] = "1"
-    return env
-
-
-def launch_detached(args: list) -> None:
-    kwargs = {"env": independent_env(), "close_fds": True}
-    if sys.platform == "win32":
-        kwargs["creationflags"] = subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP
-    else:
-        kwargs["start_new_session"] = True
-    subprocess.Popen(args, **kwargs)
+_staged: dict = {}
 
 
 def install_staged_exe(current_exe: str) -> bool:
     staged, old = _staged_exe_path(current_exe), _old_exe_path(current_exe)
     if not os.path.isfile(staged):
+        return False
+    if staged not in _staged or not safety.is_published(staged, _staged[staged]):
+        try:
+            os.remove(staged)
+        except OSError as e:
+            log.warning("install_staged_exe: %s could not be removed: %s", staged, e)
         return False
     try:
         if os.path.exists(old):
@@ -429,12 +383,13 @@ def _swap_script(current_exe: str, pid: int) -> str:
             f.write(script)
     else:
         path = os.path.join(app_dir, "_update_swap.sh")
+        new, program = shlex.quote(staged), shlex.quote(current_exe)
         script = (
             "#!/bin/sh\n"
             f"while kill -0 {pid} 2>/dev/null; do sleep 1; done\n"
-            f'mv -f "{staged}" "{current_exe}"\n'
-            f'chmod +x "{current_exe}"\n'
-            f'"{current_exe}" &\n'
+            f"mv -f {new} {program}\n"
+            f"chmod +x {program}\n"
+            f"{program} &\n"
             'rm -- "$0"\n'
         )
         with open(path, "w", encoding="utf-8") as f:
@@ -444,13 +399,14 @@ def _swap_script(current_exe: str, pid: int) -> str:
 
 
 def restart_into_staged_exe() -> bool:
-    current_exe = sys.executable
+    current_exe = packed.one_file()
     pid = os.getpid()
     try:
         if install_staged_exe(current_exe):
             launch_detached([current_exe, AFTER_UPDATE_ARG, str(pid)])
             return True
-        if not os.path.isfile(_staged_exe_path(current_exe)):
+        staged = _staged_exe_path(current_exe)
+        if not os.path.isfile(staged) or not safety.is_published(staged, _staged[staged]):
             return False
         script = _swap_script(current_exe, pid)
         if sys.platform == "win32":
@@ -504,8 +460,8 @@ def finish_pending_update(argv: list) -> bool:
         after = True
         if pid_text.isdigit():
             _wait_for_pid(int(pid_text), timeout=30)
-    if getattr(sys, "frozen", False):
-        old = _old_exe_path(sys.executable)
+    if packed.one_file():
+        old = _old_exe_path(packed.one_file())
         if os.path.exists(old):
             def _cleanup():
                 for _ in range(60):
@@ -516,6 +472,8 @@ def finish_pending_update(argv: list) -> bool:
                     except OSError:
                         time.sleep(0.5)
             threading.Thread(target=_cleanup, daemon=True).start()
+    else:
+        safety.clean_up(get_app_dir())
     return after
 
 
@@ -523,57 +481,63 @@ class _ExeSwapWorker(QThread):
     stage    = Signal(str)
     finished = Signal(str)
     failed   = Signal(str)
+    refused  = Signal(str)
 
-    def __init__(self, new_exe_path: str):
+    def __init__(self, new_exe_path: str, file: safety.Published):
         super().__init__()
-        self._new_exe_path = new_exe_path
+        self._new_exe_path, self._file = new_exe_path, file
 
     def run(self):
         try:
-            current_exe = sys.executable
+            current_exe = packed.one_file()
             log.debug("_ExeSwapWorker.run: current_exe=%s new_exe=%s", current_exe, self._new_exe_path)
             self.stage.emit("prepare")
             if not os.path.exists(self._new_exe_path):
                 self.failed.emit(t("update.err_download_missing",
                                    default="The downloaded update is gone. Download it again."))
                 return
-            try:
-                new_size = os.path.getsize(self._new_exe_path)
-                with open(self._new_exe_path, "rb") as f:
-                    header = f.read(2)
-            except OSError as e:
-                self.failed.emit(_describe(e))
-                return
-            if new_size < 1_000_000 or (sys.platform == "win32" and header != b"MZ"):
-                log.debug("_ExeSwapWorker.run: download looks broken (size=%s header=%r)", new_size, header)
-                self.failed.emit(t("update.err_download_broken",
-                                   default="The download didn\u2019t finish properly. Download it again."))
-                return
+            with open(self._new_exe_path, "rb") as f:
+                if not f.read(4).startswith(b"MZ" if sys.platform == "win32" else b"\x7fELF"):
+                    raise safety.UpdateProblem("damaged", "not a program")
 
             self.stage.emit("copy")
             staged = _staged_exe_path(current_exe)
             try:
-                shutil.copy2(self._new_exe_path, staged)
+                safety.copy_checked(self._new_exe_path, staged, self._file)
             except PermissionError:
-                self.failed.emit(t("update.err_folder_locked", folder=os.path.dirname(current_exe),
-                                   default="BeamSkin Studio isn\u2019t allowed to change its own folder "
-                                           "({folder}). Install the update manually, or move BeamSkin "
-                                           "Studio to a folder you own."))
+                self.failed.emit(_folder_locked(os.path.dirname(current_exe)))
                 return
-            try:
-                os.remove(self._new_exe_path)
-            except OSError as e:
-                log.debug("_ExeSwapWorker.run: could not remove %s: %s", self._new_exe_path, e)
+            _staged[staged] = self._file
+            _remove_download(self._new_exe_path)
             self.finished.emit(staged)
+        except safety.UpdateProblem as e:
+            log.warning("_ExeSwapWorker.run: %s", e)
+            _remove_download(self._new_exe_path)
+            self.refused.emit(_describe(e))
         except Exception as e:
             log.debug("_ExeSwapWorker.run: failed: %s", e)
             self.failed.emit(_describe(e))
+
+
+def _folder_locked(folder: str) -> str:
+    return t("update.err_folder_locked", folder=folder,
+             default="BeamSkin Studio isn\u2019t allowed to change its own folder "
+                     "({folder}). Install the update manually, or move BeamSkin "
+                     "Studio to a folder you own.")
+
+
+def _remove_download(path: str) -> None:
+    try:
+        os.remove(path)
+    except OSError as e:
+        log.debug("could not remove the download %s: %s", path, e)
 
 
 class _ExtractWorker(QThread):
     stage    = Signal(str)
     finished = Signal(int)
     failed   = Signal(str)
+    refused  = Signal(str)
 
     PRESERVE: set = {
         os.path.join("data",     "app_settings.json"),
@@ -590,10 +554,9 @@ class _ExtractWorker(QThread):
         os.path.join("gui", "images", "vehicles"),
     })
 
-    def __init__(self, zip_path: str, new_version: str):
+    def __init__(self, zip_path: str, file: safety.Published):
         super().__init__()
-        self._zip     = zip_path
-        self._version = new_version
+        self._zip, self._file = zip_path, file
 
 
     @staticmethod
@@ -632,170 +595,42 @@ class _ExtractWorker(QThread):
 
 
     def run(self):
-        log.debug("_ExtractWorker.run: zip=%s version=%s", self._zip, self._version)
+        log.debug("_ExtractWorker.run: zip=%s", self._zip)
         try:
-            app_dir   = get_app_dir()
-            dl_folder = os.path.dirname(self._zip)
-            temp_dir  = os.path.join(dl_folder, f"BeamSkin-Studio-temp-{self._version}")
-            log.debug("_ExtractWorker.run: app_dir=%s temp_dir=%s", app_dir, temp_dir)
-
+            app_dir = get_app_dir()
+            self.stage.emit("prepare")
+            if not os.path.exists(self._zip):
+                self.failed.emit(t("update.err_download_missing",
+                                   default="The downloaded update is gone. Download it again."))
+                return
             self.stage.emit("extract")
-            with zipfile.ZipFile(self._zip, "r") as z:
-                z.extractall(temp_dir)
-            log.debug("_ExtractWorker.run: extracted %s -> %s", self._zip, temp_dir)
+            archive = safety.Archive(safety.read_checked(self._zip, self._file))
+            inside  = _format_version_string(archive.version())
+            if parse_version(inside) < parse_version(CURRENT_VERSION):
+                raise safety.UpdateProblem("older", inside)
 
-            contents = os.listdir(temp_dir)
-            source   = (os.path.join(temp_dir, contents[0])
-                        if len(contents) == 1 and
-                           os.path.isdir(os.path.join(temp_dir, contents[0]))
-                        else temp_dir)
-            log.debug("_ExtractWorker.run: temp_dir contents=%s, source=%s", contents, source)
+            own  = {os.path.normcase(rel) for rel in self.PRESERVE}
+            live = {os.path.normcase(path) for path in self._live_preserve_paths()}
 
-            incoming: set = set()
-            for root, _, files in os.walk(source):
-                for fname in files:
-                    rel = os.path.relpath(os.path.join(root, fname), source)
-                    incoming.add(rel.replace("/", os.sep).replace("\\", os.sep))
-            log.debug("_ExtractWorker.run: incoming file count=%s", len(incoming))
-
-            backups: dict = {}
-            for rel in self.PRESERVE:
-                full = os.path.join(app_dir, rel)
-                if os.path.exists(full):
-                    try:
-                        with open(full, "r", encoding="utf-8") as f:
-                            backups[rel] = f.read()
-                        log.debug("_ExtractWorker.run: backed up Tier-1 file %s", rel)
-                    except Exception as e:
-                        log.debug("_ExtractWorker.run: could not back up Tier-1 file %s: %s", rel, e)
-
-            live_backups: dict = {}
-            for full in self._live_preserve_paths():
-                if os.path.exists(full):
-                    try:
-                        with open(full, "r", encoding="utf-8") as f:
-                            live_backups[full] = f.read()
-                        log.debug("_ExtractWorker.run: backed up live data file %s", full)
-                    except Exception as e:
-                        log.warning("Could not back up live data file %s: %s", full, e)
-
-            log.debug("_ExtractWorker.run: backups=%s live_backups=%s",
-                       len(backups), len(live_backups))
-
-            self.stage.emit("copy")
-            updated = 0
-            skipped_preserved = 0
-            skipped_protected = 0
-            copy_errors = 0
-            preserve_norm = {p.replace("/", os.sep).replace("\\", os.sep)
-                             for p in self.PRESERVE}
-            for root, _, files in os.walk(source):
-                if self.isInterruptionRequested():
-                    log.debug("_ExtractWorker.run: interruption requested during copy step")
-                    return
-                rel_dir    = os.path.relpath(root, source)
-                target_dir = app_dir if rel_dir == "." else os.path.join(app_dir, rel_dir)
-                os.makedirs(target_dir, exist_ok=True)
-                for fname in files:
-                    rel_file = fname if rel_dir == "." else os.path.join(rel_dir, fname)
-                    rel_norm = rel_file.replace("/", os.sep).replace("\\", os.sep)
-                    if rel_norm in preserve_norm:
-                        skipped_preserved += 1
-                        continue
-                    if self._is_overwrite_protected(rel_norm):
-                        skipped_protected += 1
-                        continue
-                    try:
-                        shutil.copy2(os.path.join(root, fname),
-                                     os.path.join(target_dir, fname))
-                        if sys.platform != "win32" and fname.endswith(".sh"):
-                            os.chmod(os.path.join(target_dir, fname), 0o755)
-                        updated += 1
-                    except Exception as e:
-                        copy_errors += 1
-                        log.debug("_ExtractWorker.run: could not copy %s: %s", rel_norm, e)
-            log.debug("_ExtractWorker.run: copy step done — updated=%s skipped_preserved=%s "
-                       "skipped_protected=%s copy_errors=%s",
-                       updated, skipped_preserved, skipped_protected, copy_errors)
-
-            self.stage.emit("clean")
-            live_preserve_abs = {os.path.abspath(p) for p in live_backups.keys()}
-            live_preserve_abs |= {os.path.abspath(p) for p in self._live_preserve_paths()}
-            removed_count = 0
-            for root, dirs, files in os.walk(app_dir, topdown=False):
-                if self.isInterruptionRequested():
-                    log.debug("_ExtractWorker.run: interruption requested during delete step")
-                    return
-                for fname in files:
-                    full     = os.path.join(root, fname)
-                    rel_norm = os.path.relpath(full, app_dir)
-                    if rel_norm in incoming:
-                        continue
-                    if rel_norm in preserve_norm:
-                        continue
-                    if os.path.abspath(full) in live_preserve_abs:
-                        continue
-                    if self._is_deletion_protected(rel_norm):
-                        continue
-                    try:
-                        os.remove(full)
-                        removed_count += 1
-                        log.debug("Removed obsolete file: %s", rel_norm)
-                    except Exception as e:
-                        log.warning("Could not remove %s: %s", rel_norm, e)
-                for dname in dirs:
-                    dpath    = os.path.join(root, dname)
-                    rel_norm = os.path.relpath(dpath, app_dir)
-                    if self._is_deletion_protected(os.path.join(rel_norm, ".keep")):
-                        continue
-                    try:
-                        if not os.listdir(dpath):
-                            os.rmdir(dpath)
-                            log.debug("_ExtractWorker.run: removed empty dir %s", rel_norm)
-                    except Exception as e:
-                        log.debug("_ExtractWorker.run: could not rmdir %s: %s", rel_norm, e)
-
-            log.debug("_ExtractWorker.run: delete step done — removed_count=%s", removed_count)
-
-            restored_tier1 = 0
-            for rel, content in backups.items():
-                full = os.path.join(app_dir, rel)
-                os.makedirs(os.path.dirname(full), exist_ok=True)
-                try:
-                    with open(full, "w", encoding="utf-8") as f:
-                        f.write(content)
-                    restored_tier1 += 1
-                except Exception as e:
-                    log.debug("_ExtractWorker.run: could not restore Tier-1 file %s: %s", rel, e)
-            log.debug("_ExtractWorker.run: restored_tier1=%s", restored_tier1)
-
-            for full, content in live_backups.items():
-                if not os.path.exists(full):
-                    os.makedirs(os.path.dirname(full), exist_ok=True)
-                    try:
-                        with open(full, "w", encoding="utf-8") as f:
-                            f.write(content)
-                        log.debug("Restored live data file: %s", full)
-                    except Exception as e:
-                        log.warning("Could not restore live data file %s: %s", full, e)
-
-            try:
-                shutil.rmtree(temp_dir)
-                log.debug("_ExtractWorker.run: removed temp_dir %s", temp_dir)
-            except Exception as e:
-                log.debug("_ExtractWorker.run: could not remove temp_dir %s: %s", temp_dir, e)
-            try:
-                os.remove(self._zip)
-                log.debug("_ExtractWorker.run: removed downloaded zip %s", self._zip)
-            except Exception as e:
-                log.debug("_ExtractWorker.run: could not remove zip %s: %s", self._zip, e)
-
+            def is_users(rel: str) -> bool:
+                return (os.path.normcase(rel) in own or self._is_overwrite_protected(rel)
+                        or os.path.normcase(os.path.abspath(os.path.join(app_dir, rel))) in live)
+            updated = safety.install(archive, app_dir, is_users,
+                                     lambda rel: is_users(rel) or self._is_deletion_protected(rel), self.stage.emit)
+            _remove_download(self._zip)
             log.debug("_ExtractWorker.run: complete, emitting finished(updated=%s)", updated)
             self.finished.emit(updated)
-
+        except safety.UpdateProblem as e:
+            log.warning("_ExtractWorker.run: %s", e)
+            if e.code == "locked" and not os.access(app_dir, os.W_OK):
+                self.failed.emit(_folder_locked(app_dir))
+            elif e.code in ("locked", "disk"):
+                self.failed.emit(_describe(e))
+            else:
+                _remove_download(self._zip)
+                self.refused.emit(_describe(e))
         except Exception as e:
-            import traceback; traceback.print_exc()
-            log.debug("Extract worker error: %s", e)
+            log.exception("_ExtractWorker.run: failed")
             self.failed.emit(_describe(e))
 
 
@@ -844,7 +679,7 @@ class _Panel(QFrame):
         self.lay = QVBoxLayout(self)
         self.lay.setContentsMargins(8, 8, 8, 8)
         self.lay.setSpacing(6)
-        self.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Maximum)
+        self.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Preferred)
 
 
 class _SectionHeader(QFrame):
@@ -1221,7 +1056,7 @@ class _UpdateDialog(QDialog):
         lay = QVBoxLayout(f)
         lay.setContentsMargins(0, 0, 0, 0)
         lay.setSpacing(8)
-        f.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Maximum)
+        f.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Preferred)
         self._page_layouts = getattr(self, "_page_layouts", [])
         self._page_layouts.append(lay)
         return f, lay
@@ -1286,7 +1121,7 @@ class _UpdateDialog(QDialog):
         lbl = QLabel(text)
         lbl.setFont(font(size, "bold" if bold else "normal"))
         lbl.setWordWrap(wrap)
-        lbl.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Maximum)
+        lbl.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Preferred)
         if align is not None:
             lbl.setAlignment(align)
         lbl.setStyleSheet(
@@ -1552,7 +1387,7 @@ class _UpdateDialog(QDialog):
         pb = QVBoxLayout(path_box)
         pb.setContentsMargins(10, 8, 10, 8)
         pb.addWidget(self._dl_path_lbl)
-        path_box.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Maximum)
+        path_box.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Preferred)
         p.lay.addWidget(path_box)
         lay.addWidget(p)
 
@@ -1677,7 +1512,7 @@ class _UpdateDialog(QDialog):
         bl.setContentsMargins(10, 8, 10, 8)
         self._dl_error_lbl = self._lbl("", 10, wrap=True)
         bl.addWidget(self._dl_error_lbl)
-        box.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Maximum)
+        box.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Preferred)
         p.lay.addWidget(box)
         lay.addWidget(p)
 
@@ -1723,7 +1558,7 @@ class _UpdateDialog(QDialog):
         bl = QVBoxLayout(box)
         bl.setContentsMargins(12, 10, 12, 10)
         bl.addWidget(self._complete_lbl)
-        box.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Maximum)
+        box.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Preferred)
         p.lay.addWidget(box)
         lay.addWidget(p)
 
@@ -1755,24 +1590,22 @@ class _UpdateDialog(QDialog):
         self.reject()
 
     def _start_download(self):
-        if is_frozen_build():
-            exe_url = get_exe_url()
-            if not exe_url:
-                log.debug("_start_download: frozen build but no .exe asset on release")
-                self._on_dl_failed(t(
-                    "update.err_no_exe",
-                    default="This release has no .exe to download. Download it from GitHub instead."))
-                return
-            filename       = f"BeamSkin-Studio-{self._new_version}.exe"
-            self._zip_path = os.path.join(get_downloads_folder(), filename)
-            download_url   = exe_url
-        else:
-            filename       = f"BeamSkin-Studio-{self._new_version}.zip"
-            self._zip_path = os.path.join(get_downloads_folder(), filename)
-            download_url   = get_zip_url()
+        ending = packed.ending()
+        self._file = published_file(ending)
+        if self._file is None:
+            log.debug("_start_download: the release has no %s", ending)
+            self._on_dl_failed(t(
+                "update.err_no_exe",
+                default="This release has no .exe to download. Download it from GitHub instead.")
+                if ending == ".exe" else t(
+                "update.err_no_file",
+                default="This release has no file to update from. Download it from GitHub instead."))
+            return
+        filename       = f"BeamSkin-Studio-{self._new_version}{ending}"
+        self._zip_path = os.path.join(get_downloads_folder(), filename)
 
-        log.debug("_start_download: filename=%s dest=%s url=%s",
-                  filename, self._zip_path, download_url)
+        log.debug("_start_download: filename=%s dest=%s file=%s",
+                  filename, self._zip_path, self._file)
 
         self._dl_file_lbl.setText(filename)
         self._dl_bar.setValue(0)
@@ -1782,7 +1615,7 @@ class _UpdateDialog(QDialog):
         self._stack.setCurrentIndex(_PAGE_DOWNLOADING)
         self._refit()
 
-        self._dl_worker = _DownloadWorker(download_url, self._zip_path)
+        self._dl_worker = _DownloadWorker(self._file, self._zip_path)
         self._dl_worker.progress.connect(self._on_dl_progress)
         self._dl_worker.finished.connect(self._on_dl_finished)
         self._dl_worker.failed.connect(self._on_dl_failed)
@@ -1799,7 +1632,9 @@ class _UpdateDialog(QDialog):
     def _on_dl_finished(self, filepath: str):
         log.debug("_on_dl_finished: filepath=%s", filepath)
         self._zip_path = filepath
-        self._dl_path_lbl.setText(t("update.saved_to", path=filepath, default="Saved to:\n{path}"))
+        self._dl_path_lbl.setText(
+            t("update.saved_to", path=filepath, default="Saved to:\n{path}") + "\n\n" +
+            t("update.checked", default="Checked: this file is signed by the maker of BeamSkin Studio."))
         if is_frozen_build():
             self._start_extract()
             return
@@ -1821,10 +1656,11 @@ class _UpdateDialog(QDialog):
             self._set_busy(True)
             self._on_stage("prepare")
             self._refit()
-            self._swap_worker = _ExeSwapWorker(self._zip_path)
+            self._swap_worker = _ExeSwapWorker(self._zip_path, self._file)
             self._swap_worker.stage.connect(self._on_stage)
             self._swap_worker.finished.connect(self._on_swap_finished)
             self._swap_worker.failed.connect(self._on_ex_failed)
+            self._swap_worker.refused.connect(self._on_refused)
             self._swap_worker.start()
             return
 
@@ -1833,10 +1669,11 @@ class _UpdateDialog(QDialog):
         self._set_busy(True)
         self._on_stage("prepare")
         self._refit()
-        self._ex_worker = _ExtractWorker(self._zip_path, self._new_version)
+        self._ex_worker = _ExtractWorker(self._zip_path, self._file)
         self._ex_worker.stage.connect(self._on_stage)
         self._ex_worker.finished.connect(self._on_ex_finished)
         self._ex_worker.failed.connect(self._on_ex_failed)
+        self._ex_worker.refused.connect(self._on_refused)
         self._ex_worker.start()
 
     def _on_swap_finished(self, staged_exe: str):
@@ -1844,7 +1681,7 @@ class _UpdateDialog(QDialog):
         self._staged_exe = staged_exe
         app = QApplication.instance()
         if app is not None:
-            app.aboutToQuit.connect(lambda: install_staged_exe(sys.executable))
+            app.aboutToQuit.connect(lambda: install_staged_exe(packed.one_file()))
         self._on_stage("restart")
         QTimer.singleShot(600, self._auto_restart)
 
@@ -1885,6 +1722,11 @@ class _UpdateDialog(QDialog):
                     "your Downloads folder if you want to install it by hand."))
         self._stack.setCurrentIndex(_PAGE_DOWNLOADED)
         self._refit()
+
+    def _on_refused(self, error: str):
+        self._set_busy(False)
+        self._finish_stages(False)
+        self._on_dl_failed(error)
 
     def _open_downloads(self):
         folder = os.path.dirname(self._zip_path) if self._zip_path else get_downloads_folder()
@@ -1951,8 +1793,8 @@ class _UpdateDialog(QDialog):
 
         if is_frozen_build():
             log.debug("_restart_app: frozen build, no swap staged, relaunching %s",
-                      sys.executable)
-            launch_detached([sys.executable, AFTER_UPDATE_ARG, str(os.getpid())])
+                      packed.one_file())
+            launch_detached([packed.one_file(), AFTER_UPDATE_ARG, str(os.getpid())])
         elif sys.platform == "win32" and os.path.exists(batch_launcher):
             log.debug("_restart_app: using batch_launcher %s", batch_launcher)
             subprocess.Popen([batch_launcher], cwd=app_dir, shell=True)
@@ -2042,10 +1884,10 @@ def _check_for_updates_impl(on_done=None, ignore_skip: bool = False):
     signaller.check_failed.connect(_on_failed,      Qt.QueuedConnection)
 
     def _worker():
-        log.debug("Fetching latest release from: %s", get_releases_api_url())
+        log.debug("Fetching latest release of %s", github.MINE)
         try:
-            latest, _zip_url = fetch_latest_release()
-            log.debug("Remote: %s  zip: %s", latest, _zip_url)
+            latest = fetch_latest_release()
+            log.debug("Remote: %s", latest)
             if is_newer_version(latest, CURRENT_VERSION):
                 global newest_release
                 newest_release = latest
@@ -2055,8 +1897,10 @@ def _check_for_updates_impl(on_done=None, ignore_skip: bool = False):
                 return
 
         except Exception as e:
-            log.debug("Update check failed: %s", e)
-            signaller.check_failed.emit(_describe(e))
+            unsigned = isinstance(e, safety.UpdateProblem)
+            log.log(logging.WARNING if unsigned else logging.DEBUG, "Update check failed: %s", e)
+            signaller.check_failed.emit(_describe(e) if unsigned else t(
+                "update.check_failed", reason=_describe(e), default="Couldn\u2019t check for updates. {reason}"))
             return
 
         log.debug("========== UPDATE CHECK COMPLETE ==========")
@@ -2069,11 +1913,7 @@ def _show_check_failed_toast(reason: str) -> None:
     try:
         for top in QApplication.topLevelWidgets():
             if hasattr(top, "show_notification"):
-                top.show_notification(
-                    t("update.check_failed", reason=reason,
-                      default="Couldn\u2019t check for updates. {reason}"),
-                    type="error",
-                )
+                top.show_notification(reason, type="error")
                 return
     except Exception as e:
         log.debug("_show_check_failed_toast: %s", e)

@@ -2,7 +2,9 @@ from __future__ import annotations
 
 import glob
 import os
+import re
 import shutil
+import subprocess
 
 PAINTNET, PHOTOSHOP, GIMP = "paintnet", "photoshop", "gimp"
 NAMES = {PAINTNET: "Paint.NET", PHOTOSHOP: "Photoshop", GIMP: "GIMP"}
@@ -49,39 +51,71 @@ def paintnet_folder() -> str:
     return ""
 
 
-def paintnet_effects() -> list:
+def paintnet_plugins() -> list:
     folder = paintnet_folder()
     documents = _registry("HKEY_CURRENT_USER", r"Software\Microsoft\Windows\CurrentVersion\Explorer\User Shell Folders", "Personal")
     documents = os.path.expandvars(documents) if documents else os.path.join(os.path.expanduser("~"), "Documents")
-    places = [os.path.join(folder, "Effects")] if folder else []
-    places.append(os.path.join(documents, "paint.net App Files", "Effects"))
+    places = [os.path.join(base, kind) for base in (folder, os.path.join(documents, "paint.net App Files")) if base for kind in ("Effects", "FileTypes", "Shapes")]
     return [p for p in places if _WINDOWS and os.path.isdir(p)]
 
 
-def gimp_console() -> str:
+def gimp_console(version: int = 3) -> str:
     if not _WINDOWS:
-        for name in ("gimp-console-3.2", "gimp-console-3.0", "gimp-console-3", "gimp-console"):
+        for name in ("gimp-console-3.2", "gimp-console-3.0", "gimp-console-3", "gimp-console") if version == 3 else ("gimp-console-2.10", "gimp-console"):
             path = shutil.which(name)
-            if path:
+            if path and (name != "gimp-console" or _gimp_version((path,)) == version):
                 return path
         return ""
-    places = []
+    places = os.environ.get("BEAMSKIN_GIMP", "").split(os.pathsep)
     for root in ("HKEY_CURRENT_USER", "HKEY_LOCAL_MACHINE"):
-        places.append(_registry(root, r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\GIMP-3_is1", "InstallLocation"))
+        places.append(_registry(root, rf"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\GIMP-{version}_is1", "InstallLocation"))
     for name in ("LOCALAPPDATA", "ProgramFiles"):
         if os.environ.get(name):
-            places += [os.path.join(os.environ[name], "Programs", "GIMP 3"), os.path.join(os.environ[name], "GIMP 3")]
+            places += [os.path.join(os.environ[name], "Programs", f"GIMP {version}"), os.path.join(os.environ[name], f"GIMP {version}")]
     for place in places:
         if place:
-            for path in (place, *glob.glob(os.path.join(glob.escape(place), "bin", "gimp-console-3*.exe"))):
-                if path.lower().endswith(".exe") and os.path.isfile(path):
-                    return os.path.normpath(path)
+            for path in sorted(glob.glob(os.path.join(glob.escape(place), "bin", f"gimp-console-{version}*.exe")), key=len, reverse=True):
+                return os.path.normpath(path)
     return ""
 
 
-def gimp_folders() -> list:
+_versions: dict = {}
+
+
+def _gimp_version(command: tuple) -> int:
+    if command not in _versions:
+        try:
+            told = subprocess.run([*command, "--version"], stdin=subprocess.DEVNULL, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=30).stdout
+        except (OSError, subprocess.TimeoutExpired):
+            told = ""
+        found = re.search(r"version (\d+)\.", told)
+        _versions[command] = int(found[1]) if found else 0
+    return _versions[command]
+
+
+def gimp_command(version: int) -> list:
+    console = gimp_console(version)
+    if console or _WINDOWS:
+        return [console] if console else []
+    if shutil.which("flatpak"):
+        command = ("flatpak", "run", "--command=gimp-console", "org.gimp.GIMP")
+        if _gimp_version(command) == version:
+            return list(command)
+    for folder in ("~/Applications", "~/.local/bin", "~/bin", "~/Downloads", "~/Desktop", "/opt"):
+        for path in sorted(glob.glob(os.path.join(os.path.expanduser(folder), f"GIMP-{version}.*.AppImage")), reverse=True):
+            if os.access(path, os.X_OK):
+                return [path, "gimp-console"]
+    return []
+
+
+def gimp_folders(version: str = "3.*") -> list:
     base = os.path.join(os.environ.get("APPDATA", ""), "GIMP") if _WINDOWS else os.path.expanduser("~/.config/GIMP")
-    return [p for p in sorted(glob.glob(os.path.join(glob.escape(base), "3.*")), reverse=True) if os.path.isdir(p)][:1]
+    return [p for p in sorted(glob.glob(os.path.join(glob.escape(base), version)), reverse=True) if os.path.isdir(p)][:1]
+
+
+def gimp_plugins() -> list:
+    places = [os.path.join(place, sub) for place in gimp_folders() or gimp_folders("2.10") for sub in ("plug-ins", "scripts")]
+    return [place for place in places if os.path.isdir(place) and os.listdir(place)]
 
 
 def gimp_data() -> list:

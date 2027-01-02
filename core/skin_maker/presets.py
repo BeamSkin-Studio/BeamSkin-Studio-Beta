@@ -20,7 +20,7 @@ CURVES, LEVELS, TABLES, SHAPES = "curves", "levels", "tables", "shapes"
 KINDS = (BRUSHES, PATTERNS, GRADIENTS, SWATCHES, STYLES, CURVES, LEVELS, TABLES, SHAPES)
 ENDINGS = {".abr": BRUSHES, ".gbr": BRUSHES, ".gih": BRUSHES, ".vbr": BRUSHES, ".pat": PATTERNS, ".grd": GRADIENTS, ".ggr": GRADIENTS,
            ".aco": SWATCHES, ".ase": SWATCHES, ".act": SWATCHES, ".gpl": SWATCHES, ".txt": SWATCHES, ".asl": STYLES, ".acv": CURVES,
-           ".alv": LEVELS, ".cube": TABLES, ".csh": SHAPES}
+           ".alv": LEVELS, ".cube": TABLES, ".csh": SHAPES, ".xaml": SHAPES}
 _SIDE = 4096
 
 
@@ -44,7 +44,7 @@ def read(path: str) -> Found:
     found = Found(ENDINGS[ext], stem)
     try:
         {".abr": _abr, ".gbr": _gbr, ".gih": _gih, ".vbr": _vbr, ".pat": _pat, ".grd": _grd, ".ggr": _ggr, ".aco": _aco, ".ase": _ase, ".act": _act,
-         ".gpl": _gpl, ".txt": _txt, ".asl": _asl, ".acv": _acv, ".alv": _alv, ".cube": _cube, ".csh": _csh}[ext](data, found)
+         ".gpl": _gpl, ".txt": _txt, ".asl": _asl, ".acv": _acv, ".alv": _alv, ".cube": _cube, ".csh": _csh, ".xaml": _xaml}[ext](data, found)
     except (struct.error, IndexError, KeyError, TypeError, UnicodeError, OverflowError, ZeroDivisionError) as e:
         if not found.items:
             raise Damaged(f"{type(e).__name__}: {e}") from None
@@ -549,7 +549,6 @@ def _cube(data: bytes, found: Found) -> None:
 
 
 def _csh(data: bytes, found: Found) -> None:
-    from PySide6.QtGui import QTransform
     r = _Reader(data)
     if bytes(r.take(4)) != b"cush":
         raise Damaged("no shapes")
@@ -564,12 +563,24 @@ def _csh(data: bytes, found: Found) -> None:
         _short_text(part)
         top, left, bottom, right = part.several("4i")
         path = _path(part, max(1, right - left), max(1, bottom - top), _everything(right - left, bottom - top))
-        box = path.boundingRect()
-        if box.isEmpty():
-            found.left_out += 1
-            continue
-        fit = QTransform.fromTranslate(-box.x(), -box.y()) * QTransform.fromScale(1 / box.width(), 1 / box.height())
-        found.items.append({"name": name.rpartition("=")[2], "points": points_of(fit.map(path)), "wide": round(box.width() / box.height(), 4)})
+        _add_shape(found, name.rpartition("=")[2], path)
+
+
+def _add_shape(found: Found, name: str, path) -> None:
+    from PySide6.QtGui import QTransform
+    box = path.boundingRect()
+    if box.isEmpty():
+        found.left_out += 1
+        return
+    fit = QTransform.fromTranslate(-box.x(), -box.y()) * QTransform.fromScale(1 / box.width(), 1 / box.height())
+    found.items.append({"name": name, "points": points_of(fit.map(path)), "wide": round(box.width() / box.height(), 4)})
+
+
+def _xaml(data: bytes, found: Found) -> None:
+    from core.skin_maker.xaml_shapes import shape_in
+    shape = shape_in(data.decode("utf-16" if data[:2] in (b"\xff\xfe", b"\xfe\xff") else "utf-8-sig"))
+    if shape is not None:
+        _add_shape(found, shape[0] or found.name, shape[1])
 
 
 def _everything(width: int, height: int):

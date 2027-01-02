@@ -24,6 +24,11 @@ def pile(total: np.ndarray, matrix, low, high, texels: np.ndarray, left: int, to
                             texels.shape[1], left, top)
 
 
+def unpack(data: np.ndarray, starts: np.ndarray, size: int, channels: int):
+    out, starts = np.empty((len(starts), size // channels, channels), np.uint8), np.ascontiguousarray(starts, np.int64)
+    return out if fast._LIBRARY.fast_unpack(fast.where(out), fast.where(data), len(data), fast.where(starts), len(starts), size, channels) else None
+
+
 def _around(name: str, texels: np.ndarray, radius: float, reach: int, share: float = 0, weight=None, marks: int = 0, more: tuple = ()) -> np.ndarray:
     if texels.dtype != np.uint8:
         name, texels = name + "_fine", np.ascontiguousarray(texels, np.float32)

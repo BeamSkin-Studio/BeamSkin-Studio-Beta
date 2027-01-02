@@ -21,7 +21,7 @@ try:
     from core.updater import CURRENT_VERSION
 except ImportError as _exc:
     print(f"[DEBUG] _pipe_tmp.py: import failed ({_exc}), using fallback")
-    CURRENT_VERSION = '1.0.0'
+    CURRENT_VERSION = '1.1.0'
 
 
 class StateManager:

@@ -74,6 +74,9 @@ class _DiskVFS:
             return os.path.isfile(vpath)
         return self._vfs is not None and self._vfs.exists(vpath)
 
+    def borrow(self, vpath: str) -> bool:
+        return self._vfs is not None and not os.path.isabs(vpath) and self._vfs.borrow(vpath)
+
 
 def _pane(source: dict, stages: list, double_sided: bool, name: str) -> dict:
     definition = copy.deepcopy(source)

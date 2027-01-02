@@ -8,7 +8,7 @@ _COMMON = {
     "copy_merged": ["Ctrl+Shift+C"], "select_all": ["Ctrl+A"], "erase_selected": ["Del"], "swap_colors": ["X"],
     "size_down": ["["], "size_up": ["]"], "zoom_in": ["Ctrl++", "Ctrl+="], "zoom_out": ["Ctrl+-"],
     "next_document": ["Ctrl+Tab"], "previous_document": ["Ctrl+Shift+Tab"],
-    "quick_export": ["F9"], "toggle_template": ["F10"], "toggle_3d": ["F11"], "locate": ["F12"],
+    "to_project": ["F9"], "toggle_template": ["F10"], "toggle_3d": ["F11"], "locate": ["F12"],
 }
 
 
@@ -87,7 +87,8 @@ class Profile:
         return (tool,)
 
 
-_MOD = ("quick_export", "export_target", "live_save", ("Compression for mods", "speed_fast", "speed_medium", "speed_slow"))
+_PROJECT = ("to_project", "to_other_skin")
+_SMART = ("Smart object", "smart_new", "smart_copy", None, "smart_edit", "smart_export", "smart_replace", None, "smart_layers")
 _TEMPLATE = ("toggle_template", "template_top", "stop_at_edges", "template_own", None, "toggle_3d", "locate")
 _PLUGINS = ("Plugins", "plugins", "plugins_add", None, ("Edit the layer in", "edit_photoshop", "edit_gimp", "edit_paintnet"), None, "plugins_new",
             "plugins_folder", "plugins_guide", "plugins_reload")
@@ -137,7 +138,7 @@ PHOTOSHOP = Profile(
                 intersect="alt+shift", right_button="menu", move_key="ctrl", numbers=True,
                 copy="alt", drag_outline=True),
     menus=(
-        ("File", "new", "open", "*recent", None, "close", "save", "save_as", None, "export", "import", None, *_MOD, None, "print"),
+        ("File", "new", "open", "*recent", None, "close", "save", "save_as", None, "export", "import", None, *_PROJECT, None, "print"),
         ("Edit", "undo", "redo", "step_back", None, "cut", "copy", "copy_merged", "paste",
          ("Paste special", "paste_in_place", "paste_into"), "erase_selected", None, "fill", "stroke", None, "brush_new", "pattern_new", "shape_new", None, "transform",
          ("Transform", "transform_again", "transform_again_copy", None, "transform_skew", "transform_distort", "transform_perspective", None, "turn_half",
@@ -149,7 +150,7 @@ PHOTOSHOP = Profile(
          ("Image rotation", "image_half", "image_right", "image_left", None, "image_flip_h", "image_flip_v"), "crop", "trim", None,
          "colorable"),
         ("Layer", ("New", "layer_new", "layer_group", None, "layer_via_copy", "layer_via_cut"), "layer_duplicate", "layer_delete", None,
-         "layer_rename", "layer_style", ("New adjustment layer", "*adjustment_layers"), None,
+         "layer_rename", "layer_style", ("New adjustment layer", "*adjustment_layers"), None, _SMART, None,
          ("Layer mask", "mask_show", "mask_hide", None, "mask_selection", "mask_unselected", None, "mask_delete", "mask_apply", None,
           "mask_off", "mask_to_selection"), "layer_clip", None, "layer_rasterize", None, "layer_ungroup", "layer_hide", None,
          ("Arrange", "layer_top", "layer_up", "layer_down", "layer_bottom"),
@@ -235,7 +236,7 @@ PAINTNET = Profile(
     mouse=Mouse(zoom="ctrl", sideways="shift", pick="", source="ctrl", add="ctrl", subtract="alt",
                 intersect="alt+right", invert="ctrl+right", right_button="second", keep_ratio=False, copy="ctrl"),
     menus=(
-        ("File", "new", "open", "*recent", "close", None, "save", "save_as", "export", None, *_MOD, None, "print"),
+        ("File", "new", "open", "*recent", "close", None, "save", "save_as", "export", None, *_PROJECT, None, "print"),
         ("Edit", "undo", "redo", None, "cut", "copy", "copy_merged", "paste", "paste_new_layer", "paste_new_image", None,
          "erase_selected", "fill_first", "fill_second", "stroke", "brush_new", None, "select_invert", "select_all", "deselect",
          ("Modify the selection", "feather", "expand", "contract", "border", "smooth", None, "color_range", "select_layer"), None,
@@ -247,7 +248,7 @@ PAINTNET = Profile(
         ("Layers", "layer_new", "layer_delete", "layer_duplicate", "layer_merge", "import", None, "flip_h", "flip_v", None, "transform",
          ("Transform", "transform_skew", "transform_distort", "transform_perspective", None, "turn_right", "turn_left", "turn_half"), None,
          ("Mask and group", "layer_group", "layer_ungroup", None, "mask_show", "mask_selection", "mask_apply", "mask_delete", "mask_off",
-          None, "layer_clip", "merge_visible", "layer_rasterize"),
+          None, "layer_clip", "merge_visible", "layer_rasterize"), _SMART,
          ("Arrange", "go_top", "go_up", "go_down", "go_bottom", None, "layer_top", "layer_up", "layer_down", "layer_bottom"), None,
          "layer_hide", "layer_lock", "layer_style", ("New adjustment layer", "*adjustment_layers"), "layer_properties"),
         ("Adjustments", "auto_level", "greyscale", "brightness_contrast", "curves", "exposure", "shadows_highlights", "hue_saturation",
@@ -264,7 +265,7 @@ PAINTNET = Profile(
          ("Render", "checkerboard", "clouds", "grid_lines", "julia", "mandelbrot", "stripes", "turbulence"),
          ("Stylize", "edge_detect", "emboss", "halftone", "outline", "pointillize", "relief", "wind"), "*effects"),
     ),
-    gear=(("Workspace", "*workspaces"), _PLUGINS, None, "live_save", None, "hide_panels", "panels_reset", None, "keys"),
+    gear=(("Workspace", "*workspaces"), _PLUGINS, None, "hide_panels", "panels_reset", None, "keys"),
     names={
         "erase_selected": "Erase selection", "fill_first": "Fill selection", "fill_second": "Fill selection with the second color",
         "select_invert": "Invert selection", "copy_merged": "Copy flattened", "crop": "Crop to selection", "image_size": "Resize...",
@@ -306,7 +307,7 @@ GIMP = Profile(
            "Shift+U": ("blur_brush", "sharpen_brush"), "Shift+D": ("dodge", "burn", "sponge"), "B": ("pen",), "T": ("text",),
            "O": ("picker",), "Z": ("zoom",)},
     actions={
-        "redo": ["Ctrl+Y"], "import": ["Ctrl+Alt+O"], "export": ["Ctrl+Shift+E"], "quick_export": ["Ctrl+E", "F9"],
+        "redo": ["Ctrl+Y"], "import": ["Ctrl+Alt+O"], "export": ["Ctrl+Shift+E"], "to_project": ["Ctrl+E", "F9"],
         "paste_in_place": ["Ctrl+Alt+V"], "paste_new_image": ["Ctrl+Shift+V"],
         "layer_new": ["Ctrl+Shift+N"], "layer_duplicate": ["Ctrl+Shift+D"], "merge_visible": ["Ctrl+M"],
         "go_up": ["PgUp"], "go_down": ["PgDown"], "go_top": ["Home"], "go_bottom": ["End"],
@@ -321,7 +322,7 @@ GIMP = Profile(
     mouse=Mouse(zoom="ctrl", sideways="shift", pick="ctrl", source="ctrl", add="shift", subtract="ctrl",
                 intersect="ctrl+shift", right_button="menu", keep_ratio=False, far_nudge=25, free_select=True, drag_outline=True),
     menus=(
-        ("File", "new", "open", "import", "*recent", None, "save", "save_as", None, "export", None, *_MOD, None, "print", None, "close"),
+        ("File", "new", "open", "import", "*recent", None, "save", "save_as", None, "export", None, *_PROJECT, None, "print", None, "close"),
         ("Edit", "undo", "redo", None, "cut", "copy", "copy_merged", "paste", "paste_in_place",
          ("Paste as", "paste_new_layer", "paste_new_image", None, "brush_new", "pattern_new"), None, "erase_selected", "fill_first", "fill_second",
          "stroke", "path_fill", "path_stroke", None,
@@ -341,7 +342,7 @@ GIMP = Profile(
           "transform_distort", "transform_perspective", None, "offset"),
          ("Align", "align_left", "align_center", "align_right", None, "align_top", "align_middle", "align_bottom", None, "spread_across",
           "spread_down"), None, "layer_style", ("New adjustment layer", "*adjustment_layers"),
-         "layer_clip", "layer_rename", "layer_hide", "layer_lock", "layer_ungroup", "layer_rasterize"),
+         "layer_clip", "layer_rename", "layer_hide", "layer_lock", "layer_ungroup", "layer_rasterize", _SMART),
         ("Colors", "color_balance", "temperature", "hue_saturation", "vibrance", "exposure", "shadows_highlights", "brightness_contrast",
          "levels", "curves", None, "invert", None, ("Auto", "equalize", "auto_color", "auto_level", "auto_contrast"),
          ("Components", "channel_mixer", "selective_color"), ("Desaturate", "black_white", "greyscale", "sepia"),
@@ -363,7 +364,7 @@ GIMP = Profile(
         ("Help", "keys", "plugins_guide"),
     ),
     names={
-        "bits_8": "8-bit integer", "bits_16": "16-bit integer", "import": "Open as layers...", "export": "Export as...", "quick_export": "Save to mod", "copy_merged": "Copy visible",
+        "bits_8": "8-bit integer", "bits_16": "16-bit integer", "import": "Open as layers...", "export": "Export as...", "copy_merged": "Copy visible",
         "paste_new_layer": "New layer", "paste_new_image": "New image", "erase_selected": "Clear", "fill_first": "Fill with FG color",
         "fill_second": "Fill with BG color", "stroke": "Stroke selection...", "select_all": "All", "deselect": "None",
         "select_invert": "Invert", "color_range": "By color...", "contract": "Shrink...", "expand": "Grow...",

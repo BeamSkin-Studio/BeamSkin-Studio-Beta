@@ -542,7 +542,8 @@ class Document(QObject):
             if isinstance(layer, GroupLayer):
                 raise Locked("Select a layer inside the group to paint on it.")
             if isinstance(layer, VectorLayer):
-                raise Locked("This is a text, shape or SVG layer. Rasterize it to paint on it.")
+                raise Locked("This is a smart object. Edit its contents, or rasterize it to paint on it." if layer.content == "smart" else
+                             "This is a text, shape or SVG layer. Rasterize it to paint on it.")
             if isinstance(layer, AdjustLayer):
                 raise Locked("This is an adjustment layer. Add a mask to it to paint where it works.")
         if layer.lock_pixels:

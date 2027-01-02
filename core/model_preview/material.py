@@ -493,13 +493,14 @@ def _resolve_texture_vpath(vfs, base_dir: str, value: str) -> Optional[str]:
         bases = [value.lstrip("/")]
     else:
         bases = [posixpath.normpath(posixpath.join(base_dir, value)), value.lstrip("/")]
-    for base in bases:
-        if vfs.exists(base):
-            return base
-        stem, ext = posixpath.splitext(base)
-        for alt in _TEXTURE_EXTS:
-            if alt != ext.lower() and vfs.exists(stem + alt):
-                return stem + alt
+    for there in (vfs.exists, vfs.borrow):
+        for base in bases:
+            if there(base):
+                return base
+            stem, ext = posixpath.splitext(base)
+            for alt in _TEXTURE_EXTS:
+                if alt != ext.lower() and there(stem + alt):
+                    return stem + alt
     return None
 
 
@@ -616,17 +617,22 @@ class _Material:
     @property
     def stage(self) -> dict:
         if self._stage is None:
+            from .bng_material import layer_count
+
             definition = self.definition
-            stage = dict(_surface_stage(definition["Stages"]))
+            stages = definition["Stages"][:layer_count(definition)]
+            if not any(isinstance(st, dict) for st in stages):
+                stages = definition["Stages"]
+            stage = dict(_surface_stage(stages))
             for flag in (
                 "alphaTest", "alphaRef", "translucent", "translucentBlendOp",
                 "doubleSided", "decal",
             ):
                 if flag not in stage and flag in definition:
                     stage[flag] = definition[flag]
-            paint_map = _paint_opacity_value(definition["Stages"])
-            layers = (_overlay_layers(definition["Stages"], stage)
-                      if any(_paint_stage(st) for st in definition["Stages"]) else [])
+            paint_map = _paint_opacity_value(stages)
+            layers = (_overlay_layers(stages, stage)
+                      if any(_paint_stage(st) for st in stages) else [])
             extra_keys: dict = {}
             if paint_map:
                 extra_keys["_paintOpacity"] = paint_map

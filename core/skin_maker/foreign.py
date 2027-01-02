@@ -66,6 +66,9 @@ class Opened:
     flattened: set = field(default_factory=set)
     info: dict = field(default_factory=dict)
     bits: int = 8
+    selection: object = None
+    numbers: dict = field(default_factory=dict)
+    active: object = None
 
     def sort_out(self) -> "Opened":
         for layer in self.layers:
@@ -256,7 +259,7 @@ class Plainer:
             if out.mode == "pass" and "pass" not in self.can:
                 out.mode = "normal"
         elif isinstance(layer, VectorLayer) and "vector" not in self.can:
-            self.notes.add("text" if layer.content == "text" else "shapes")
+            self.notes.add({"text": "text", "smart": "smart"}.get(layer.content, "shapes"))
             out = PixelLayer(layer.name, layer.to_surface())._take_props(layer)
         else:
             out = self._copied(layer)

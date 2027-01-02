@@ -7,7 +7,7 @@ from typing import Optional
 
 from PySide6.QtWidgets import QComboBox, QFileDialog, QMenu, QVBoxLayout, QWidget, QWidgetAction
 
-from core.skin_maker import formats, mod_export
+from core.skin_maker import formats, project_files
 from core.skin_maker import vehicle as cars
 from core.skin_maker.drawn_panels import DrawnPanels
 from core.user_errors import describe
@@ -101,7 +101,7 @@ class TemplateCommands:
             try:
                 from PIL import Image
                 size = Image.open(io.BytesIO(template.read())).size
-                return mod_export.export_size(*size)
+                return project_files.export_size(*size)
             except Exception as e:
                 print(f"[WARNING] skin_maker: template {template.label}: {type(e).__name__}: {e}")
         shape = getattr(getattr(self, "scene", None), "shapes", {}).get(self._slot())

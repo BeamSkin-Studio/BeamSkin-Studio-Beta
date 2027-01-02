@@ -12,6 +12,7 @@ from .dae_geometry import (
 COMPILED_SHAPE_EXTS = (".cdae", ".cached.dts")
 
 _SHAPE_VERSION = 31
+_OLD_VERSION = 26
 _PACK_VECTORS = (
     "nodes", "objects", "subShapeFirstNode", "subShapeFirstObject", "subShapeNumNodes",
     "subShapeNumObjects", "defaultRotations", "defaultTranslations", "nodeRotations",
@@ -63,7 +64,7 @@ def _header(data: bytes) -> tuple:
         raise DaeParseError("Compiled shape file is too short.")
     version, header_size = struct.unpack_from("<iI", data, 0)
     if version & 0xFF != _SHAPE_VERSION:
-        raise DaeParseError(f"Unsupported compiled shape version {version & 0xFF} (expected 31).")
+        raise DaeParseError(f"Unsupported compiled shape version {version & 0xFF} (expected 31 or 26).")
     header = msgpack.unpackb(data[8:8 + header_size], raw=False, strict_map_key=False)
     body = memoryview(data)[8 + header_size:]
     if isinstance(header, dict) and header.get("compression"):
@@ -77,6 +78,10 @@ def _header(data: bytes) -> tuple:
     return header if isinstance(header, dict) else {}, body
 
 
+def _is_old(data) -> bool:
+    return len(data) >= 4 and struct.unpack_from("<i", data, 0)[0] & 0xFF == _OLD_VERSION
+
+
 def object_names(source) -> list[str]:
     if hasattr(source, "start"):
         start = source.start
@@ -86,6 +91,14 @@ def object_names(source) -> list[str]:
     head = start(1 << 16)
     if len(head) < 8:
         return []
+    if _is_old(head):
+        try:
+            v = _old_values(_open_bytes(source))
+        except (DaeParseError, struct.error):
+            return []
+        at = 6 + 3 * _PACK_VECTORS.index("objects")
+        names = v[6 + 3 * len(_PACK_VECTORS) + 1:]
+        return [names[i] for i in np.frombuffer(v[at + 2], "<i4").reshape(-1, 6)[:, 0].tolist()]
     version, header_size = struct.unpack_from("<iI", head, 0)
     if version & 0xFF != _SHAPE_VERSION:
         return []
@@ -134,7 +147,8 @@ def parse_cdae(source, uv_set: int = 0) -> PreviewModel:
 
     try:
         data = _open_bytes(source)
-        _header_map, body = _header(data)
+        old = _old_values(data) if _is_old(data) else None
+        body = b"" if old is not None else _header(data)[1]
     except DaeParseError:
         raise
     except Exception as e:
@@ -142,7 +156,7 @@ def parse_cdae(source, uv_set: int = 0) -> PreviewModel:
 
     up = msgpack.Unpacker(raw=False, strict_map_key=False, max_buffer_size=max(len(body), 1 << 20))
     up.feed(body)
-    nxt = up.__next__
+    nxt = up.__next__ if old is None else iter(old).__next__
     try:
         for _ in range(6):
             nxt()
@@ -344,6 +358,191 @@ def parse_cdae(source, uv_set: int = 0) -> PreviewModel:
     )
 
 
+class _Buffers:
+
+    def __init__(self, data: bytes, size: int, start16: int, start8: int):
+        if not 0 <= start16 <= start8 <= size or 16 + 4 * size > len(data):
+            raise DaeParseError("The compiled shape's sizes do not fit the file.")
+        self._data = memoryview(data)
+        self._at = [16, 16 + 4 * start16, 16 + 4 * start8]
+        self._ends = [16 + 4 * start16, 16 + 4 * start8, 16 + 4 * size]
+        self._guards = 0
+
+    def take(self, buffer: int, length: int) -> bytes:
+        at = self._at[buffer]
+        if length < 0 or at + length > self._ends[buffer]:
+            raise DaeParseError("The compiled shape ended early (unsupported variant of the format).")
+        self._at[buffer] = at + length
+        return bytes(self._data[at:at + length])
+
+    def words(self, count: int) -> bytes:
+        return self.take(0, 4 * count)
+
+    def ints(self, count: int) -> tuple:
+        return struct.unpack(f"<{count}i", self.words(count))
+
+    def int(self) -> int:
+        return self.ints(1)[0]
+
+    def guard(self) -> None:
+        n = self._guards
+        found = (self.int(), *struct.unpack("<h", self.take(1, 2)), *struct.unpack("<b", self.take(2, 1)))
+        if (found[0], found[1] & 0xFFFF, found[2] & 0xFF) != (n, n & 0xFFFF, n & 0xFF):
+            raise DaeParseError(f"The compiled shape is not laid out as expected (section {n}).")
+        self._guards += 1
+
+    def text(self) -> str:
+        at = self._at[2]
+        end = self._data[at:self._ends[2]].tobytes().find(b"\0") if at < self._ends[2] else -1
+        if end < 0:
+            raise DaeParseError("The compiled shape ended early (unsupported variant of the format).")
+        return self.take(2, end + 1)[:-1].decode("utf-8", "replace")
+
+
+def _old_values(data: bytes) -> list:
+    if len(data) < 16:
+        raise DaeParseError("Compiled shape file is too short.")
+    _version, size, start16, start8 = struct.unpack_from("<4i", data, 0)
+    b = _Buffers(data, size, start16, start8)
+    (nodes, objects, decals, sub_shapes, ifl, rotations, translations, uniform, aligned, arbitrary,
+     ground, states, decal_states, triggers, details, meshes, names) = b.ints(17)
+    out: list = [*b.ints(2)]
+    b.guard()
+    out += [b.words(1), b.words(1), b.words(3), b.words(6)]
+    b.guard()
+    vec = {name: (0, 0, b"") for name in _PACK_VECTORS}
+
+    def vector(name: str, count: int, words: int) -> None:
+        vec[name] = (count, 4 * words, b.words(count * words))
+
+    def quaternions(name: str, count: int) -> None:
+        vec[name] = (count, 8, b.take(1, 8 * count))
+
+    vector("nodes", nodes, 5)
+    b.guard()
+    vector("objects", objects, 6)
+    b.guard()
+    b.words(5 * decals)
+    b.guard()
+    b.words(5 * ifl)
+    b.guard()
+    vector("subShapeFirstNode", sub_shapes, 1)
+    vector("subShapeFirstObject", sub_shapes, 1)
+    b.words(sub_shapes)
+    b.guard()
+    vector("subShapeNumNodes", sub_shapes, 1)
+    vector("subShapeNumObjects", sub_shapes, 1)
+    b.words(sub_shapes)
+    b.guard()
+    quaternions("defaultRotations", nodes)
+    vector("defaultTranslations", nodes, 3)
+    vector("nodeTranslations", translations, 3)
+    quaternions("nodeRotations", rotations)
+    b.guard()
+    vector("nodeUniformScales", uniform, 1)
+    vector("nodeAlignedScales", aligned, 3)
+    vector("nodeArbitraryScaleFactors", arbitrary, 3)
+    quaternions("nodeArbitraryScaleRots", arbitrary)
+    b.guard()
+    vector("groundTranslations", ground, 3)
+    quaternions("groundRotations", ground)
+    b.guard()
+    vector("objectStates", states, 3)
+    b.guard()
+    b.words(decal_states)
+    b.guard()
+    vector("triggers", triggers, 2)
+    b.guard()
+    vector("details", details, 13)
+    b.guard()
+
+    found = [meshes]
+    for _ in range(meshes):
+        found += _old_mesh(b)
+    b.guard()
+    out += [value for name in _PACK_VECTORS for value in vec[name]]
+    out += [names, *(b.text() for _ in range(names))]
+    b.guard()
+    out += found
+
+    sequences, materials = _old_materials(data, 16 + 4 * size)
+    out += [sequences, *[0] * (_SEQUENCE_VALUES * sequences), len(materials)]
+    for name in materials:
+        out += [name, 0, 0, 0, 0, 0, 0]
+    return out
+
+
+def _old_mesh(b: _Buffers) -> list:
+    kind = b.int()
+    if kind == _NULL:
+        return [kind]
+    if kind not in (_STANDARD, _SKIN):
+        raise DaeParseError(f"The compiled shape has a mesh of an unknown kind ({kind}).")
+    b.guard()
+    frames, material_frames, parent = b.ints(3)
+    out = [kind, frames, material_frames, parent, b.words(6), b.words(3), b.words(1)]
+    own = parent < 0
+
+    def vector(count: int, words: int, there: bool = True) -> tuple:
+        return (count, 4 * words, b.words(count * words)) if there else (0, 0, b"")
+
+    vertices = b.int()
+    verts = vector(vertices, 3, own)
+    uv0 = vector(b.int(), 2, own)
+    uv1 = vector(b.int(), 2, own)
+    colors = vector(b.int(), 1, own)
+    norms = vector(vertices, 3, own)
+    encoded = (vertices, 1, b.take(2, vertices)) if own else (0, 0, b"")
+    primitives = vector(b.int(), 3)
+    indices = vector(b.int(), 1)
+    b.take(1, 2 * b.int())
+    per_frame, flags = b.ints(2)
+    b.guard()
+    for one in (verts, uv0, uv1, colors, norms, encoded, primitives, indices, (0, 0, b"")):
+        out += one
+    out += [per_frame, flags]
+    if kind == _SKIN:
+        count = b.int()
+        initial = [*vector(count, 3, own), *vector(count, 3, own)]
+        if own:
+            b.take(2, count)
+            out += initial
+        out += vector(b.int(), 16)
+        weights = b.int()
+        links = [vector(weights, 1, own) for _ in range(3)]
+        bones = vector(b.int(), 1, own)
+        if own:
+            for one in (*links, bones):
+                out += one
+        b.guard()
+    return out
+
+
+def _old_materials(data: bytes, at: int) -> tuple:
+    def ints(count: int) -> tuple:
+        nonlocal at
+        values = struct.unpack_from(f"<{count}i", data, at)
+        at += 4 * count
+        return values
+
+    try:
+        sequences, = ints(1)
+        for _ in range(sequences):
+            ints(15)
+            for _ in range(8):
+                _unused, words = ints(2)
+                ints(words)
+        at += 1
+        names = []
+        for _ in range(ints(1)[0]):
+            length = data[at]
+            names.append(data[at + 1:at + 1 + length].decode("utf-8", "replace"))
+            at += 1 + length
+        return sequences, names
+    except (struct.error, IndexError) as e:
+        raise DaeParseError("The compiled shape's list of materials cannot be read.") from e
+
+
 class Unusual(DaeParseError):
     pass
 
@@ -381,8 +580,7 @@ def _rotations(quats: np.ndarray) -> np.ndarray:
 class CompiledShape:
 
     def __init__(self, data: bytes):
-        _header_map, body = _header(data)
-        v = _values(body)
+        v = _old_values(data) if _is_old(data) else _values(_header(data)[1])
         at = 6
         vec = {}
         for name in _PACK_VECTORS:

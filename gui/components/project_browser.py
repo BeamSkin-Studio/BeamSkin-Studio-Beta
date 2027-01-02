@@ -75,7 +75,7 @@ class _ProjectRow(QFrame):
     open_requested   = Signal(str)
     remove_requested = Signal(str)
 
-    def __init__(self, entry: Dict, missing: bool = False, parent=None):
+    def __init__(self, entry: Dict, missing: bool = False, parent=None, choosing: bool = False):
         super().__init__(parent)
         self._path    = entry.get("path", "")
         self._missing = missing
@@ -159,9 +159,10 @@ class _ProjectRow(QFrame):
         btn_col.setAlignment(Qt.AlignVCenter)
 
         if not missing:
-            self._open_btn = QPushButton(t("project_browser.open"))
+            self._open_btn = QPushButton(t("project_browser.choose", default="Choose") if choosing else t("project_browser.open"))
             self._open_btn.setFont(font(12, "bold"))
-            self._open_btn.setFixedSize(80, 30)
+            self._open_btn.setFixedHeight(30)
+            self._open_btn.setMinimumWidth(80)
             self._open_btn.setCursor(Qt.PointingHandCursor)
             self._open_btn.setStyleSheet(self._open_btn_style())
             self._open_btn.clicked.connect(
@@ -177,6 +178,8 @@ class _ProjectRow(QFrame):
         self._remove_btn.clicked.connect(
             lambda: self.remove_requested.emit(self._path)
         )
+        if choosing:
+            self._remove_btn.hide()
         btn_col.addWidget(self._remove_btn)
 
         outer.addLayout(btn_col)
@@ -236,8 +239,10 @@ class _ProjectRow(QFrame):
 
 
 class ProjectBrowserDialog(QDialog):
-    def __init__(self, parent: QWidget = None):
+
+    def __init__(self, parent: QWidget = None, choosing: bool = False):
         super().__init__(parent, Qt.FramelessWindowHint | Qt.Dialog)
+        self._choosing = choosing
         self.selected_path: Optional[str] = None
 
         self.setModal(True)
@@ -300,7 +305,7 @@ class ProjectBrowserDialog(QDialog):
 
         title_row = QHBoxLayout()
         title_hdr, title_lbl = self._sb_section_header_with_label(
-            t("project_browser.title")
+            t("project_browser.choose_title", default="📂  Choose a Project") if self._choosing else t("project_browser.title")
         )
         title_row.addWidget(title_hdr)
         title_row.addStretch()
@@ -486,7 +491,7 @@ class ProjectBrowserDialog(QDialog):
         visible.sort(key=sort_fn, reverse=True)
 
         for entry in visible:
-            row = _ProjectRow(entry, missing=False, parent=self._list_widget)
+            row = _ProjectRow(entry, missing=False, parent=self._list_widget, choosing=self._choosing)
             row.open_requested.connect(self._accept_path)
             row.remove_requested.connect(self._remove_row)
             self._list_layout.insertWidget(self._list_layout.count() - 1, row)
@@ -527,7 +532,8 @@ class ProjectBrowserDialog(QDialog):
             return
 
         self.selected_path = path
-        touch_last_opened(path)
+        if not self._choosing:
+            touch_last_opened(path)
         self.accept()
 
     def _remove_row(self, path: str):

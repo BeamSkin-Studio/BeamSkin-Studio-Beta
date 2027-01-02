@@ -291,15 +291,17 @@ over(above, below), blend(below, above, mode, opacity), PluginError("a message f
 numpy and PIL can be imported, and the usual small modules of Python (math, random, colorsys, itertools ...).
 
 
-## Paint.NET and Photoshop
+## Paint.NET, Photoshop and GIMP
 
-Plugins for Paint.NET (.dll) and Photoshop filters (.8bf) run here as they are, without these programs, on Windows: Plugins >
-Add plugins and presets. The source of a CodeLab script (.cs) can be turned into a Python plugin in the same place. The result
-is a normal .py file that you can read and change.
-What works: loops that store every pixel in dst[x,y], everything that is calculated with numbers, colors and arrays,
-src[x,y] of any pixel, functions of your own, blend modes, random numbers, a Gaussian blur in PreRender.
-What does not: text and drawing with Graphics, pointers, files, changing pixels next to x and y, and variables that
-take a value along from one pixel to the next. You are told the line that is in the way.
+What was made for these programs runs here as it is, without them: Plugins > Add plugins and presets.
+Paint.NET: effects, also those for the graphics card, and plugins for file formats (.dll), sources as CodeLab writes them (.cs),
+shapes (.xaml) and palettes (.txt).
+Photoshop: filters (.8bf), scripts (.jsx, .js, .psjs), actions (.atn) and presets.
+GIMP: scripts (.scm, .py), also old ones in Python 2, and presets.
+
+A simple CodeLab source becomes a normal .py file that you can read and change. All others are compiled when they are used. When
+a source has a mistake, you are told the line.
+On Linux, plugins that are .dll or .8bf files need Wine. Scripts, actions and presets do not.
 """
 
 

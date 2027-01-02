@@ -21,7 +21,7 @@ from gui.tabs.car_list import (
     CarListTab, THUMB_H, THUMB_W, _CardPicture, _get_default_image, _get_rebadge_images,
 )
 from gui.theme import COLORS
-from gui.widgets import ElidedLabel
+from gui.widgets import ElidedLabel, Sign as _Sign
 
 try:
     from core.localization import t
@@ -43,7 +43,8 @@ except Exception as _e:
     _BACKEND_OK = False
 
 try:
-    from core.mod_scanner import ScanStopped, car_ids_in, mods_in, scan_config_packs, scan_mod
+    from core import mod_kinds
+    from core.mod_scanner import ScanStopped, mods_in, scan_mod
     _SCANNER_OK = True
 except Exception as _e:
     print(f"[ERROR] add_vehicles tab: mod_scanner import failed: {type(_e).__name__}: {_e}")
@@ -86,6 +87,16 @@ def _carid_exists(carid: str) -> bool:
     return carid in state.vehicle_ids or carid in _added_vehicles()
 
 
+def _known_cars() -> set:
+    known = set(state.vehicle_ids) | set(_added_vehicles())
+    try:
+        from core.config import VEHICLE_IDS
+        known |= set(VEHICLE_IDS)
+    except Exception as e:
+        print(f"[WARNING] add_vehicles tab: {type(e).__name__}: {e}")
+    return known
+
+
 def _car_name(carid: str) -> str:
     try:
         from core.config import VEHICLE_IDS
@@ -122,6 +133,9 @@ def _copy_uv_maps_to_images(carid: str, uv_map_paths: list) -> None:
 
 
 def _discard_widget(w: QWidget) -> None:
+    focus = w.window().focusWidget()
+    if focus is not None and (focus is w or w.isAncestorOf(focus)):
+        focus.clearFocus()
     w.hide()
     parent = w.parentWidget()
     lay = parent.layout() if parent is not None else None
@@ -201,56 +215,6 @@ def _button(run: Callable, height: int = 34) -> QPushButton:
     return btn
 
 
-class _Sign(QWidget):
-
-    def __init__(self, kind: str = "waiting", size: int = 20, parent: Optional[QWidget] = None):
-        super().__init__(parent)
-        self.setObjectName("avSign")
-        self.setStyleSheet("QWidget#avSign { background:transparent; }")
-        self.setFixedSize(size, size)
-        self._kind, self._turn = kind, 0
-        self._timer = QTimer(self)
-        self._timer.setInterval(30)
-        self._timer.timeout.connect(self._step)
-
-    def set_kind(self, kind: str) -> None:
-        self._kind = kind
-        self._timer.start() if kind == "busy" else self._timer.stop()
-        self.update()
-
-    def _step(self) -> None:
-        self._turn = (self._turn + 9) % 360
-        self.update()
-
-    def paintEvent(self, _event):
-        kind = self._kind
-        color = QColor(COLORS[{"ok": "success", "warning": "warning", "error": "error", "busy": "accent"}.get(kind, "text_secondary")])
-        s = self.width()
-        area = QRectF(1.5, 1.5, s - 3, s - 3)
-        with QPainter(self) as p:
-            p.setRenderHint(QPainter.RenderHint.Antialiasing)
-            pen = QPen(QColor(COLORS["border"]) if kind == "busy" else color, 1.8, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin)
-            p.setPen(pen)
-            p.drawEllipse(area)
-            pen.setColor(color)
-            p.setPen(pen)
-            def at(x, y): return QPointF(s * x, s * y)
-            if kind == "busy":
-                p.drawArc(area, -self._turn * 16, 100 * 16)
-            elif kind == "waiting":
-                p.drawPolyline([at(.5, .3), at(.5, .52), at(.64, .6)])
-            elif kind == "ok":
-                p.drawPolyline([at(.31, .52), at(.45, .66), at(.7, .37)])
-            elif kind == "nothing":
-                p.drawLine(at(.34, .5), at(.66, .5))
-            elif kind == "warning":
-                p.drawLine(at(.5, .29), at(.5, .54))
-                p.drawPoint(at(.5, .7))
-            elif kind == "error":
-                p.drawLine(at(.36, .36), at(.64, .64))
-                p.drawLine(at(.64, .36), at(.36, .64))
-
-
 class _Picture(_CardPicture):
 
     def __init__(self, path: str = "", parent: Optional[QWidget] = None):
@@ -308,9 +272,10 @@ class _ScanWorker(QThread):
     scanned  = Signal(object)
     failed   = Signal(str)
 
-    def __init__(self, path: str, known: set, parent=None):
+    def __init__(self, path: str, known: set, beside: list, parent=None):
         super().__init__(parent)
-        self._path, self._known, self._stop, self._told = path, known, False, -1.0
+        self._path, self._known, self._beside = path, known, beside
+        self._stop, self._told = False, -1.0
 
     def stop(self) -> None:
         self._stop = True
@@ -322,16 +287,8 @@ class _ScanWorker(QThread):
 
     def run(self):
         try:
-            vehicles, variants, temp, reason = scan_mod(
-                self._path, known_carids=self._known, progress=self._tell, stopped=lambda: self._stop)
-            root = temp or self._path
-            packs, cars = {}, []
-            try:
-                packs, cars = scan_config_packs(root, self._known), car_ids_in(root)
-            except Exception as e:
-                print(f"[WARNING] _ScanWorker: {type(e).__name__}: {e}")
-            self.scanned.emit(SimpleNamespace(items=list(vehicles) + list(variants), temp=temp,
-                                              reason=reason, packs=packs, cars=cars))
+            self.scanned.emit(scan_mod(self._path, known_carids=self._known, progress=self._tell,
+                                       stopped=lambda: self._stop, beside=self._beside))
         except ScanStopped:
             print(f"[add_vehicles] Scan stopped: {self._path!r}")
         except Exception as e:
@@ -370,6 +327,7 @@ class _ImportWorker(QThread):
                     mod_path       = getattr(item, "source_path", "") or "",
                     uv_map_paths   = getattr(item, "uv_map_paths", []),
                     plan           = item.plan,
+                    configs        = getattr(item, "configs", []),
                 )
             else:
                 ok = process_custom_vehicle(
@@ -385,7 +343,7 @@ class _ImportWorker(QThread):
                     _copy_uv_maps_to_images(item.carid, getattr(item, "uv_map_paths", []))
             source = getattr(item, "source_path", None)
             if ok and source and _mod_locations is not None:
-                _mod_locations.register(item.carid, source)
+                _mod_locations.register(item.carid, source, addon=_is_variant(item))
             return bool(ok)
         except Exception as e:
             print(f"[ERROR] _ImportWorker._add failed: {type(e).__name__}: {e}")
@@ -416,6 +374,7 @@ class _ItemRow(QFrame):
     def __init__(self, item, parent: Optional[QWidget] = None):
         super().__init__(parent)
         self.item  = item
+        self.waits = False
         self.state = "added_before" if getattr(item, "added_before", False) or _is_added(item) else (
             "ready" if item.ready else "missing")
         self.setObjectName("avItem")
@@ -463,8 +422,16 @@ class _ItemRow(QFrame):
         self.state = state_
         self.dress()
 
+    def can_be_added(self) -> bool:
+        return self.state == "ready" and not self.waits
+
     def is_chosen(self) -> bool:
-        return self.state == "ready" and self.check.isChecked()
+        return self.can_be_added() and self.check.isChecked()
+
+    def set_waits(self, waits: bool) -> None:
+        if waits != self.waits:
+            self.waits = waits
+            self.dress()
 
     def _details_text(self) -> str:
         item = self.item
@@ -474,6 +441,8 @@ class _ItemRow(QFrame):
             if not item.json_path:
                 return t("add_vehicles.missing_json", default="The skin materials file (.materials.json) is missing in this mod.")
             return t("add_vehicles.missing_jbeam", default="The skin .jbeam file is missing in this mod.")
+        if self.waits and self.state == "ready":
+            return t("add_vehicles.car_first", default="Add {car} first", car=getattr(item, "car_name", "") or _car_name(item.carid))
         if _is_variant(item):
             parts = [t("add_vehicles.body_for", default="Body for {car}", car=getattr(item, "car_name", "") or _car_name(item.carid)),
                      _textures_text(bool(getattr(item, "single_layer", False)))]
@@ -502,11 +471,11 @@ class _ItemRow(QFrame):
         return "\n".join(lines)
 
     def dress(self) -> None:
-        ready = self.state == "ready"
+        ready = self.can_be_added()
         _dress(self, _frame_qss("avItem", "card_bg", 8))
         _dress(self.check, checkbox_qss())
         self.check.setEnabled(ready)
-        self.check.setVisible(ready or self.state == "missing")
+        self.check.setVisible(self.state in ("ready", "missing"))
         _dress(self.name, _entry_qss(14, True))
         self.name.setEnabled(ready)
         self.name.setToolTip(t("add_vehicles.name_tip", default="The name shown in BeamSkin Studio. Click to change it.") if ready else "")
@@ -530,6 +499,78 @@ class _ItemRow(QFrame):
             self.check.toggle()
 
 
+class _AddonRow(QFrame):
+
+    def __init__(self, addon, parent: Optional[QWidget] = None):
+        super().__init__(parent)
+        self.addon = addon
+        self.setObjectName("avItem")
+        self.setFixedHeight(THUMB_H + 18)
+        row = QHBoxLayout(self)
+        row.setContentsMargins(12, 8, 14, 8)
+        row.setSpacing(12)
+        self._picture = _Picture(addon.image_path or "")
+        row.addWidget(self._picture)
+        col = QVBoxLayout()
+        col.setSpacing(4)
+        col.addStretch(1)
+        self.name, self._details = ElidedLabel(addon.display_name), ElidedLabel()
+        for label in (self.name, self._details):
+            label.setTextFormat(Qt.PlainText)
+            label.setContentsMargins(2, 0, 0, 0)
+            col.addWidget(label)
+        col.addStretch(1)
+        row.addLayout(col, 1)
+        self._label = QLabel()
+        row.addWidget(self._label)
+        self.dress()
+
+    def _cars(self) -> str:
+        return ", ".join(car.name for car in self.addon.cars)
+
+    def _texts(self) -> tuple:
+        addon, car, cars = self.addon, self.addon.cars[0], self._cars()
+        count = t("add_vehicles.config_count", default="Configurations: {count}", count=addon.configs) if addon.configs else ""
+        if addon.kind == mod_kinds.SHARED:
+            return ([t("add_vehicles.for_all_vehicles", default="Wheels and other parts for all vehicles") if car.carid.lower() == "common"
+                     else t("add_vehicles.for_traffic", default="Traffic cars for the game"), count], False,
+                    t("add_vehicles.parts_tip", default="It brings no painted bodywork, so skins have nothing to cover. Nothing to add here."))
+        if car.origin == mod_kinds.NOWHERE:
+            return ([t("add_vehicles.addon_lost", default="Add-on for “{car}”, which isn’t in the game or your mods folder", car=car.name)], True,
+                    t("add_vehicles.addon_lost_tip", default="This mod only works together with the mod that has the vehicle itself. Get that one, then add it here."))
+        if addon.kind == mod_kinds.SKINS:
+            return ([t("add_vehicles.skins_for", default="Skins for {cars}", cars=cars), count], False,
+                    t("add_vehicles.skins_tip", default="Finished skins for vehicles that exist already. Nothing to add here."))
+        if addon.kind == mod_kinds.CONFIGS:
+            return ([t("add_vehicles.configs_for", default="Configurations for {cars}", cars=cars), count], False,
+                    t("add_vehicles.config_pack_only", cars=cars,
+                      default="This mod only adds configurations: {cars}. Nothing to import: the 3D preview "
+                              "lists them by itself once the mod is in your mods folder."))
+        line = [t("add_vehicles.addon_for", default="Add-on for {cars}", cars=cars), count]
+        if addon.kind == mod_kinds.PARTS:
+            return (line + [t("add_vehicles.no_bodywork", default="no bodywork for skins")], False,
+                    t("add_vehicles.parts_tip", default="It brings no painted bodywork, so skins have nothing to cover. Nothing to add here."))
+        if car.origin == mod_kinds.MOD and not _carid_exists(car.carid):
+            return (line + [t("add_vehicles.car_first_from", default="add {car} first ({mod})", car=car.name, mod=os.path.basename(car.mod))], True,
+                    t("add_vehicles.car_first_tip", default="This mod is not a vehicle of its own: the game needs {car} for it, and so does BeamSkin Studio.", car=car.name))
+        return (line + [t("add_vehicles.skins_fit", default="skins for {car} fit it", car=car.name)] if addon.fits else line, False,
+                t("add_vehicles.addon_tip", default="This mod is not a vehicle of its own: it changes {car}. Make your skins for {car}; "
+                                                    "the 3D preview lists the configurations of this mod there too.", car=car.name))
+
+    def dress(self) -> None:
+        line, missing, meaning = self._texts()
+        _dress(self, _frame_qss("avItem", "card_bg", 8))
+        _text(self.name, "text", 14, True)
+        _text(self._details, "warning" if missing else "text_secondary", 12).setText("  ·  ".join(p for p in line if p))
+        self.setToolTip("\n".join(p for p in (self.addon.about, self._cars() if len(self.addon.cars) > 3 else "", meaning) if p))
+        self._picture.dress()
+        _text(self._label, "text_secondary", 12, True).setText({
+            mod_kinds.BODY:    t("add_vehicles.kind_addon_mod", default="Add-on"),
+            mod_kinds.SKINS:   t("add_vehicles.kind_skins", default="Skins"),
+            mod_kinds.CONFIGS: t("add_vehicles.kind_configs", default="Configurations"),
+        }.get(self.addon.kind) or t("add_vehicles.kind_parts", default="Parts"))
+
+
 class _ModCard(QFrame):
     changed = Signal()
     removed = Signal(object)
@@ -539,6 +580,7 @@ class _ModCard(QFrame):
         self.path, self.state, self.part = path, "waiting", 0.0
         self.temp: Optional[str] = None
         self.rows: List[_ItemRow] = []
+        self.addons: List[_AddonRow] = []
         self._note: Callable[[], str] = lambda: ""
         self.setObjectName("avMod")
 
@@ -589,6 +631,12 @@ class _ModCard(QFrame):
             self._items.addWidget(row)
             self.rows.append(row)
 
+    def add_addons(self, addons: list) -> None:
+        for addon in addons:
+            row = _AddonRow(addon, self)
+            self._items.addWidget(row)
+            self.addons.append(row)
+
     def _status_text(self) -> str:
         return {
             "waiting":  lambda: t("add_vehicles.state_waiting", default="Waiting"),
@@ -609,7 +657,7 @@ class _ModCard(QFrame):
         note = self._note()
         _text(self._note_label, "text_secondary", 12).setText(note)
         self._note_label.setVisible(bool(note))
-        for row in self.rows:
+        for row in (*self.rows, *self.addons):
             row.dress()
 
     def paintEvent(self, event):
@@ -799,16 +847,10 @@ class _ImportPanel(_Panel):
         if card is None:
             self._sync()
             return
-        known = set(state.vehicle_ids)
-        try:
-            from core.config import VEHICLE_IDS
-            known |= set(VEHICLE_IDS)
-        except Exception as e:
-            print(f"[WARNING] add_vehicles tab: {type(e).__name__}: {e}")
-        known |= set(_added_vehicles())
+        known = _known_cars()
         self._current = card
         card.set_state("busy")
-        worker = self._worker = _ScanWorker(card.path, known, self)
+        worker = self._worker = _ScanWorker(card.path, known, [c.path for c in self.cards if c is not card], self)
         worker.progress.connect(card.set_part)
         worker.scanned.connect(self._scanned)
         worker.failed.connect(self._failed)
@@ -830,37 +872,33 @@ class _ImportPanel(_Panel):
 
     def _scanned(self, result) -> None:
         card = self._current
-        card.temp = result.temp
-        added = _added_vehicles()
-        items = list(result.items)
-        names = {item.carid: item.display_name for item in items if not _is_variant(item)}
+        card.temp = result.temp_dir
+        items = [*result.vehicles, *result.variants]
+        names = {item.carid: item.display_name for item in result.vehicles}
         for item in items:
             item.source_path = card.path
-            item.car_name = names.get(item.carid, "")
-        have = {item.carid for item in items if not _is_variant(item)}
-        items = [SimpleNamespace(carid=c, display_name=added[c], image_path=_get_default_image(c), json_path="",
-                                 jbeam_path="", ready=True, added_before=True)
-                 for c in result.cars if c in added and c not in have] + items
-        if items:
-            card.add_items(items)
-            card.set_state("found")
-            return
-        packs, reason = result.packs, result.reason
+        for item in result.variants:
+            item.car_name = item.car_name or names.get(item.carid, "")
+        items = [SimpleNamespace(carid=c, display_name=_car_name(c), image_path=_get_default_image(c), json_path="",
+                                 jbeam_path="", ready=True, added_before=True) for c in result.known] + items
+        small = [a for a in result.addons if items and a.kind != mod_kinds.BODY]
+        card.add_items(items)
+        card.add_addons([a for a in result.addons if a not in small])
 
-        def note() -> str:
-            if packs:
-                names = ", ".join(f"{_car_name(carid)} ({count})" for carid, count in sorted(packs.items()))
-                return t("add_vehicles.config_pack_only", cars=names,
-                         default="This mod only adds configurations: {cars}. Nothing to import: the 3D preview "
-                                 "lists them by itself once the mod is in your mods folder.")
-            return reason or t("add_vehicles.nothing_here", default="This mod brings no new vehicle or body.")
-        card.set_state("failed" if reason and not result.temp and os.path.isfile(card.path) else "nothing", note)
+        def also() -> str:
+            cars = ", ".join(car.name for addon in small for car in addon.cars)
+            return t("add_vehicles.also_for", default="It also has something for: {cars}. Nothing to add for these.", cars=cars) if cars else ""
+        if items:
+            card.set_state("found", also)
+            return
+        reason = result.reason or ("" if result.addons else t("add_vehicles.nothing_here", default="This mod brings no new vehicle or body."))
+        card.set_state("failed" if result.reason and not result.temp_dir and os.path.isfile(card.path) else "nothing", lambda: reason)
 
     def _rows(self) -> List[_ItemRow]:
         return [row for card in self.cards for row in card.rows]
 
     def _choose_all(self) -> None:
-        ready = [r for r in self._rows() if r.state == "ready"]
+        ready = [r for r in self._rows() if r.can_be_added()]
         on = not all(r.check.isChecked() for r in ready)
         for row in ready:
             row.check.setChecked(on)
@@ -873,7 +911,13 @@ class _ImportPanel(_Panel):
             self.zone.set_slim(bool(self.cards))
             self.zone.dress()
         self.zone.set_busy(adding)
-        ready  = [r for r in self._rows() if r.state == "ready"]
+        open_rows = [r for r in self._rows() if r.state == "ready"]
+        if not adding:
+            cars = {c.lower() for c in _known_cars()} | {
+                r.item.carid.lower() for r in open_rows if not _is_variant(r.item) and r.check.isChecked()}
+            for row in open_rows:
+                row.set_waits(_is_variant(row.item) and row.item.carid.lower() not in cars)
+        ready  = [r for r in open_rows if r.can_be_added()]
         chosen = [r for r in ready if r.is_chosen()]
         done   = sum(c.state not in ("waiting", "busy") for c in self.cards)
         _text(self._summary, "text_secondary", 12).setText(
@@ -923,7 +967,7 @@ class _ImportPanel(_Panel):
             card.temp = None
 
     def _add_chosen(self) -> None:
-        self._adding = [r for r in self._rows() if r.is_chosen()]
+        self._adding = sorted((r for r in self._rows() if r.is_chosen()), key=lambda r: _is_variant(r.item))
         if not self._adding or self._adder is not None:
             return
         self._adder = _ImportWorker([(r.item, r.display_name()) for r in self._adding], self)
@@ -943,6 +987,7 @@ class _ImportPanel(_Panel):
         bad  = len(self._adding) - len(good)
         self._adding = []
         self._sync()
+        self._dress_addons()
         self._next()
         if good:
             self._notify(
@@ -964,8 +1009,14 @@ class _ImportPanel(_Panel):
                     elif card.path not in again:
                         again.append(card.path)
         self._sync()
+        self._dress_addons()
         if again:
             self.scan(again)
+
+    def _dress_addons(self) -> None:
+        for card in self.cards:
+            for row in card.addons:
+                row.dress()
 
     def leave(self) -> None:
         for worker in (self._worker, self._adder):

@@ -13,10 +13,11 @@ from PySide6.QtGui import QDesktopServices
 from PySide6.QtWidgets import (QButtonGroup, QFileDialog, QFrame, QHBoxLayout, QLabel, QMenu, QPushButton, QScrollArea, QVBoxLayout,
                                QWidget)
 
-from core.skin_maker import adding, plugins, presets, programs
+from core.skin_maker import adding, file_plugins, plugins, presets, programs, wine
 from core.skin_maker import hosts as hosting
 from core.skin_maker.filters import FILTERS
 from core.skin_maker.plugin_examples import EXAMPLES, guide
+from core.skin_maker.scripts import finding, gimp_program
 from core.user_errors import describe
 from gui.confirmation_dialog import ask_choice
 from gui.skin_maker.dialogs import Sheet
@@ -25,6 +26,8 @@ from gui.skin_maker.host_dialog import reason
 from gui.skin_maker.kit import COLORS, L, Task, pixmap, sound
 from gui.skin_maker.session import Cancelled
 from gui.widgets import notify
+
+OWN, PRESETS = "own", "presets"
 
 
 def _language() -> str:
@@ -166,14 +169,17 @@ class Plugins(QObject):
     def ask(self, parent: QWidget, plugin) -> None:
         choice = ask_choice(parent, L("Allow “{name}”?", name=plugin.name), L(
             "This plugin is a Python program. It can do everything that you can do on this computer: read, change and delete files, "
-            "and use the internet. Allow it only when you trust where it comes from.") if plugin.kind == plugins.PYTHON else self._warning(),
+            "and use the internet. Allow it only when you trust where it comes from.") if plugin.kind in (plugins.PYTHON, finding.GIMP_PYTHON) else self._warning([plugin]),
             [("once", L("Allow")), ("always", L("Allow, also after changes"))], kind="warning", cancel_text=L("Cancel"))
         if choice is not None:
             self.allow(plugin, choice == "always", lambda: self._tell_ready(plugin.path))
 
     @staticmethod
-    def _warning() -> str:
-        return L("Plugins for Paint.NET and Photoshop are programs. They can do everything that you can do on this computer: read, change "
+    def _warning(some: list) -> str:
+        if all(plugin.kind == finding.PANEL for plugin in some):
+            return L("Panels of Photoshop are web pages. They can see and change the skins that are open in the Skin Maker, and use the internet. They ask you before "
+                     "they use other files. Allow them only when you trust where they come from.")
+        return L("Plugins for Paint.NET, Photoshop and GIMP are programs. They can do everything that you can do on this computer: read, change "
                  "and delete files, and use the internet. Allow them only when you trust where they come from.")
 
     def _tell_ready(self, path: str) -> None:
@@ -183,9 +189,16 @@ class Plugins(QObject):
         if plugin.state == plugins.EMPTY:
             notify(self.window, L("There is no effect in “{name}”.", name=os.path.basename(path)), kind="warning")
         if plugin.state == plugins.READY:
-            notify(self.window, L("“{name}” is in the menus now.", name=plugin.name), kind="success")
+            if plugin.filters:
+                notify(self.window, L("“{name}” is in the menus now.", name=plugin.name), kind="success")
+            self._tell_formats([plugin])
         elif plugin.state == plugins.BROKEN:
             notify(self.window, L("The plugin “{name}” does not work: {reason}", name=plugin.name, reason=self.problem(plugin)), kind="error")
+
+    def _tell_formats(self, some: list) -> None:
+        kinds = file_plugins.endings([form for plugin in some for form in plugin.formats])
+        if kinds:
+            notify(self.window, L("Files of these kinds work now: {kinds}.", kinds=_few(kinds, 12)), kind="success")
 
     def _write(self, name: str, text: str) -> str:
         os.makedirs(self.folder, exist_ok=True)
@@ -255,11 +268,10 @@ class Plugins(QObject):
             shutil.rmtree(room, ignore_errors=True)
 
     def _tell_cannot(self, some: list, empty: list) -> None:
-        words = {"gimp": L("Scripts and plug-ins of GIMP only run in GIMP itself. Its brushes, patterns and other presets can be added."),
-                 "kind": L("Plugins of this kind only work in Photoshop itself."),
+        words = {"kind": L("Plugins of this kind only work in Photoshop itself. Most kinds of pictures open here without a plugin."),
                  "installer": L("It is a program that installs something. Look for the plugin itself: a .dll, .8bf or .zip file."),
-                 "dll": L("It is no plugin for Paint.NET."),
-                 "scripts": L("Actions, scripts and extensions only run in Photoshop itself."),
+                 "dll": L("It is no plugin for Paint.NET."), "system": L("It was made for another kind of computer."),
+                 "scripts": L("It is locked with Adobe’s own encoding (JSXBIN), which only Photoshop can read. Ask its author for the .jsx file."),
                  "packed": L("Unpack it first, then add the folder."), "damaged": L("It is damaged, or there is nothing in it that can be used."),
                  "unknown": L("The Skin Maker cannot use files of this kind.")}
         for why in dict.fromkeys(why for _name, why in some):
@@ -270,18 +282,23 @@ class Plugins(QObject):
 
     def _added(self, paths: list, parent: QWidget) -> None:
         new = [os.path.normcase(os.path.abspath(path)) for path in paths]
-        some = sorted((p for p in plugins.find_hosted(self.folder) if os.path.normcase(os.path.abspath(p.path)) in new),
+        some = sorted((p for p in [*plugins.find_hosted(self.folder), *finding.find(self.folder)] if os.path.normcase(os.path.abspath(p.path)) in new),
                       key=lambda p: new.index(os.path.normcase(os.path.abspath(p.path))))
         if not some:
             return
-        names = _few([p.name for p in some])
-        if ask_choice(parent if parent.isVisible() else self.window, L("Allow “{name}”?", name=names), self._warning(), [("yes", L("Allow"))],
+        names, programs_ = _few([p.name for p in some]), [p for p in some if p.kind in hosting.NAMES or p.kind in finding.ASKING_KINDS]
+        if programs_ and ask_choice(parent if parent.isVisible() else self.window, L("Allow “{name}”?", name=_few([p.name for p in programs_])), self._warning(programs_), [("yes", L("Allow"))],
                       kind="warning", cancel_text=L("Not now")) is None:
             self.load()
             return
-        self._note(some)
-        if any(p.kind == hosting.PAINTNET for p in some) and not hosting.ready():
+        if programs_:
+            self._note(programs_)
+        if os.name != "nt" and wine.find() and not wine.ready() and any(p.kind in hosting.NAMES for p in some):
+            notify(self.window, L("Setting up Wine for plugins. This takes up to a minute and happens only once."), kind="info")
+        elif any(p.kind == hosting.PAINTNET for p in some) and not hosting.ready():
             notify(self.window, L("The Skin Maker is getting ready for plugins of Paint.NET. This takes a few seconds and happens only once."), kind="info")
+        elif any(p.kind == finding.GIMP_PROGRAM and gimp_program.there(p.path) for p in some):
+            notify(self.window, L("GIMP is looking at its new plug-ins in the background. This can take a few seconds."), kind="info")
 
         def tell():
             now = [p for p in (self.at(plugin.path) for plugin in some) if p is not None]
@@ -289,6 +306,7 @@ class Plugins(QObject):
             if ready:
                 notify(self.window, L("“{name}” is in the menus now.", name=ready[0]) if len(ready) == 1 else L(
                     "{count} effects are in the menus now.", count=len(ready)), kind="success")
+            self._tell_formats([p for p in now if p.state == plugins.READY])
             for p in now:
                 if p.state == plugins.BROKEN or p.state == plugins.EMPTY and len(some) == 1:
                     self._tell_ready(p.path)
@@ -297,7 +315,7 @@ class Plugins(QObject):
         self.load(tell)
 
     def take_paintnet(self, parent: QWidget) -> None:
-        self.add(parent, programs.paintnet_effects())
+        self.add(parent, programs.paintnet_plugins())
 
     def _add_own(self, parent: QWidget, path: str) -> None:
         name = os.path.basename(os.path.normpath(path))
@@ -354,7 +372,10 @@ class Plugins(QObject):
             self.store.set("plugins_from", os.path.dirname(paths[0]))
             self.add(parent, paths)
 
-    def take_gimp(self, parent: QWidget) -> None:
+    def take_gimp(self, parent: QWidget, page: str = PRESETS) -> None:
+        if page == OWN:
+            self.add(parent, programs.gimp_plugins())
+            return
         folders = [os.path.join(place, sub) for place in programs.gimp_data() for sub in ("brushes", "patterns", "gradients", "palettes")]
         self.add(parent, [path for path in folders if os.path.isdir(path)])
 
@@ -363,9 +384,16 @@ class Plugins(QObject):
                       [("yes", L("Remove"))], cancel_text=L("Cancel")) is None:
             return
         self.hosts.forget(plugin.kind)
-        if not QFile(plugin.path).moveToTrash():
+        if not QFile(self._all_of(plugin)).moveToTrash():
             notify(self.window, L("“{name}” could not be removed.", name=plugin.name), kind="error")
         self.load()
+
+    def _all_of(self, plugin) -> str:
+        folder = os.path.dirname(plugin.path)
+        if plugin.kind != finding.GIMP_PROGRAM or os.path.normcase(os.path.dirname(folder)) != os.path.normcase(os.path.join(os.path.abspath(self.folder), "GIMP")):
+            return plugin.path
+        others = [path for path, _kind in finding.files(self.folder) if path != plugin.path and os.path.normcase(path).startswith(os.path.normcase(folder) + os.sep)]
+        return plugin.path if others else folder
 
     def remove_set(self, parent: QWidget, one) -> bool:
         if ask_choice(parent, L("Remove “{name}”?", name=one.name), L("It goes to the recycle bin: {path}", path=one.path), [("yes", L("Remove"))],
@@ -398,8 +426,8 @@ class Plugins(QObject):
 
 
 def hosted_files(folder: str) -> list:
-    endings = (".dll", ".8bf", ".dlc")
-    return [os.path.join(root, name) for kind in hosting.NAMES.values() for root, _dirs, names in os.walk(os.path.join(folder, kind))
+    endings = (".dll", ".cs", ".8bf", ".dlc", ".py", ".jsxinc", ".html", ".json", ".xml", *finding.ENDINGS)
+    return [os.path.join(root, name) for kind in PROGRAMS for root, _dirs, names in os.walk(os.path.join(folder, kind))
             for name in sorted(names) if name.lower().endswith(endings)]
 
 
@@ -408,7 +436,7 @@ def _few(names: list, most: int = 4) -> str:
     return ", ".join(names[:most]) + (" ..." if len(names) > most else "")
 
 
-OWN, PRESETS = "own", "presets"
+PROGRAMS = tuple(dict.fromkeys([*hosting.NAMES.values(), *finding.FOLDERS.values()]))
 
 
 @sound
@@ -430,8 +458,8 @@ class _Drop(QFrame):
         title = QLabel(L("Drop plugins and presets here"))
         title.setStyleSheet("font-weight:700;")
         column.addWidget(title)
-        text = dim_label(L("Plugins for Paint.NET (.dll) and Photoshop (.8bf), CodeLab scripts (.cs), and brushes, patterns, gradients, colors and styles of "
-                           "Photoshop, GIMP and Paint.NET: as files, folders or .zip files."))
+        text = dim_label(L("Plugins for Paint.NET (.dll, .cs) and Photoshop (.8bf), scripts, actions and panels of Photoshop (.jsx, .psjs, .atn, .ccx, .zxp), scripts (.scm, .py) and compiled plug-ins of GIMP, and brushes, "
+                           "patterns, gradients, colors and styles of all three: as files, folders or .zip files."))
         text.setWordWrap(True)
         column.addWidget(text)
         row.addLayout(column, 1)
@@ -502,19 +530,21 @@ class PluginsDialog(Sheet):
         self.paintnet = QPushButton(L("Take over the plugins of my Paint.NET"))
         self.paintnet.setToolTip(L("They are copied, and work here without Paint.NET"))
         self.paintnet.clicked.connect(lambda: found.take_paintnet(self))
-        self.gimp = QPushButton(L("Take over what my GIMP has"))
-        self.gimp.setToolTip(L("Its brushes, patterns, gradients and palettes"))
-        self.gimp.clicked.connect(lambda: found.take_gimp(self))
+        self.gimp = QPushButton()
+        self.gimp.clicked.connect(lambda: found.take_gimp(self, self.page))
         self.guide = QPushButton(L("How to make a plugin"))
         self.guide.clicked.connect(lambda: found.open_guide())
         folder, again = QPushButton(L("Open the folder")), QPushButton(L("Reload"))
         folder.clicked.connect(lambda: found.open_folder(self.page))
         again.clicked.connect(lambda: found.load())
-        for button in (self.new, self.paintnet, self.gimp, folder, self.guide, again):
-            button.setAutoDefault(False)
-            row.addWidget(button)
-        row.addStretch(1)
-        self.rows.addLayout(row)
+        others = QHBoxLayout()
+        others.setSpacing(6)
+        for line, buttons in ((others, (self.paintnet, self.gimp)), (row, (self.new, folder, self.guide, again))):
+            for button in buttons:
+                button.setAutoDefault(False)
+                line.addWidget(button)
+            line.addStretch(1)
+            self.rows.addLayout(line)
         self.finish()
         found.changed.connect(self._fill)
         self._fill()
@@ -529,10 +559,12 @@ class PluginsDialog(Sheet):
             button.setChecked(button.property("page") == page)
         self.new.setVisible(page == OWN)
         self.guide.setVisible(page == OWN)
-        self.gimp.setVisible(page == PRESETS and bool(programs.gimp_data()))
-        self.paintnet.setVisible(page == OWN and bool(programs.paintnet_effects()))
-        self.state.setText(L("Effects and adjustments for the menus. Plugins for Paint.NET and Photoshop work here without these programs. All but JSON "
-                             "plugins are programs themselves: each one needs your permission.") if page == OWN else
+        self.gimp.setVisible(bool(programs.gimp_data() if page == PRESETS else programs.gimp_plugins()))
+        self.gimp.setText(L("Take over what my GIMP has") if page == PRESETS else L("Take over the plug-ins of my GIMP"))
+        self.gimp.setToolTip(L("Its brushes, patterns, gradients and palettes") if page == PRESETS else L("The plug-ins and scripts you have added there. They are copied."))
+        self.paintnet.setVisible(page == OWN and bool(programs.paintnet_plugins()))
+        self.state.setText(L("Effects, adjustments and scripts for the menus. They work here without Paint.NET and Photoshop. Compiled plug-ins of GIMP need "
+                             "GIMP on this computer. Plugins that are programs themselves need your permission.") if page == OWN else
                            L("They are in the panels and in the lists of the tools."))
         self.state.setStyleSheet(f"color:{COLORS['text_secondary']};")
         host = QWidget()
@@ -602,15 +634,16 @@ class PluginsDialog(Sheet):
         parts = [os.path.basename(plugin.path)]
         if plugin.author:
             parts.append(L("Plugin by {name}", name=plugin.author))
-        if plugin.kind in hosting.NAMES:
-            parts.append(L("for {program}", program=hosting.NAMES[plugin.kind]))
+        program = hosting.NAMES.get(plugin.kind) or finding.FOLDERS.get(plugin.kind)
+        if program:
+            parts.append(L("for {program}", program=program))
         elif ready:
             parts.append((L("Adjustments") if plugin.adjustment else L("Effects")) + (f" › {plugin.menu}" if plugin.menu else ""))
         problem = self.plugins.problem(plugin) if plugin.state == plugins.BROKEN else L("Not allowed yet: it does not run.") if (
             plugin.state == plugins.ASKING) else ""
         card, row = self._entry("plugin", ready, f"{plugin.name}  {plugin.version}".rstrip(),
-                               [(plugin.about, ""), ("  ·  ".join(parts), COLORS["text_muted"]), (problem, COLORS["warning"])])
-        if ready and plugin.kind in hosting.NAMES and plugin.filters[0].host.get("icon"):
+                               [(plugin.about, ""), (self._kinds(plugin), ""), ("  ·  ".join(parts), COLORS["text_muted"]), (problem, COLORS["warning"])])
+        if ready and plugin.kind in hosting.NAMES and plugin.filters and plugin.filters[0].host.get("icon"):
             row.itemAt(0).widget().setPixmap(self.plugins.window.actions[plugin.filters[0].id].icon().pixmap(22, 22))
         if plugin.state == plugins.ASKING:
             button = QPushButton(L("Allow..."))
@@ -621,6 +654,12 @@ class PluginsDialog(Sheet):
                                 ("delete", L("Remove"), lambda: self.plugins.remove(self, plugin))):
             row.addWidget(tool_button(sign, text, lambda _c=False, go=run: go(), size=16), 0, Qt.AlignmentFlag.AlignTop)
         return card
+
+
+    @staticmethod
+    def _kinds(plugin) -> str:
+        load, save = (", ".join(dict.fromkeys(e for form in plugin.formats for e in getattr(form, key))) for key in ("load", "save"))
+        return "  ·  ".join(text for text in (L("Opens {kinds}", kinds=load) if load else "", L("Saves {kinds}", kinds=save) if save else "") if text)
 
 
 def _known_sign(name: str) -> str:

@@ -99,6 +99,7 @@ main{padding-bottom:var(--gap)}
 .hero p{max-width:min(43ch,32vw);margin-top:20px;font-size:1.15rem}
 .cta{display:flex;flex-wrap:wrap;gap:12px;margin-top:30px}
 .cta .btn{font-size:1.08rem;min-height:54px}
+@media (min-width:1101px) and (max-width:1440px){.cta{gap:8px}.cta .btn{font-size:1rem;padding:.6em .85em;gap:.5em}}
 .hero .btn:not(.go){background:var(--paper);color:var(--ink)}
 .hero .btn:not(.go):hover{background:#fff}
 .hero .fine{font-size:.98rem;margin-top:16px;color:var(--mute)}
@@ -356,10 +357,10 @@ footer nav{display:flex;flex-wrap:wrap;gap:8px 22px}
       <h1>Skin mods for BeamNG.drive, without the file editing</h1>
       <p>Add your texture, see it on the car in 3D and export a mod that's ready to drive. BeamSkin Studio writes the materials, JBeam files and folders for you.</p>
       <div class="cta">
-        <a class="btn go" id="get" href="https://github.com/BeamSkin-Studio/BeamSkin-Studio-Beta/releases/latest/download/BeamSkin-Studio-Beta.exe"><svg class="ico" aria-hidden="true"><use href="#i-windows"/></svg><span>Download for Windows</span></a>
-        <a class="btn" href="#install">All downloads</a>
+        <a class="btn go" id="get" href="https://github.com/BeamSkin-Studio/BeamSkin-Studio-Beta/releases/latest/download/BeamSkin-Studio.exe"><svg class="ico" aria-hidden="true"><use href="#i-windows"/></svg><span>Download for Windows</span></a>
+        <a class="btn" id="get-lin" href="https://github.com/BeamSkin-Studio/BeamSkin-Studio-Linux-Beta/releases/latest/download/BeamSkin-Studio-Linux.AppImage"><svg class="ico" aria-hidden="true"><use href="#i-linux"/></svg><span>Download for Linux</span></a>
       </div>
-      <p class="fine"><span id="ver">Free and open source</span><span id="count"></span></p>
+      <p class="fine"><span id="ver">Free and open source</span><span id="count"></span> <a href="#install">How to install it</a></p>
       <label class="turn" id="turn"><span>Turn the car</span><input type="range" min="0" max="47" value="0" step="1"></label>
     </div>
   </section>
@@ -431,15 +432,18 @@ footer nav{display:flex;flex-wrap:wrap;gap:8px 22px}
     <h2>New: the Live Skin Maker and glowing skins</h2>
     <div class="maker">
       <h3>Paint your skin right in the app</h3>
-      <p>The Live Skin Maker is an image editor made for car skins. Whatever you draw shows up on the 3D car beside it straight away, and Save to mod puts the finished skin into your mods folder.</p>
+      <p>The Live Skin Maker is an image editor made for car skins. Whatever you draw shows up on the 3D car beside it straight away, and Use in project puts the finished texture into your skin, ready for Generate Mod.</p>
       <img src="assets/app-maker.webp" width="1800" height="1110" loading="lazy" alt="The Live Skin Maker: an orange and white livery laid out flat, the painted car next to it in 3D, and the layers below">
       <div class="three">
         <div><h3>A familiar layout</h3><p>Switch between a Photoshop, a GIMP and a Paint.NET workspace, each with its own tools, menus and shortcuts.</p></div>
         <div><h3>Made for cars</h3><p>The UV template lies on top while you paint. Mirror mode paints the other side of the car along with it, even where the two sides are far apart in the texture.</p></div>
         <div><h3>Everything on layers</h3><p>Masks, blend modes, adjustments, filters and effects such as outlines and shadows. Work with 8 or 16 bits per channel.</p></div>
-        <div><h3>Your files open with their layers</h3><p>Open and save Photoshop, GIMP and Paint.NET files: PSD, PSB, XCF and PDN.</p></div>
-        <div><h3>Bring your brushes and plugins</h3><p>Drop in brushes, patterns, gradients and styles made for Photoshop, GIMP or Paint.NET. On Windows, effects for Paint.NET and Photoshop run here, too.</p></div>
+        <div><h3>Your files open with their layers</h3><p>Open and save Photoshop, GIMP and Paint.NET files: PSD, PSB, XCF and PDN. Smart objects of Photoshop stay smart objects, and you can edit what's inside.</p></div>
+        <div><h3>Bring your brushes</h3><p>Drop in brushes, patterns, gradients, shapes and styles made for Photoshop, GIMP or Paint.NET.</p></div>
+        <div><h3>Your plugins run here</h3><p>Effects and file types for Paint.NET and filters for Photoshop work right in the Skin Maker, on Windows and, with Wine, on Linux. You don't need either program.</p></div>
+        <div><h3>Scripts, actions and panels</h3><p>Run Photoshop scripts, actions and panels, and GIMP scripts. Plug-ins that are programs work too, if you have GIMP.</p></div>
         <div><h3>Works with your editor</h3><p>Send one layer to Photoshop, GIMP or Paint.NET. Each time you save there, it's back in your skin.</p></div>
+        <div><h3>Paint in Substance Painter</h3><p>The UV Exporter saves the car as a 3D model with the UV map of the skin, so what you paint on it fits.</p></div>
       </div>
     </div>
     <div class="glow">
@@ -475,7 +479,7 @@ footer nav{display:flex;flex-wrap:wrap;gap:8px 22px}
     <div class="tabs" role="tablist" aria-label="Screenshots" id="tour">
       <button role="tab" aria-selected="true" data-img="project" data-h="1245" data-alt="The Project tab with a vehicle, two skins and the skin form" data-text="One project is one mod. Add your vehicles, give each one as many skins as you like, and drop your files on the form. It tells you what's still missing before you generate.">Project</button>
       <button role="tab" aria-selected="false" tabindex="-1" data-img="preview" data-h="1032" data-alt="The 3D Preview window with a list of configurations beside the car" data-text="Search and switch configurations, change the lighting, hide parts and save pictures, all from the side menu.">3D Preview</button>
-      <button role="tab" aria-selected="false" tabindex="-1" data-img="uv" data-h="1085" data-alt="The UV Exporter showing the flat wireframe of a car" data-text="Pick the exact configuration you want to paint. The parts that take the skin are selected for you. Set the size from 512 to 16384 pixels, the line color and whether to fill the panels, then export a PNG.">UV Exporter</button>
+      <button role="tab" aria-selected="false" tabindex="-1" data-img="uv" data-h="1085" data-alt="The UV Exporter showing the flat wireframe of a car" data-text="Pick the exact configuration you want to paint. The parts that take the skin are selected for you. Set the size from 512 to 16384 pixels, the line color and whether to fill the panels, then export a PNG. Or save the vehicle as a 3D model for Substance Painter.">UV Exporter</button>
       <button role="tab" aria-selected="false" tabindex="-1" data-img="carlist" data-h="1085" data-alt="The Car List with pictures of the vehicles" data-text="Every vehicle with a picture, its ID and its UV map, as a grid or a list. Search by name or ID. Vehicles you import from mods show up here too.">Car List</button>
     </div>
     <div role="tabpanel">
@@ -493,7 +497,7 @@ footer nav{display:flex;flex-wrap:wrap;gap:8px 22px}
       <div><dt>Add-on bodies</dt><dd>Skins for bodies that a mod adds to a car, like a wagon for the Bastion, cover the added panels too.</dd></div>
       <div><dt>Help with your first mod</dt><dd>A new project shows the four steps to a finished mod and ticks them off as you go.</dd></div>
       <div><dt>Discord status</dt><dd>Your profile shows which vehicle you're making a skin for, never the project's name. You can turn it off in Settings.</dd></div>
-      <div><dt>One-click updates</dt><dd>Read what's new, press Update &amp; Restart, and carry on. Your settings and vehicles are kept.</dd></div>
+      <div><dt>Safe one-click updates</dt><dd>Read what's new, press Update &amp; Restart, and carry on. Every update is signed, and the app refuses one that isn't. Your settings and vehicles are kept.</dd></div>
       <div><dt>Help when something breaks</dt><dd>Report a problem puts everything needed to find the cause into one file, ready to paste into Discord or GitHub.</dd></div>
       <div><dt>A guide in the app</dt><dd>Every step explained, from your first UV map to reflective layers, with a search box.</dd></div>
       <div><dt>Quick to start</dt><dd>On a fast computer the app is ready in about a second.</dd></div>
@@ -506,7 +510,7 @@ footer nav{display:flex;flex-wrap:wrap;gap:8px 22px}
     <h2>Good to know</h2>
     <div>
       <p>Since version 1.0, BeamSkin Studio is out of beta. A game update can still change a vehicle's textures, and skins for it may look wrong until the app catches up.</p>
-      <p>The Linux version is untested, so reports from Linux users help a lot. Found a problem? <a href="#help">See the help page</a> for quick fixes and where to report it.</p>
+      <p>The Linux version is tested on Ubuntu 24.04, and the AppImage also starts on Ubuntu 22.04, Debian, Fedora, Arch and openSUSE. It isn't tested together with the game, so reports from Linux users help a lot. Found a problem? <a href="#help">See the help page</a> for quick fixes and where to report it.</p>
     </div>
   </section>
 
@@ -537,7 +541,7 @@ footer nav{display:flex;flex-wrap:wrap;gap:8px 22px}
         <div class="way" id="way-exe">
           <h3>One file, nothing to install</h3>
           <p>The simplest way. Everything the app needs is inside the .exe.</p>
-          <a class="btn go" href="https://github.com/BeamSkin-Studio/BeamSkin-Studio-Beta/releases/latest/download/BeamSkin-Studio-Beta.exe">Download the .exe</a><span class="size" data-size="exe"></span>
+          <a class="btn go" data-file="exe" href="https://github.com/BeamSkin-Studio/BeamSkin-Studio-Beta/releases/latest/download/BeamSkin-Studio.exe">Download the .exe</a><span class="size" data-size="exe"></span>
           <ol class="do">
             <li>Save the .exe somewhere you'll find it again, for example <code>C:\Tools\BeamSkin</code>.</li>
             <li>Double-click it. If Windows SmartScreen appears, choose <strong>More info</strong> and then <strong>Run anyway</strong>.</li>
@@ -547,7 +551,7 @@ footer nav{display:flex;flex-wrap:wrap;gap:8px 22px}
         <div class="way">
           <h3>ZIP with installer</h3>
           <p>A much smaller download that runs on Python. The installer gets Python and the packages if you don't have them.</p>
-          <a class="btn" href="https://github.com/BeamSkin-Studio/BeamSkin-Studio-Beta/releases/latest/download/BeamSkin-Studio-Beta.zip">Download the .zip</a><span class="size" data-size="zip"></span>
+          <a class="btn" data-file="zip" href="https://github.com/BeamSkin-Studio/BeamSkin-Studio-Beta/releases/latest/download/BeamSkin-Studio.zip">Download the .zip</a><span class="size" data-size="zip"></span>
           <ol class="do">
             <li>Right-click the ZIP and choose <strong>Extract All</strong>. It won't run from inside the ZIP. A path without spaces works best.</li>
             <li>Open the extracted folder and double-click <code>install.bat</code>. The app starts when it's done.</li>
@@ -559,10 +563,21 @@ footer nav{display:flex;flex-wrap:wrap;gap:8px 22px}
 
     <div id="os-lin" role="tabpanel" hidden>
       <div class="ways">
+        <div class="way" id="way-app">
+          <h3>One file, nothing to install</h3>
+          <p>The simplest way. Everything the app needs is inside the AppImage. It runs on Ubuntu 22.04, Debian 12, Fedora 35, and newer versions, and on other systems of that age. If something doesn't work on your system, please <a href="https://github.com/BeamSkin-Studio/BeamSkin-Studio-Linux-Beta/issues">report it</a>.</p>
+          <a class="btn go" data-file="app" href="https://github.com/BeamSkin-Studio/BeamSkin-Studio-Linux-Beta/releases/latest/download/BeamSkin-Studio-Linux.AppImage">Download the AppImage</a><span class="size" data-size="app"></span>
+          <ol class="do">
+            <li>Save it in a folder of yours, for example <code>~/Applications</code>. Updates replace the file there.</li>
+            <li>Allow it to run: right-click it, open <strong>Properties</strong> and turn on <strong>Executable as Program</strong>. Or in a terminal:
+              <div class="cmd"><pre>chmod +x BeamSkin-Studio-Linux.AppImage</pre></div></li>
+            <li>Double-click it and choose your language. The app then looks for your game and mods folders, so usually you only have to press <strong>Continue</strong>.</li>
+          </ol>
+        </div>
         <div class="way">
           <h3>ZIP with installer</h3>
-          <p>For Ubuntu, Debian, Fedora, RHEL, Arch, Manjaro and openSUSE. This version is untested, so please <a href="https://github.com/BeamSkin-Studio/BeamSkin-Studio-Linux-Beta/issues">report what doesn't work</a>.</p>
-          <a class="btn go" href="https://github.com/BeamSkin-Studio/BeamSkin-Studio-Linux-Beta/releases/latest/download/BeamSkin-Studio-Linux-Beta.zip">Download for Linux</a><span class="size" data-size="lin"></span>
+          <p>A much smaller download that runs on Python. The installer gets what's missing on Ubuntu, Debian, Fedora, RHEL, Arch, Manjaro and openSUSE.</p>
+          <a class="btn" data-file="lin" href="https://github.com/BeamSkin-Studio/BeamSkin-Studio-Linux-Beta/releases/latest/download/BeamSkin-Studio-Linux.zip">Download the .zip</a><span class="size" data-size="lin"></span>
           <ol class="do">
             <li>Extract the ZIP and open a terminal in the extracted folder.</li>
             <li>Run the installer. It may ask for your password to install system packages.
@@ -572,21 +587,22 @@ footer nav{display:flex;flex-wrap:wrap;gap:8px 22px}
               <div class="cmd"><pre>./beamskin_studio.sh</pre></div></li>
           </ol>
         </div>
-        <div class="way">
-          <h3>If the installer fails</h3>
-          <p>You can set it up by hand in its own Python environment. This also gets around the "externally-managed-environment" error on newer systems.</p>
-          <ol class="do">
-            <li>Install the system libraries for your distribution.
-              <p class="mute" style="margin-top:14px">Ubuntu, Debian, Mint</p><div class="cmd" style="margin-top:4px"><pre>sudo apt install python3-venv libgl1 libegl1 libopengl0 libxcb-cursor0 libxkbcommon-x11-0 libnss3 libxkbfile1</pre></div>
-              <p class="mute" style="margin-top:14px">Fedora</p><div class="cmd" style="margin-top:4px"><pre>sudo dnf install mesa-libGL mesa-libEGL libglvnd-opengl xcb-util-cursor libxkbcommon-x11 nss libxkbfile</pre></div>
-              <p class="mute" style="margin-top:14px">Arch, Manjaro</p><div class="cmd" style="margin-top:4px"><pre>sudo pacman -S mesa libglvnd xcb-util-cursor libxkbcommon-x11 nss libxkbfile</pre></div></li>
-            <li>In the extracted folder, create the environment and start the app.
-              <div class="cmd"><pre>python3 -m venv .venv
+      </div>
+    </div>
+
+    <div class="sub" id="manual-lin" hidden>
+      <h2>Set up the ZIP yourself on Linux</h2>
+      <p class="lead">Only needed if <code>install_linux.sh</code> doesn't work on your computer. The app gets its own Python environment, which also gets around the "externally-managed-environment" error on newer systems.</p>
+      <ol class="do" style="max-width:72ch">
+        <li>Install the system libraries for your distribution.
+          <p class="mute" style="margin-top:14px">Ubuntu, Debian, Mint</p><div class="cmd" style="margin-top:4px"><pre>sudo apt install python3-venv libgl1 libegl1 libopengl0 libxcb-cursor0 libxkbcommon-x11-0 libnss3 libxkbfile1</pre></div>
+          <p class="mute" style="margin-top:14px">Fedora</p><div class="cmd" style="margin-top:4px"><pre>sudo dnf install mesa-libGL mesa-libEGL libglvnd-opengl xcb-util-cursor libxkbcommon-x11 nss libxkbfile</pre></div>
+          <p class="mute" style="margin-top:14px">Arch, Manjaro</p><div class="cmd" style="margin-top:4px"><pre>sudo pacman -S mesa libglvnd xcb-util-cursor libxkbcommon-x11 nss libxkbfile</pre></div></li>
+        <li>In the extracted folder, create the environment and start the app.
+          <div class="cmd"><pre>python3 -m venv .venv
 .venv/bin/pip install -r requirements.txt
 .venv/bin/python main.py</pre></div></li>
-          </ol>
-        </div>
-      </div>
+      </ol>
     </div>
 
     <div class="sub" id="manual">
@@ -636,10 +652,13 @@ python main.py</pre></div></li>
       <h2>Running the app</h2>
       <div>
         <details><summary>Windows or my antivirus shows a warning</summary><div class="ans"><p>SmartScreen, Defender and other antivirus programs sometimes flag apps built with Python. It's a false alarm. In SmartScreen, choose <strong>More info</strong> and then <strong>Run anyway</strong>. In your antivirus, add the app or its folder as an exception. Only download BeamSkin Studio from this site or its GitHub page.</p></div></details>
-        <details><summary>ModuleNotFoundError when it starts</summary><div class="ans"><p>The installation didn't finish. Run <code>install.bat</code> again (<code>./install_linux.sh</code> on Linux) and let it complete, then start the app with <code>Beamskin_studio.bat</code> or <code>./beamskin_studio.sh</code>. On Windows you can also switch to the .exe, which needs no installation.</p></div></details>
+        <details><summary>ModuleNotFoundError when it starts</summary><div class="ans"><p>The installation didn't finish. Run <code>install.bat</code> again (<code>./install_linux.sh</code> on Linux) and let it complete, then start the app with <code>Beamskin_studio.bat</code> or <code>./beamskin_studio.sh</code>. Or switch to the .exe, or the AppImage on Linux. They need no installation.</p></div></details>
         <details><summary>The 3D preview is slow, blank or doesn't open</summary><div class="ans"><p>Choose another <strong>3D Preview Renderer</strong> in Settings. If no model is found, check the BeamNG.drive installation folder there too.</p></div></details>
-        <details><summary>Linux: permission denied</summary><div class="ans"><p>Make the scripts executable, then run them again:</p><div class="cmd"><pre>chmod +x install_linux.sh beamskin_studio.sh</pre></div></div></details>
-        <details><summary>Linux: the window doesn't open</summary><div class="ans"><p>A system library is probably missing. The commands for your distribution are under <a href="#install" data-os-link="lin">If the installer fails</a> on the install page.</p></div></details>
+        <details><summary>Which plugins and scripts work in the Skin Maker?</summary><div class="ans"><p>Effects and file types for Paint.NET (.dll, and .cs scripts of CodeLab), filters (.8bf), scripts (.jsx, .js, .psjs), actions (.atn) and panels (.ccx, .zxp) for Photoshop, and scripts for GIMP (.scm, .py). Open <strong>Plugins and presets</strong> in the Skin Maker and drop the files there. GIMP plug-ins that are programs need GIMP 3 or 2.10 on your computer. Encrypted Photoshop scripts (JSXBIN), Adobe's online AI and plugins that only work inside Photoshop itself don't work.</p></div></details>
+        <details><summary>The app says an update isn't signed</summary><div class="ans"><p>Every update since version 1.1 is signed by the maker of BeamSkin Studio. If the app refuses one, don't install it by hand either, and tell us on <a href="https://discord.com/invite/mbr3YxZzrr">Discord</a>.</p></div></details>
+        <details><summary>Linux: permission denied</summary><div class="ans"><p>The file has to be allowed to run first. For the AppImage:</p><div class="cmd"><pre>chmod +x BeamSkin-Studio-Linux.AppImage</pre></div><p>For the ZIP:</p><div class="cmd"><pre>chmod +x install_linux.sh beamskin_studio.sh</pre></div></div></details>
+        <details><summary>Linux: the window doesn't open</summary><div class="ans"><p><strong>AppImage:</strong> start it in a terminal to see what it says. If it mentions FUSE, install <code>fuse3</code> with your package manager, or start it without FUSE:</p><div class="cmd"><pre>./BeamSkin-Studio-Linux.AppImage --appimage-extract-and-run</pre></div><p><strong>ZIP:</strong> a system library is probably missing. The commands for your distribution are under <a href="#install" data-os-link="lin">Set up the ZIP yourself on Linux</a> on the install page.</p></div></details>
+        <details><summary>Linux: plugins for Paint.NET or Photoshop don't run</summary><div class="ans"><p>These plugins are made for Windows, so they need Wine, or Proton from Steam. Install <code>wine</code> with your package manager and reload the plugins. On Ubuntu and Debian, 32-bit Photoshop filters also need <code>wine32</code>. Everything else in the Skin Maker works without Wine.</p></div></details>
         <details><summary>Nothing helps</summary><div class="ans"><p>Download a fresh copy and install it in a new folder. Your projects, settings and added vehicles are in the app's data folder, which Settings shows. Before you delete the old app folder, make sure the data folder isn't inside it. Versions from before the data folder was added kept everything there.</p></div></details>
       </div>
     </div>
@@ -648,8 +667,9 @@ python main.py</pre></div></li>
       <h2>Report a problem</h2>
       <div class="ans" style="padding:0">
         <p>In the app, choose <strong>Report a problem</strong> in Settings or on the About page and write what you did and what went wrong. You get one file with everything needed to find the cause, already copied, so you can paste it into Discord or GitHub with Ctrl+V. Nothing is sent until you do.</p>
-        <p>If the problem is in your skin or mod, tick the box that adds the finished mod. Files over 10 MB can only be shared on our Discord server with Discord Nitro.</p>
-        <p>The app doesn't start at all? Tell us which version you downloaded, which system you use and what you see on the screen.</p>
+        <p>The report can include your open project or one you saved. Its skin files and the finished mod come along. Skins larger than 4K are scaled down. If the file is over 10 MB, the most Discord takes without Nitro, one click makes it smaller.</p>
+        <p>Your name, e-mail addresses, license plates and hidden details in pictures are taken out. Only the author, mod and skin names you chose stay.</p>
+        <p>The app closes right away, or hangs while it starts? Then a window opens by itself and offers the same report. If you don't see that window either, tell us which version you downloaded, which system you use and what you see on the screen.</p>
         <div class="cta" style="margin-top:20px">
           <a class="btn go" href="https://discord.com/invite/mbr3YxZzrr"><svg class="ico" aria-hidden="true"><use href="#i-discord"/></svg>Ask on Discord</a>
           <a class="btn" href="https://github.com/BeamSkin-Studio/BeamSkin-Studio-Beta/issues">Windows issues</a>
@@ -879,7 +899,7 @@ $$('.vid').forEach(b => b.addEventListener('click', () => {
 }));
 
 /* install page */
-const pickOS = tabs($('#os'), t => { $('#os-win').hidden = t.dataset.os !== 'win'; $('#os-lin').hidden = t.dataset.os !== 'lin'; $('#manual').hidden = t.dataset.os !== 'win'; });
+const pickOS = tabs($('#os'), t => { $('#os-win').hidden = t.dataset.os !== 'win'; $('#os-lin').hidden = t.dataset.os !== 'lin'; $('#manual').hidden = t.dataset.os !== 'win'; $('#manual-lin').hidden = t.dataset.os !== 'lin'; });
 $$('[data-os-link]').forEach(a => a.addEventListener('click', () => pickOS($(`#os [data-os=${a.dataset.osLink}]`))));
 $$('.cmd').forEach(c => {
   const b = el('button', { type: 'button', textContent: 'Copy' });
@@ -892,8 +912,8 @@ $$('.cmd').forEach(c => {
 });
 if (isLinux) {
   pickOS($('#os [data-os=lin]'));
-  const g = $('#get'); g.href = `https://github.com/${LINUX}/releases/latest/download/BeamSkin-Studio-Linux-Beta.zip`;
-  $('span', g).textContent = 'Download for Linux'; $('use', g).setAttribute('href', '#i-linux');
+  /* their button comes first */
+  $('#get').classList.remove('go'); $('#get-lin').classList.add('go'); $('#get').before($('#get-lin'));
 }
 
 /* GitHub: versions, sizes, downloads. Kept for 10 minutes, because GitHub limits how often a visitor may ask. */
@@ -910,17 +930,23 @@ const mb = n => `${Math.max(1, Math.round(n / 1048576))} MB`;
 const repo = name => cached('rel:' + name, async () => {
   const r = await fetch(`https://api.github.com/repos/${name}/releases?per_page=100`);
   if (!r.ok) throw new Error('GitHub answered ' + r.status);
+  /* the .sig files are signatures that only the app reads */
   return (await r.json()).map(x => ({ tag: x.tag_name, date: x.published_at, url: x.html_url,
-    files: x.assets.map(a => ({ name: a.name, url: a.browser_download_url, size: a.size, n: a.download_count })) }));
+    files: x.assets.filter(a => !/\.sig$/i.test(a.name)).map(a => ({ name: a.name, url: a.browser_download_url, size: a.size, n: a.download_count })) }));
 });
 const github = Promise.allSettled([repo(WIN), repo(LINUX)]).then(([w, l]) => ({ win: w.value || [], lin: l.value || [] }));
 const ext = (rel, e) => rel && rel.files.find(f => f.name.toLowerCase().endsWith(e));
 
 github.then(({ win, lin }) => {
   const mine = isLinux ? lin[0] : win[0];
-  const exe = ext(win[0], '.exe'), zip = ext(win[0], '.zip'), lz = lin[0] && lin[0].files[0];
-  for (const [k, f] of [['exe', exe], ['zip', zip], ['lin', lz]]) if (f) $(`[data-size=${k}]`).textContent = `${mb(f.size)}, version ${nice(clean((k === 'lin' ? lin : win)[0].tag))}`;
-  if (win[0] && !exe) { $('#way-exe').hidden = true; if (!isLinux && zip) $('#get').href = zip.url; }
+  const exe = ext(win[0], '.exe'), zip = ext(win[0], '.zip'), app = ext(lin[0], '.appimage'), lz = ext(lin[0], '.zip');
+  for (const [k, f] of [['exe', exe], ['zip', zip], ['app', app], ['lin', lz]]) if (f) {
+    $(`[data-size=${k}]`).textContent = `${mb(f.size)}, version ${nice(clean((k === 'app' || k === 'lin' ? lin : win)[0].tag))}`;
+    $(`[data-file=${k}]`).href = f.url;
+  }
+  for (const [button, way, one, other] of [['#get', '#way-exe', exe, zip], ['#get-lin', '#way-app', app, lz]]) {
+    if (one || other) { $(button).href = (one || other).url; $(way).hidden = !one; }
+  }
   if (mine) $('#ver').textContent = `Version ${nice(clean(mine.tag))}. Free and open source`;
   /* downloads of the version shown, Windows and Linux together */
   const same = mine ? [...win, ...lin].filter(r => clean(r.tag).toLowerCase() === clean(mine.tag).toLowerCase()) : [];
@@ -975,13 +1001,16 @@ async function loadReleases() {
   if (!win.length) box.append(el('p', { className: 'wait' }, 'GitHub isn\u2019t answering right now, so the download buttons are missing. You can find every version on GitHub, for ', gh(WIN, 'Windows'), ' and for ', gh(LINUX, 'Linux'), '.'));
   rows.forEach((r, i) => {
     const any = r.win || r.lin, n = notes.get(r.v), files = [];
-    if (r.win) r.win.files.forEach(f => files.push([f, f.name.split('.').pop(), i === 0 && /exe$/i.test(f.name)]));
-    if (r.lin && r.lin.files[0]) files.push([r.lin.files[0], 'Linux', false]);
+    /* each system's one file first, then its .zip */
+    for (const [rel, system] of [[r.win, 'Windows'], [r.lin, 'Linux']]) if (rel) {
+      const kind = f => f.name.split('.').pop();
+      [...rel.files].sort((a, b) => /zip$/i.test(a.name) - /zip$/i.test(b.name)).forEach(f => files.push([f, system, kind(f), i === 0 && !/zip$/i.test(f.name)]));
+    }
     const count = files.reduce((s, [f]) => s + f.n, 0);
     const day = any ? any.date : n && n.date && n.date.split('-').reverse().join('-');
     const when = day ? new Date(day).toLocaleDateString('en-GB', { day: 'numeric', month: 'long', year: 'numeric' }) : '';
     const head = el('header', {}, el('h2', { textContent: nice(r.v) }), el('span', { className: 'when', textContent: when + (count ? `, ${count.toLocaleString('en')} downloads` : '') }));
-    files.forEach(([f, label, main]) => { const a = el('a', { className: 'btn sm' + (main ? ' go' : ''), href: f.url, textContent: label === 'Linux' ? 'Linux' : '.' + label, title: `${f.name}, ${mb(f.size)}` }); a.setAttribute('aria-label', `Download ${nice(r.v)} ${label === 'Linux' ? 'for Linux' : 'for Windows, .' + label}`); head.append(a); });
+    files.forEach(([f, system, kind, main]) => { const a = el('a', { className: 'btn sm' + (main ? ' go' : ''), href: f.url, textContent: `${system} .${kind}`, title: `${f.name}, ${mb(f.size)}` }); a.setAttribute('aria-label', `Download ${nice(r.v)} for ${system}, .${kind}`); head.append(a); });
     const art = el('article', { className: 'rel' + (i ? '' : ' new') }, head);
     if (n && n.list.length) art.append(el('details', { open: !i }, el('summary', { textContent: 'Release notes' }), renderNotes(n.list)));
     box.append(art);

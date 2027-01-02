@@ -44,17 +44,17 @@ def _allow_without_sandbox() -> None:
         os.environ.setdefault("QTWEBENGINE_DISABLE_SANDBOX", "1")
 
 
-def _register_scheme() -> None:
+def register_schemes() -> None:
     global _registered
     if _registered:
         return
     from PySide6.QtWebEngineCore import QWebEngineUrlScheme
-    scheme = QWebEngineUrlScheme(_SCHEME)
-    scheme.setSyntax(QWebEngineUrlScheme.Syntax.Host)
     flags = QWebEngineUrlScheme.Flag
-    scheme.setFlags(flags.SecureScheme | flags.LocalScheme | flags.LocalAccessAllowed | flags.CorsEnabled
-                    | flags.FetchApiAllowed)
-    QWebEngineUrlScheme.registerScheme(scheme)
+    for name in (_SCHEME, b"beamplug"):
+        scheme = QWebEngineUrlScheme(name)
+        scheme.setSyntax(QWebEngineUrlScheme.Syntax.Host)
+        scheme.setFlags(flags.SecureScheme | flags.LocalScheme | flags.LocalAccessAllowed | flags.CorsEnabled | flags.FetchApiAllowed)
+        QWebEngineUrlScheme.registerScheme(scheme)
     _registered = True
 
 
@@ -194,7 +194,7 @@ class Viewport3D(QWidget):
             return
         try:
             _allow_without_sandbox()
-            _register_scheme()
+            register_schemes()
             from PySide6.QtWebEngineCore import QWebEnginePage, QWebEngineProfile, QWebEngineUrlSchemeHandler
             from PySide6.QtWebEngineWidgets import QWebEngineView
         except Exception as e:

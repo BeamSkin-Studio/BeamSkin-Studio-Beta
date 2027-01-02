@@ -70,6 +70,7 @@ def open_blocks(data, cap: int, again: Callable, decode: Callable,
 
 class BlockTexture:
     decoded = _DECODED
+    lone = False
 
     def __init__(self, kind: str, levels: list, data, again: Callable, decode: Callable):
         self.kind = kind
@@ -147,12 +148,21 @@ class LoneBlocks(BlockTexture):
         self.channels = 4
         self.size, self.start, self.shrink, self.halvings = size, start, shrink, halvings
         self.opaque = False
+        self._whole = None
 
     def width(self) -> int:
         return self.size[0] // self.shrink >> self.halvings
 
     def height(self) -> int:
         return self.size[1] // self.shrink >> self.halvings
+
+    def whole(self) -> BlockTexture:
+        with self._lock:
+            if self._whole is None:
+                self._whole = BlockTexture(self.kind, self._levels, b"", self._again, self._decode)
+                self._whole._same, self._whole._data = self._same, self._data
+                self._whole.lone = True
+            return self._whole
 
 
 class ValueMap(BlockTexture):
@@ -200,9 +210,20 @@ def open_values(data, cap: int, again: Callable, decode: Callable) -> Optional[V
     return ValueMap(texels, left_out, lambda: png_pixels.load_red(again()), decode)
 
 
+def _says_where_paint_is(loaded, vpath: str, channels: int) -> bool:
+    from core.model_preview import bng_material as bm
+    uses = [map_type == bm.OPACITY and i > 0 or map_type == bm.PALETTE and channels > 2
+            for i, layer in enumerate(loaded.material.layers)
+            for map_type, used in layer.maps.items() if used == vpath]
+    return bool(uses) and all(uses)
+
+
 def as_drawn(loaded, vpath: str):
     from core.model_preview import bng_material as bm
     image = loaded.images.get(vpath)
+    if isinstance(image, LoneBlocks):
+        mask = not image.opaque and _says_where_paint_is(loaded, vpath, _CHANNELS.get(image.kind, 4))
+        return image.whole() if mask else image
     if not isinstance(image, BlockTexture) or image.channels > 2:
         return image
     if loaded.srgb.get(vpath):

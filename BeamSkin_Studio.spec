@@ -39,10 +39,12 @@ datas += [
     # The Skin Maker's 3D view (a page) and its icons
     ('gui/skin_maker/web',                  'gui/skin_maker/web'),
     ('gui/skin_maker/shaders',              'gui/skin_maker/shaders'),
-    # What runs plugins made for Paint.NET and Photoshop (Windows only)
+    # What runs plugins made for Paint.NET and Photoshop (on Linux with Wine)
     ('core/skin_maker/addons',              'core/skin_maker/addons'),
-    # The Skin Maker's fast drawing (Windows only; without it Python does the work)
-    ('core/skin_maker/fast/fast64.dll',     'core/skin_maker/fast'),
+    # The Skin Maker's fast drawing (without it Python does the work)
+    ('core/skin_maker/fast/' + ('fast64.dll' if os.name == 'nt' else 'fast64.so'), 'core/skin_maker/fast'),
+    # The JavaScript that runs scripts made for Photoshop
+    *[(f'core/skin_maker/scripts/{_name}',  'core/skin_maker/scripts') for _name in ('acorn.js', 'photoshop.js', 'rewrite.js', 'panel.js', 'panel.css', 'NOTICES.txt')],
     # The part of the Testing page that runs inside BeamNG.drive
     ('core/testing/bssTest.lua',            'core/testing'),
 ]
@@ -112,7 +114,6 @@ hiddenimports = [
     'gui.components.setup_wizard',
     'gui.components.path_configuration',
     'gui.components.changelog_dialog',
-    'gui.components.connection_dialog',
     'gui.components.language_dialog',
 
     'gui.tabs',
@@ -123,15 +124,16 @@ hiddenimports = [
     'gui.tabs.uv_exporter',
     'gui.tabs.about',
     'gui.tabs.add_vehicles_tab',
-    'gui.tabs.online_tab',
     'gui.tabs.testing_tab',
+
+    'core.online.api', 'core.online.installs', 'core.online.pictures', 'core.online.session', 'core.online.skin_pack',
+    'gui.online.page',
 
     'utils',
     'utils.debug',
     'utils.file_ops',
     'utils.single_instance',
     'utils.config_helper',
-    'utils.connection',
 
     # ── PySide6 core modules ───────────────────────────────────────────────── #
     'PySide6',
@@ -268,7 +270,7 @@ exe = EXE(
     bootloader_ignore_signals=False,
     strip=False,
     upx=True,
-    upx_exclude=['addon_host32.exe', 'addon_host64.exe', 'paintnet_host.dll', 'fast64.dll'],    # (they must stay as they are)
+    upx_exclude=['addon_host32.exe', 'addon_host64.exe', 'PluginHost.dll', 'fast64.dll'],    # (they must stay as they are)
     runtime_tmpdir=None,
     console=False,          # No console window for the GUI app
     disable_windowed_traceback=False,

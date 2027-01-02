@@ -612,9 +612,11 @@ class PropertiesPanel(QWidget):
             column.addLayout(row)
         else:
             kind = ("folder", L("Group")) if isinstance(layer, GroupLayer) else (
-                ("text", L("Text layer")) if layer.content == "text" else ("shape", L("Shape layer"))) if isinstance(layer, VectorLayer) else (
+                {"text": ("text", L("Text layer")), "smart": ("vector", L("Smart object"))}.get(layer.content, ("shape", L("Shape layer")))) if isinstance(layer, VectorLayer) else (
                 "layers", L("Pixel layer"))
             self._head(column, *kind)
+            if getattr(layer, "content", "") == "smart":
+                column.addWidget(dim_label(layer.settings["name"]))
             self._transform(column)
             self._align(column, False)
             self._quick(column, layer)
@@ -696,7 +698,8 @@ class PropertiesPanel(QWidget):
 
     def _quick(self, column, layer) -> None:
         self._title(column, L("Quick actions"))
-        names = ("layer_ungroup", "layer_merge") if isinstance(layer, GroupLayer) else ("layer_style", "layer_rasterize") if isinstance(layer, VectorLayer) else (
+        names = ("layer_ungroup", "layer_merge") if isinstance(layer, GroupLayer) else (
+            "smart_edit", "smart_replace", "smart_export", "layer_rasterize") if getattr(layer, "content", "") == "smart" else ("layer_style", "layer_rasterize") if isinstance(layer, VectorLayer) else (
             "layer_style", "select_layer", "path_from_selection", "layer_via_copy")
         self._grid_of(column, names)
 

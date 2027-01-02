@@ -2,7 +2,7 @@ import os
 import sys
 
 from PySide6.QtCore import QEvent
-from PySide6.QtGui import QFont
+from PySide6.QtGui import QFont, QFontDatabase
 from PySide6.QtWidgets import QApplication
 
 
@@ -26,6 +26,13 @@ class BeamSkinApplication(QApplication):
         if sys.platform.startswith("linux"):
             from gui.theme import font
             self.setFont(font(10))
+            self._bring_emoji()
+
+    @staticmethod
+    def _bring_emoji():
+        path = os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))), "fonts", "NotoColorEmoji.ttf")
+        if os.path.isfile(path) and not any("emoji" in name.casefold() for name in QFontDatabase.families()):
+            QFontDatabase.addApplicationFont(path)
 
     def event(self, event):
         if event.type() == QEvent.Quit:

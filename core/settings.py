@@ -42,6 +42,9 @@ def get_install_dir() -> str:
     if frozen:
         result = os.path.dirname(sys.executable)
         print(f"[DEBUG] get_install_dir: frozen=True -> {result!r}")
+    elif getattr(sys, "appimage", ""):
+        result = os.path.dirname(sys.appimage)
+        print(f"[DEBUG] get_install_dir: AppImage -> {result!r}")
     else:
         result = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
         print(f"[DEBUG] get_install_dir: frozen=False -> {result!r}")

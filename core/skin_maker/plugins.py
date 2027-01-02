@@ -13,18 +13,19 @@ from typing import Callable, Optional
 
 import numpy as np
 
-from core.skin_maker import depth
+from core.skin_maker import depth, file_plugins
 from core.skin_maker import hosts as hosting
 from core.skin_maker import plugin_api as api
 from core.skin_maker.blend import MODES
 from core.skin_maker.expressions import BadFormula, check, evaluate
 from core.skin_maker.filters import FILTERS, Filter, Given, Once, Param, Place, table_of, through
+from core.skin_maker.scripts import finding
 from core.skin_maker.work import limited
 
 PREFIX = "plugin."
 JSON, PYTHON = "json", "python"
 READY, ASKING, BROKEN, EMPTY = "ready", "asking", "broken", "empty"
-_ENDINGS = {hosting.PAINTNET: ".dll", hosting.PHOTOSHOP: ".8bf"}
+_ENDINGS = {hosting.PAINTNET: (".dll", ".cs"), hosting.PHOTOSHOP: (".8bf",)}
 _WHOLE_SIDE = 8192
 _PATIENCE = 10
 _KINDS = {"int": "int", "integer": "int", "float": "float", "number": "float", "bool": "bool", "switch": "bool",
@@ -55,6 +56,7 @@ class Plugin:
     problem: str = ""
     code: str = ""
     filters: list = field(default_factory=list)
+    formats: list = field(default_factory=list)
     files: list = field(default_factory=list)
 
 
@@ -70,7 +72,7 @@ def find(folder: str) -> list:
         if name[0] in "._":
             continue
         if os.path.isdir(path):
-            if name in hosting.NAMES.values():
+            if name in hosting.NAMES.values() or name in finding.FOLDERS.values():
                 continue
             stem = name
             files = [os.path.join(path, n) for n in ("plugin.json", "plugin.py") if os.path.isfile(os.path.join(path, n))]
@@ -98,7 +100,7 @@ def find_hosted(folder: str) -> list:
             dirs[:] = sorted((d for d in dirs if d[0] not in "._"), key=str.casefold)
             for file in sorted(names, key=str.casefold):
                 path, (stem, ext) = os.path.join(root, file), os.path.splitext(file)
-                if ext.lower() != _ENDINGS[kind] or not hosting.kind_of(path):
+                if ext.lower() not in _ENDINGS[kind] or not hosting.kind_of(path):
                     continue
                 id_ = f"{PREFIX}{kind}.{_plain(stem)}"
                 while id_ in seen:
@@ -176,13 +178,14 @@ def load_hosted(folder: str, allowed: dict, hosts: hosting.Hosts, known: dict) -
             continue
         for plugin, stamp in some:
             said = found.get(plugin.path, {"error": "crashed"})
-            if said.get("error") in ("crashed", "late", "start", "part", "room"):
+            if said.get("error") in hosting.NOT_ALWAYS:
                 plugin.state, plugin.code = BROKEN, said["error"]
             else:
                 known[plugin.path] = {**said, "stamp": stamp}
     for plugin in out:
         if plugin.state == READY:
             _take_in(plugin, known[plugin.path])
+    out += finding.load(folder, allowed, known)
     for path in known.keys() - {plugin.path for plugin in out}:
         del known[path]
     return out
@@ -192,8 +195,10 @@ _COPYRIGHT = re.compile(r"(?i)^\s*(copyright)?\s*(\(c\)|©)?\s*(\d{4}(\s*-\s*\d{
 
 
 def _take_in(plugin: Plugin, found: dict) -> None:
-    effects = [e for e in found.get("effects", ()) if not e.get("why")]
-    if not effects:
+    effects, plugin.formats = [e for e in found.get("effects", ()) if not e.get("why")], file_plugins.made(plugin, found)
+    for one in found.get("formats", ()):
+        _by(plugin, one)
+    if not effects and not plugin.formats:
         why = found.get("error") or next((e["why"] for e in found.get("effects", ()) if e.get("why")), "none")
         plugin.state, plugin.code = (EMPTY, "") if why == "none" else (BROKEN, why)
         plugin.problem = found.get("said") or found.get("name") or ""
@@ -208,15 +213,20 @@ def _take_in(plugin: Plugin, found: dict) -> None:
         label = effect["name"].removesuffix("...").removesuffix("…").strip()
         plugin.filters.append(Filter(f"{plugin.id}.{name}", Given(label), None, (), "adjust" if effect.get("adjustment") else "effect",
                                      premultiplied=True, placed=True, menu=effect.get("menu", ""), owner=plugin, host=effect))
-        plugin.author = plugin.author or _COPYRIGHT.sub("", effect.get("author", "")).strip()
-        plugin.version = plugin.version or re.sub(r"^[0.]+$", "", effect.get("version", ""))
+        _by(plugin, effect)
     if len(effects) == 1:
         plugin.name, plugin.about = plugin.filters[0].label, effects[0].get("about", "")
     else:
         plugin.about = ", ".join(f.label for f in plugin.filters)
 
 
+def _by(plugin: Plugin, told: dict) -> None:
+    plugin.author = plugin.author or _COPYRIGHT.sub("", told.get("author", "")).strip()
+    plugin.version = plugin.version or re.sub(r"^[0.]+$", "", told.get("version", ""))
+
+
 def register(plugins: list) -> None:
+    file_plugins.register(plugins)
     for name in [name for name in FILTERS if name.startswith(PREFIX)]:
         del FILTERS[name]
     for plugin in plugins:

@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import ast
+import functools
+import io
 import json
 import os
 import platform
@@ -11,7 +13,7 @@ import time
 import traceback
 import zipfile
 
-from utils import session_log
+from utils import packed, session_log
 
 _EARLIER = 2
 _PACKAGES = ("PySide6", "numpy", "Pillow", "wgpu", "msgpack", "zstandard", "imageio", "requests", "pywin32")
@@ -20,16 +22,56 @@ _SECRET = re.compile(r"token|password|secret|e-?mail|session_key", re.I)
 
 _CLEAN = (
     (re.compile(r"((?:[\\/]+Users|[\\/]home)[\\/]+)(?!Public\b|Default\b|<)([^\\/\r\n\"'<>|:*?]+)", re.I), r"\1<user>"),
-    (re.compile(r"(?<![\w.+-])[\w.+-]+@[\w-]+(?:\.[\w-]+)+"), "<e-mail>"),
+    (re.compile(r"(?<![\w.+-])(?![A-Za-z]+(?:Error|Exception|Exit|Interrupt|Warning)@main\.\w)[\w.+-]+@[\w-]+(?:\.[\w-]+)+"), "<e-mail>"),
     (re.compile(r"(bearer\s+)[\w.~+/=-]+", re.I), r"\1<hidden>"),
     (re.compile(r"(?<!\w)([\"']?\w*(?:token|password|secret|session_key)\w*[\"']?\s*[:=]\s*[\"']?)[^\s\"',}&]{6,}", re.I), r"\1<hidden>"),
+    (re.compile(r"(\"licenseName\"\s*:\s*\")(?:\\.|[^\"\\])+\"", re.I), r'\1<plate>"'),
 )
+_ANYBODY = {"user", "users", "admin", "administrator", "owner", "home", "default", "public", "guest", "root", "test", "tester",
+            "desktop", "laptop", "computer", "windows", "microsoft", "linux", "ubuntu", "steam", "beam", "beamng", "drive", "skin",
+            "skins", "studio", "game", "games", "gamer", "gaming", "mods", "name", "none", "true", "false", "null", "python", "the",
+            "and", "for", "not", "localhost"}
 
 
-def clean(text: str) -> str:
+def _full_name(login: str) -> str:
+    if sys.platform != "win32":
+        import pwd
+        return pwd.getpwnam(login).pw_gecos.split(",")[0]
+    import ctypes
+    found = ctypes.POINTER(ctypes.c_wchar_p)()
+    call = ctypes.windll.netapi32.NetUserGetInfo
+    call.argtypes = [ctypes.c_wchar_p, ctypes.c_wchar_p, ctypes.c_uint32, ctypes.c_void_p]
+    if call(None, login, 10, ctypes.byref(found)):
+        return ""
+    try:
+        return found[3] or ""
+    finally:
+        ctypes.windll.netapi32.NetApiBufferFree(found)
+
+
+_CHOSEN = (r"(?<!\w)[\"']?(?:\w*author\w*|mod_name|(?:skin_)?(?:display_)?name)[\"']?\s*[:=]\s*(?P<mark>[\"'])"
+           r"(?:\\[\"']|(?!(?P=mark))[^\r\n\\/])*(?P=mark)|\bauthor\s*:[^\r\n\"'\\/]*")
+
+
+@functools.lru_cache(1)
+def _own_names():
+    login = os.environ.get("USERNAME") or os.environ.get("USER") or ""
+    try:
+        full = _full_name(login) if login else ""
+    except Exception as e:
+        print(f"[DEBUG] problem_report: no full name: {type(e).__name__}")
+        full = ""
+    names = {login, full, *full.split(), os.environ.get("COMPUTERNAME") or platform.node()}
+    names = sorted((re.escape(n) for n in names if len(n) >= 3 and n.lower() not in _ANYBODY and not n.isdigit()),
+                   key=len, reverse=True)
+    return re.compile(rf"(?P<chosen>{_CHOSEN})|(?<![^\W\d_])(?:{'|'.join(names)})(?![^\W\d_])", re.I) if names else None
+
+
+def clean(text: str, names_too: bool = True) -> str:
     for pattern, instead in _CLEAN:
         text = pattern.sub(instead, text)
-    return text
+    names = _own_names() if names_too else None
+    return names.sub(lambda found: found["chosen"] or "<user>", text) if names else text
 
 
 def _registry(path: str, *names) -> list:
@@ -238,7 +280,7 @@ def _asked(what) -> str:
 
 def computer() -> str:
     return clean("\n".join([
-        f"BeamSkin Studio {_asked(_version)}, {'.exe' if getattr(sys, 'frozen', False) else 'Python files'}",
+        f"BeamSkin Studio {_asked(_version)}, {packed.ending() if packed.one_file() else 'Python files'}",
         _asked(_system), f"Graphics: {_asked(_graphics_cards)}", f"3D preview: {_asked(_preview)}"]))
 
 
@@ -394,20 +436,24 @@ How to read this report:
   * Lines of the log: [USER] what the user did, [NOTICE] what the program told the user, [WARNING] and
     [ERROR] problems, [UNCAUGHT] errors nobody caught, [DEBUG] everything else. Names in brackets after
     the time are threads. "from X in a (file:line) < b (...)" means: X happened in a, which b had called.
-  * <user>, <e-mail>, <hidden> and <player> stand for what was taken out.
+  * <user>, <plate>, <e-mail>, <hidden> and <player> stand for what was taken out.
 
 More in this .zip file:
 {files}"""
 
 _FILES = (
     ("log.txt", "the whole log of the session in which the report was made"),
-    ("log_1.txt, log_2.txt", "those of the two sessions before, the newer one first"),
+    ("log_1.txt, log_2.txt", "those of the sessions before, the newest one first"),
     ("*_native.txt", "what Qt, the graphics driver and Python wrote at a crash or when the window hung"),
     ("beamng_log.txt", "what the game wrote about mods, materials and errors, the last two times it ran"),
-    ("project.json", "the open project (without images), and project_files.txt: are its files there, what are they"),
+    ("project.json", "the project"),
+    ("files/", "its skin files without their hidden texts, large ones as scaled down copies. Not those that are"
+               "\n                          the same in the mod"),
+    ("project_files.txt", "about these files: are they there, what are the user's own ones, what was scaled down"),
+    ("project_file.txt", "instead of these, a saved project that the program cannot read: the file as it is"),
     ("mod/, mod_files.txt", "the finished mod with textures of at most 4K, or mod_error.txt: why it could not be made"),
     ("app_files.txt", "checksums of the program's files, to see whether they are those of the published version"),
-    ("window_1.png", "what the windows looked like"),
+    ("window_1.png", "what the windows looked like, with names and folders covered"),
 )
 
 
@@ -416,10 +462,23 @@ def _causes(findings, with_project: bool) -> str:
         return "(not looked for)"
     return "\n".join(f"[{f.level}] {f.key}: {f.detail}" + (f"\n    The user was told: {f.text}" if f.text and f.level != "info" else "")
                      for f in findings) or "(none: the folders, disk space and memory look right" + (
-        ", and so do the textures, templates, installed mod and other mods)" if with_project else "; no project was open)")
+        ", and so do the textures, templates, installed mod and other mods)" if with_project else "; no project is in this report)")
 
 
-def summary(note: str = "", logs=None, projects=(), findings=None) -> str:
+def _which(with_project: bool, saved: str) -> str:
+    if not saved:
+        return "The one that was open." if with_project else "(none)"
+    about = os.stat(saved)
+    text = (f"A saved one the user chose for this report, not the one that was open:\n{saved}\n"
+            f"{about.st_size / 1024:.1f} KB, last saved {time.strftime('%Y-%m-%d %H:%M:%S', time.localtime(about.st_mtime))}")
+    try:
+        read_project(saved)
+    except Exception as e:
+        text += f"\nThe program cannot read it, see project_file.txt: {type(e).__name__}: {e}"
+    return text
+
+
+def summary(note: str = "", logs=None, projects=(), findings=None, saved: str = "", start: str = "") -> str:
     if logs is None:
         logs = _logs()
     settings = _asked(lambda: json.dumps(_settings(), indent=2, ensure_ascii=False))
@@ -454,8 +513,12 @@ def summary(note: str = "", logs=None, projects=(), findings=None) -> str:
         return "\n".join(f"{len(e.times)} x  {e.text[0][:300]}" + (f"\n     {e.text[1].strip()[:300]}" if len(e.text) > 1 else "")
                          + f"\n     last: {e.times[-1]}" for e in found[:40]) or "(none)"
 
+    of_start = next((name[:-4] for name, log, _native in logs[1:] if session_log.ONLY_HELP not in log[:2000]), "missing")
     parts = [
         ("What happened, in the user's words", note.strip() or "(nothing written)"),
+        *([("THE PROGRAM DOES NOT START", f"{start}\nThe log of that start is {of_start}.txt, and {of_start}_native.txt (if there is one) says where "
+            "it was at the end.\nlog.txt is only about the window that made this report.")] if start else []),
+        ("Project in this report", _asked(lambda: _which(any(projects), saved))),
         ("Likely causes", _asked(lambda: _causes(findings, any(projects)))),
         ("Errors", _asked(lambda: of_logs(False))),
         *((f"What the user did{'' if name == 'log.txt' else f' before the crash ({name})'}", _asked(lambda log=log: _did(log)) or "(nothing noted)")
@@ -475,15 +538,15 @@ def summary(note: str = "", logs=None, projects=(), findings=None) -> str:
     return clean(head + "\n\n\n".join(f"{title}\n{'-' * len(title)}\n{text}" for title, text in parts)) + "\n"
 
 
-def names_of_errors(most: int = 5) -> list:
-    return [clean(e.name) for e in errors([("log.txt", session_log.text(), "")]) if not e.warning and "@" in e.name][:most]
+def names_of_errors(most: int = 5, log: str = "") -> list:
+    return [clean(e.name) for e in errors([("log.txt", log or session_log.text(), "")]) if not e.warning and "@" in e.name][:most]
 
 
-def _logs() -> list:
+def _logs(earlier: int = _EARLIER) -> list:
     found = []
     if session_log.path() or session_log.text():
         found.append(("log.txt", session_log.text(), session_log.native_text()))
-    for number, path in enumerate(session_log.earlier()[:_EARLIER], 1):
+    for number, path in enumerate(session_log.earlier()[:earlier], 1):
         try:
             found.append((f"log_{number}.txt", session_log.read(path), session_log.native_text(path)))
         except OSError as e:
@@ -491,7 +554,59 @@ def _logs() -> list:
     return found
 
 
-def _files_of(project) -> str:
+def read_project(path: str) -> dict:
+    from core.skin_maker.texture_places import mend
+    with open(path, encoding="utf-8") as f:
+        project = json.load(f)
+    if not isinstance(project, dict) or not isinstance(project.get("cars"), dict):
+        raise ValueError("not a project: it has no vehicles in it")
+    mend(project["cars"])
+    return project
+
+
+def _as_it_is(path: str, most: int = 1 << 22) -> str:
+    with open(path, encoding="utf-8", errors="replace") as f:
+        text = f.read(most)
+    return text if text.lstrip("\ufeff \r\n\t").startswith("{") and '"cars"' in text else "This file is not a project.\n"
+
+
+_TAKEN = (".dds", ".png", ".jpg", ".jpeg", ".tga", ".bmp", ".webp", ".pc")
+
+
+def _take(z: zipfile.ZipFile, path: str, folder: str, most: int, in_mod: dict) -> str:
+    from core import bare_picture, report_mod
+    stem, kind = os.path.splitext(os.path.basename(path))
+    stem = re.sub("[<>]", "", clean(stem))
+    name, number, there = f"files/{stem}{kind}", 1, {n.lower() for n in z.namelist()}
+    while name.lower() in there:
+        number += 1
+        name = f"files/{stem} ({number}){kind}"
+    if kind.lower() == ".pc":
+        with open(path, encoding="utf-8", errors="replace") as f:
+            z.writestr(name, clean(f.read(1 << 22)))
+        return f"\n          {name}"
+    done, source, small, bare = "", path, os.path.join(folder, "small" + kind), os.path.join(folder, "bare" + kind)
+    try:
+        done = report_mod.shrink(path, most, small)
+        source = small if done else path
+    except Exception as e:
+        done = f"cannot be scaled down ({type(e).__name__}: {e})"
+    if done:
+        with open(path, "rb") as f:
+            start = f.read(148)
+        done += f"\n            the user's file starts with {(start if start.startswith(b'DDS ') else start[:4]).hex()}"
+    if source == path and done and os.path.getsize(path) > most * most:
+        return f"\n          LEFT OUT, {done}"
+    gone = bare_picture.write(source, bare)
+    same = in_mod.get(report_mod.number_of(bare)) if in_mod else None
+    if same:
+        name = f"the same file as {same} in the mod"
+    else:
+        z.write(bare, name)
+    return f"\n          {name}: {done or 'the same picture'}" + (f"\n            without {', '.join(gone)}" if gone else "")
+
+
+def _files_of(project, z: zipfile.ZipFile, folder: str, most: int, in_mod: dict) -> str:
     from core.self_check import paths_in, texture_problem
     paths = paths_in(project)
     lines = []
@@ -512,7 +627,16 @@ def _files_of(project) -> str:
                 why = _asked(lambda: texture_problem(path))
                 if why:
                     kind += f", NOT USABLE IN THE GAME: {why}"
-        lines.append(f"ok        {path}  ({kind})")
+        taken = ""
+        if most and os.path.isfile(path) and path.lower().endswith(_TAKEN):
+            try:
+                taken = _take(z, path, folder, most, in_mod)
+            except Exception as e:
+                print(f"[WARNING] problem_report: {path} is left out: {type(e).__name__}: {e}")
+                taken = f"\n          LEFT OUT, {type(e).__name__}: {e}"
+        lines.append(f"ok        {path}  ({kind}){taken}")
+    if not most:
+        lines.insert(0, "(only described: the report would be too large with these files)")
     return "\n".join(lines) + "\n"
 
 
@@ -527,22 +651,23 @@ def _place() -> str:
     return session_log.folder()
 
 
-def _add_mod(z: zipfile.ZipFile, project: dict) -> Exception | None:
+def _add_mod(z: zipfile.ZipFile, project: dict, most: int) -> tuple:
     from core import report_mod
     try:
         with report_mod.working_folder() as folder:
-            z.writestr("mod_files.txt", clean(report_mod.make(project, z, folder)))
+            files, textures = report_mod.make(project, z, folder, most)
+            z.writestr("mod_files.txt", clean(files))
     except Exception as e:
         print(f"[WARNING] problem_report: the mod is left out: {type(e).__name__}: {e}")
         z.writestr("mod_error.txt", clean(traceback.format_exc()))
-        return e
-    return None
+        return {}, e
+    return textures, None
 
 
 def _app_files() -> str:
     import hashlib
-    if getattr(sys, "frozen", False):
-        return "This is the .exe: its files cannot be changed by themselves.\n"
+    if packed.one_file():
+        return f"This is the {packed.ending()}: its files cannot be changed by themselves.\n"
     base, lines = os.path.dirname(os.path.dirname(os.path.abspath(__file__))), []
     for top in ("", "core", "gui", "utils", "launchers-scripts"):
         for root, folders, names in os.walk(os.path.join(base, top)):
@@ -584,41 +709,73 @@ def _add(z: zipfile.ZipFile, name: str, what) -> None:
         print(f"[WARNING] problem_report: {name} is left out: {type(e).__name__}: {e}")
 
 
-def write(note: str = "", project=None, pictures=(), folder: str = "", mod_of=None, no_mod=lambda problem: None,
-          findings=None) -> str:
-    name = f"BeamSkinStudio_report_{time.strftime('%Y-%m-%d_%H-%M-%S')}.zip"
-    path = os.path.join(folder or _place(), name)
+def write(note: str = "", project=None, pictures=(), folder: str = "", no_mod=lambda problem: None, findings=None,
+          saved: str = "", start: str = "", most: int = 4096) -> str:
+    name = f"BeamSkinStudio_report_{time.strftime('%Y-%m-%d_%H-%M-%S')}"
+    path, number = os.path.join(folder or _place(), name + ".zip"), 1
+    while os.path.exists(path):
+        number += 1
+        path = os.path.join(os.path.dirname(path), f"{name}_{number}.zip")
     try:
         with zipfile.ZipFile(path, "w", zipfile.ZIP_DEFLATED, compresslevel=6) as z:
-            if mod_of:
-                problem = _add_mod(z, mod_of)
+            in_mod = {}
+            if project:
+                in_mod, problem = _add_mod(z, project, most)
                 if problem is not None:
                     no_mod(problem)
             if findings is None:
                 try:
                     from core import self_check
-                    findings = self_check.check(project or mod_of)
+                    findings = self_check.check(project)
                 except Exception as e:
                     print(f"[WARNING] problem_report: not checked: {type(e).__name__}: {e}")
-            logs = _logs()
-            z.writestr("report.txt", "\ufeff" + summary(note, logs, (project, mod_of), findings))
+            logs = _logs(_EARLIER + bool(start))
+            z.writestr("report.txt", "\ufeff" + summary(note, logs, (project,), findings, saved, start))
             for log_name, log, native in logs:
                 z.writestr(log_name, clean(log))
                 if native.strip():
                     z.writestr(log_name[:-4] + "_native.txt", clean(native))
-            _add(z, "beamng_log.txt", lambda: _game_log((project, mod_of)))
+            _add(z, "beamng_log.txt", lambda: _game_log((project,)))
             _add(z, "app_files.txt", _app_files)
             if project:
                 _add(z, "project.json", lambda: json.dumps(project, indent=2, ensure_ascii=False, default=str))
-                _add(z, "project_files.txt", lambda: _files_of(project))
+                from core import report_mod
+                with report_mod.working_folder() as folder:
+                    _add(z, "project_files.txt", lambda: _files_of(project, z, folder, most, in_mod))
+            elif saved:
+                _add(z, "project_file.txt", lambda: _as_it_is(saved))
             for number, picture in enumerate(pictures, 1):
-                z.writestr(f"window_{number}.png", picture, compress_type=zipfile.ZIP_STORED)
+                kind = "png"
+                if most < 4096:
+                    from PIL import Image
+                    smaller = io.BytesIO()
+                    Image.open(io.BytesIO(picture)).convert("RGB").save(smaller, "JPEG", quality=85)
+                    kind, picture = "jpg", smaller.getvalue()
+                z.writestr(f"window_{number}.{kind}", picture, compress_type=zipfile.ZIP_STORED)
     except BaseException:
         if os.path.exists(path):
             os.remove(path)
         raise
     print(f"[DEBUG] problem_report: {path} ({os.path.getsize(path)} bytes)")
     return path
+
+
+def write_smaller(path: str, limit: int, **asked) -> tuple:
+    with zipfile.ZipFile(path) as z:
+        skins = sum(i.compress_size for i in z.infolist() if i.filename.startswith(("files/", "mod/")))
+    rest, steps = os.path.getsize(path) - skins, [2048, 1024, 512, 0]
+    while steps[0] and rest + skins * (steps[0] / 4096) ** 2 > limit:
+        steps.pop(0)
+    for most in steps:
+        new = write(**asked, most=most)
+        if os.path.getsize(new) <= limit or not most:
+            break
+        os.remove(new)
+    try:
+        os.remove(path)
+    except OSError as e:
+        print(f"[DEBUG] problem_report: the larger one stays: {e}")
+    return new, most
 
 
 def show_in_folder(path: str) -> None:

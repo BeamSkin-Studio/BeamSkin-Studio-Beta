@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import math
-import os
 from typing import Callable, Optional
 
 import numpy as np
@@ -11,7 +10,8 @@ from PySide6.QtWidgets import (QButtonGroup, QCheckBox, QComboBox, QGridLayout, 
                                QVBoxLayout, QWidget)
 
 from core import names
-from core.skin_maker import dds, depth, fast, mod_export, patterns
+from core.localization import t
+from core.skin_maker import dds, depth, fast, patterns, project_files
 from core.skin_maker.selection import color_mask
 from core.skin_maker.tiles import MAX_SIDE, image_of, straight
 from gui.components.dialog_kit import DialogShell, accent_button, outline_button
@@ -28,6 +28,7 @@ class Sheet(DialogShell):
         self.rows = QVBoxLayout(self.form)
         self.rows.setContentsMargins(0, 0, 0, 0)
         self.rows.setSpacing(12)
+        self._names: list = []
         self.body.addWidget(self.form)
         self.note = QLabel()
         self.note.setWordWrap(True)
@@ -42,6 +43,8 @@ class Sheet(DialogShell):
         self.footer.addWidget(self.ok, 1)
 
     def finish(self) -> None:
+        for name in self._names:
+            name.setFixedWidth(max(120, *(one.sizeHint().width() for one in self._names)))
         self.rows.addWidget(self.note)
         self.add_footer()
 
@@ -49,7 +52,7 @@ class Sheet(DialogShell):
         line = QHBoxLayout()
         line.setSpacing(8)
         name = dim_label(label)
-        name.setFixedWidth(120)
+        self._names.append(name)
         line.addWidget(name)
         for widget in widgets:
             line.addWidget(widget, 1 if isinstance(widget, (QLineEdit, QComboBox)) else 0)
@@ -119,7 +122,7 @@ class NewDialog(Sheet):
         w, h = self.width_.value(), self.height_.value()
         good = dds.is_power_of_two(w) and dds.is_power_of_two(h)
         self.tell("" if good else L("The game needs sides like 1024, 2048 or 4096. The export will be scaled to {width} × {height}.",
-                                    width=mod_export.export_size(w, h)[0], height=mod_export.export_size(w, h)[1]), "warning")
+                                    width=project_files.export_size(w, h)[0], height=project_files.export_size(w, h)[1]), "warning")
 
 
 class SizeDialog(Sheet):
@@ -196,66 +199,66 @@ class NameDialog(Sheet):
         self.name.selectAll()
 
 
-class ModDialog(Sheet):
+class ProjectDialog(Sheet):
 
-    def __init__(self, parent, targets: list, car_name: str, mod_name: str, skin_name: str, chosen: Optional[str], colorable: bool,
+    def __init__(self, parent, vehicle: str, skins: list, chosen: Optional[dict], name: str, colorable: bool, stays_white: Callable,
                  speed: str = dds.MEDIUM):
-        super().__init__(parent, L("Save to mod"), L("Save to mod"), 520, icon="🚀",
-                         subtitle=car_name)
-        self.targets = targets
+        super().__init__(parent, L("Use in project"), L("Add to project"), 520, icon="🎨", subtitle=vehicle)
+        self.vehicle, self.skins, self.colorable, self.stays_white = vehicle, skins, colorable, stays_white
+        self.names = [skin.get("name", "") for skin in skins]
         self.where = QComboBox()
-        self.where.addItem(L("New skin"), None)
-        for target in targets:
-            self.where.addItem(f"{target.mod}  ›  {target.name}", target)
-            if chosen and os.path.normcase(target.folder) == os.path.normcase(chosen):
+        self.where.addItem(L("New skin"))
+        for skin in skins:
+            self.where.addItem(skin.get("name", ""))
+            if skin is chosen:
                 self.where.setCurrentIndex(self.where.count() - 1)
-        self.row(L("Save into"), self.where)
-        self.mod, self.skin = QComboBox(), QLineEdit(skin_name)
-        self.mod.setEditable(True)
-        for name in dict.fromkeys([mod_name, *(t.mod for t in targets)]):
-            if name:
-                self.mod.addItem(name)
-        self.mod.setCurrentText(mod_name or L("My live skins"))
-        self.skin.setPlaceholderText(L("Name in the game"))
-        self.new_rows = [self.row(L("Mod"), self.mod), self.row(L("Skin name"), self.skin)]
+        self.row(L("Skin"), self.where)
+        self.skin = QLineEdit(name)
+        self.new_row = self.row(L("Skin name"), self.skin)
+        self.row(L("Goes into"), QLabel(t("project.base_Color_Map") + " + " + t("project.color_Palette_Map") if colorable else t("project.dds_texture")))
         self.speed = QComboBox()
         for text, value in speeds():
             self.speed.addItem(text, value)
         self.speed.setCurrentIndex(max(0, self.speed.findData(speed)))
-        if self.speed.count() > 1:
+        if self.speed.count() > 1 and not colorable:
             self.row(L("Compression speed"), self.speed)
-        self.colorable = colorable
         self.where.currentIndexChanged.connect(self._look)
         self.skin.textChanged.connect(self._look)
-        self.mod.currentTextChanged.connect(self._look)
         self.finish()
         self._look()
+        if self.target() is None:
+            self.skin.setFocus()
+            self.skin.selectAll()
 
-    def target(self):
-        return self.where.currentData()
+    def target(self) -> Optional[dict]:
+        return self.skins[self.where.currentIndex() - 1] if self.where.currentIndex() > 0 else None
+
+    def name(self) -> str:
+        return names.clean(self.skin.text())
 
     def _look(self, *_args) -> None:
-        target = self.target()
-        for line in self.new_rows:
-            for i in range(line.count()):
-                if line.itemAt(i).widget() is not None:
-                    line.itemAt(i).widget().setVisible(target is None)
-        mod, skin = self.mod.currentText(), self.skin.text()
-        good = target is not None or bool(skin.strip() and mod.strip())
-        why = "" if target is not None else (mod.strip() and names.problem(mod)) or (skin.strip() and names.problem(skin))
+        skin, name = self.target(), self.name()
+        for i in range(self.new_row.count()):
+            if self.new_row.itemAt(i).widget() is not None:
+                self.new_row.itemAt(i).widget().setVisible(skin is None)
+        other = names.same_folder(name, self.names) if skin is None and name else ""
+        why = names.taken(name, other, self.vehicle) if other else names.problem(name) if skin is None and name else ""
         if why:
             self.tell(why, "warning")
-            good = False
-        elif target is None:
-            self.tell(L("Makes the skin in the game’s folder for unpacked mods. The game shows it after you reload the vehicle (Ctrl+R)."))
-        elif self.colorable and not target.colorable:
-            self.tell(L("This skin has no paint mask. Make a new skin for a colorable one."), "warning")
-            good = False
         else:
-            self.tell(L("Only the picture is replaced: {files}. JBeam and materials stay as they are.",
-                        files=", ".join(dict.fromkeys(os.path.basename(f) for f in target.files.values()))), "warning")
-        self.ok.setEnabled(good)
-        self.ok.setText(L("Create") if target is None else L("Replace the picture"))
+            if skin is None:
+                text = L("Adds the skin to your project. Generate Mod on the Project page then puts it in the game.")
+            elif bool(skin.get("is_colorable")) == self.colorable:
+                text = L("Replaces the picture of this skin. Its other settings stay as they are.")
+            elif self.colorable:
+                text = L("This skin had a DDS texture until now and becomes colorable. Its other settings stay as they are.")
+            else:
+                text = L("This skin was colorable until now and gets a DDS texture instead. Its other settings stay as they are.")
+            if self.stays_white(skin or {}):
+                text += " " + L("This vehicle has two textures. The one that is not open here stays white.")
+            self.tell(text)
+        self.ok.setEnabled(not why and (skin is not None or bool(name)))
+        self.ok.setText(L("Add to project") if skin is None else L("Replace the picture"))
 
 
 class KeysDialog(Sheet):

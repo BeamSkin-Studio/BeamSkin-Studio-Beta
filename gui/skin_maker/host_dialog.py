@@ -26,7 +26,10 @@ def reason(code: str, kind: str = "", said: str = "") -> str:
         "start": L("The part of the Skin Maker that runs plugins did not start. An antivirus program may have stopped it."),
         "part": L("The part of the Skin Maker that runs plugins is missing or damaged. Download the app again."),
         "crashed": L("The plugin crashed. Your skin is as it was."),
-        "late": L("The plugin did not answer in time."), "windows": L("Plugins of this kind only run on Windows."),
+        "late": L("The plugin did not answer in time."), "wine": L("It needs Wine, which is not installed. Get it with your package manager, or Proton with Steam, and then reload the plugins."),
+        "wine32": L("It is a 32-bit plugin, and the 32-bit part of Wine is missing. Get it with your package manager. On Ubuntu and Debian it is called wine32."),
+        "gimp2": L("It needs GIMP 2.10, which is not installed here. You can get it at gimp.org."), "gimp3": L("It needs GIMP 3, which is not installed here. You can get it at gimp.org."),
+        "gpu": L("It works with the graphics card, and Wine can’t use yours. Look whether the driver of your graphics card is installed, with OpenGL."),
         "api": L("It uses something of Paint.NET that the Skin Maker does not have yet."),
         "kind": L("It is not a filter. Plugins of this kind only work in Photoshop itself."),
         "mode": L("It does not work with color pictures."), "bits": L("It was made for another kind of computer."),
@@ -83,6 +86,8 @@ class HostDialog(LiveDialog):
             self.session.document.touch(tile_rect(*self._fresh.popleft()), self.layer.channel, self.layer)
 
     def _again(self, _on: bool = True) -> None:
+        if self.op is None:
+            return
         self._since, old = monotonic(), self.live
         if self.preview.isChecked() and self.kind == hosting.PAINTNET:
             self.live = Progressive(self.op, lambda key, level, fresh=self._fresh: fresh.append((key, level)), old)
@@ -100,7 +105,8 @@ class HostDialog(LiveDialog):
         if self.live is not None:
             self.live.stop()
         self.shown = self.live if result else None
-        self.layer.live = None
+        if self.layer is not None:
+            self.layer.live = None
         if self._touched and not result:
             self.session.document.touch(QRect(self.op.region), self.layer.channel, self.layer)
         super().done(result)
@@ -115,6 +121,7 @@ class WorkingDialog(HostDialog):
         column.setContentsMargins(16, 14, 16, 14)
         column.setSpacing(12)
         text = QLabel(L("“{name}” has opened a window of its own.", name=label) + " " + (
+            L("The file is saved when you confirm it there.") if op is None else
             L("What you change there is shown here.") if kind == hosting.PAINTNET else L("The result is shown here when you confirm it there.")))
         text.setWordWrap(True)
         text.setMinimumWidth(320)
@@ -123,7 +130,7 @@ class WorkingDialog(HostDialog):
         column.addWidget(self.bar)
         column.addLayout(self.buttons())
         self.ok.hide()
-        self.preview.setVisible(kind == hosting.PAINTNET)
+        self.preview.setVisible(kind == hosting.PAINTNET and op is not None)
         self.preview.toggled.connect(self._again)
         self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating)
         self._timer.start()
@@ -132,10 +139,11 @@ class WorkingDialog(HostDialog):
         pass
 
     def _hear(self, one: dict) -> None:
-        if "progress" in one:
+        part = one.get("progress", one.get("part"))
+        if part is not None:
             self.bar.setRange(0, 100)
-            self.bar.setValue(round(one["progress"]))
-            self.bar.setVisible(0 < one["progress"] < 100)
+            self.bar.setValue(round(part))
+            self.bar.setVisible(0 < part < 100)
 
 
 def _whole(rgb: str, alpha: Optional[int]) -> int:
@@ -149,12 +157,12 @@ def _whole(rgb: str, alpha: Optional[int]) -> int:
 @sound
 class PluginSettings(HostDialog):
 
-    def __init__(self, window, label: str, layer, op, job, waiting: list):
+    def __init__(self, window, label: str, layer, op, job, waiting: list, owner=None):
         told = next(one["controls"] for one in waiting if "controls" in one)
         super().__init__(window, told["title"] or label, label, hosting.PAINTNET, layer, op, job, waiting)
         self.values, self._usual, self._fields, self._changed = {}, {}, {}, {}
-        self._closing, self._asked_at = False, monotonic()
-        plugin = getattr(op, "owner", None)
+        self._closing, self._asked_at = False, monotonic() if op is not None else 0.0
+        plugin = owner or getattr(op, "owner", None)
         column = QVBoxLayout(self)
         column.setContentsMargins(16, 14, 16, 14)
         column.setSpacing(12)
@@ -187,7 +195,8 @@ class PluginSettings(HostDialog):
             help_ = QPushButton(L("Help"))
             help_.clicked.connect(lambda: self._help(told.get("help", "")))
             more.append(help_)
-        column.addLayout(self.buttons(*more))
+        column.addLayout(self.buttons(*more, ok=L("Export") if op is None else ""))
+        self.preview.setVisible(op is not None)
         self.preview.toggled.connect(self._again)
         self.ok.clicked.disconnect()
         self.ok.clicked.connect(self._confirm)
@@ -457,7 +466,7 @@ class PluginSettings(HostDialog):
         if not self._changed or self._closing:
             return
         some, self._changed = self._changed, {}
-        self._asked_at = monotonic()
+        self._asked_at = monotonic() if self.op is not None else 0.0
         self.job.tell(do="set", values=some)
 
     def _reset(self) -> None:
@@ -495,6 +504,9 @@ class PluginSettings(HostDialog):
             if one["whole"]:
                 self._asked_at = 0.0
             self._say("")
+        elif "part" in one:
+            self.bar.setRange(0, 100)
+            self.bar.setValue(round(one["part"]))
         elif "trouble" in one:
             self._asked_at = 0.0
             told = one["trouble"]

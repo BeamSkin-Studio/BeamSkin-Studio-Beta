@@ -452,6 +452,9 @@ class VehicleFS:
         self._lock = threading.RLock()
         self._isdir: dict[int, bool] = {}
         self._mtimes: dict[int, tuple] = {}
+        self._lenders: dict[str, int] = {}
+        self._borrowed: dict[str, tuple] = {}
+        self._nowhere: set[str] = set()
 
     def _wanted(self, vpath: str) -> bool:
         return vpath.lower().startswith(self._prefixes)
@@ -460,6 +463,8 @@ class VehicleFS:
         entries: dict[str, tuple] = {}
         members: dict[tuple, _Member] = {}
         for ri, root in enumerate(self._roots):
+            if ri in self._lenders.values():
+                continue
             try:
                 kind = _kind(root)
                 if kind == "folder":
@@ -479,6 +484,8 @@ class VehicleFS:
                 print(f"[WARNING] model_preview.vehicle_fs: cannot read {root}: {type(e).__name__}: {e}")
         self._members.update(members)
         self._sorted = (entries, sorted(entries))
+        for low, entry in self._borrowed.items():
+            entries.setdefault(low, entry)
         return entries
 
     def _all(self) -> dict:
@@ -489,16 +496,18 @@ class VehicleFS:
         return self._entries
 
     def add_root(self, root: str) -> bool:
-        if not root or not os.path.exists(root) or root in self._roots:
+        if not root or not os.path.exists(root) or root in self.roots:
             return False
         with self._lock:
             self._roots.append(root)
             self._entries = None
+            self._nowhere.clear()
         return True
 
     @property
     def roots(self) -> list[str]:
-        return list(self._roots)
+        lenders = set(self._lenders.values())
+        return [root for ri, root in enumerate(self._roots) if ri not in lenders]
 
     def files(self, prefix: str, ext: str = "", recursive: bool = True) -> list[str]:
         pl, el = prefix.lower(), ext.lower()
@@ -523,6 +532,36 @@ class VehicleFS:
 
     def exists(self, vpath: str) -> bool:
         return vpath.lower() in self._all()
+
+    def borrow(self, vpath: str) -> bool:
+        low = vpath.lower()
+        if low in self._all():
+            return True
+        folders = low.split("/", 2)
+        if len(folders) < 3 or folders[0] != "vehicles" or low in self._nowhere:
+            return False
+        game = next((os.path.dirname(root) for root in self._roots
+                     if os.path.basename(root).lower() == "common.zip"), "")
+        root = os.path.join(game, folders[1] + ".zip")
+        info = None
+        if game and folders[1] != "common" and os.path.isfile(root):
+            try:
+                info = _by_name(root).get(low)
+            except (OSError, zipfile.BadZipFile) as e:
+                print(f"[WARNING] model_preview.vehicle_fs: cannot read {root}: {type(e).__name__}: {e}")
+        if info is None:
+            self._nowhere.add(low)
+            return False
+        with self._lock:
+            ri = self._lenders.get(root)
+            if ri is None:
+                self._lenders[root] = ri = len(self._roots)
+                self._roots.append(root)
+            entry = ri, info.filename, info.filename.replace("\\", "/").lstrip("/")
+            self._members[ri, info.filename] = info
+            self._borrowed[low] = entry
+            self._all().setdefault(low, entry)
+        return True
 
     def _is_folder(self, ri: int) -> bool:
         is_dir = self._isdir.get(ri)
@@ -759,12 +798,41 @@ class VehicleFS:
             self._files.clear()
 
 
+def chosen_install() -> str:
+    try:
+        from core.settings import app_settings
+        return app_settings.get("beamng_install") or ""
+    except ImportError:
+        return ""
+
+
 def find_beamng_content() -> str:
-    return _find_content(os.environ.get("BEAMNG_CONTENT", "").strip())
+    return _find_content(chosen_install(), os.environ.get("BEAMNG_CONTENT", "").strip())
 
 
 @for_a_moment
-def _find_content(env: str) -> str:
+def _find_content(chosen: str, env: str) -> str:
+    guess = _guess_content(env)
+    content = os.path.normpath(os.path.join(chosen, "content")) if chosen else ""
+    if not content or not holds_vehicles(content):
+        return guess
+    try:
+        if guess and os.path.samefile(content, guess):
+            return guess
+    except OSError:
+        pass
+    return content
+
+
+def holds_vehicles(content: str) -> bool:
+    try:
+        with os.scandir(os.path.join(content, "vehicles")) as files:
+            return any(file.name.lower().endswith(".zip") for file in files)
+    except OSError:
+        return False
+
+
+def _guess_content(env: str) -> str:
     if env and os.path.isdir(env):
         return env
     steam_roots = [

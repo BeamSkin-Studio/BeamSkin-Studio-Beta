@@ -1148,7 +1148,7 @@ class ModelPreviewPanel(QWidget):
         return self._sources[0] if self._sources else None
 
     def _configs_key(self):
-        return (self._carid or "", self._variant or "")
+        return (self._carid or "", self._variant or "", env_mod.chosen_install())
 
     def _submit_configs_job(self, force: bool = False):
         if not self._carid:
@@ -1306,7 +1306,7 @@ class ModelPreviewPanel(QWidget):
             return
         view = self.config_list.viewport().rect()
         keys = []
-        for key in self._rows_to_make:
+        for key in list(self._rows_to_make):
             item = self._config_rows.get(key)
             if item is not None and not item.isHidden() and self.config_list.visualItemRect(item).intersects(view):
                 keys.append(key)
@@ -1866,6 +1866,8 @@ class ModelPreviewPanel(QWidget):
         self._variant = variant
         self._extra_roots = extra_roots
         self._store_id = carid + (f"__{variant}" if variant else "")
+        if hasattr(self.viewport3d, "set_environment"):
+            self.viewport3d.set_environment(self._env_id)
 
         self._invalidate_load()
         self._sources = []

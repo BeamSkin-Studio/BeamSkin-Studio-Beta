@@ -624,9 +624,9 @@ class LayersPanel(QWidget):
                     with QPainter(made) as p:
                         p.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
                         p.fillRect(QRectF(made.width() - 26, made.height() - 26, 26, 26), QColor(0, 0, 0, 170))
-                        name = "pen" if layer.settings.get("shape") == "path" else layer.content
+                        name = "pen" if layer.settings.get("shape") == "path" else {"smart": "new"}.get(layer.content, layer.content)
                         p.drawPixmap(QRectF(made.width() - 25, made.height() - 25, 24, 24), pixmap(
-                            name if name in ("text", "shape", "pen") else "vector", "#ffffff", 20), QRectF(0, 0, 40, 40))
+                            name if name in ("text", "shape", "pen", "new") else "vector", "#ffffff", 20), QRectF(0, 0, 40, 40))
                 made.setDevicePixelRatio(2)
                 there[(layer.id, "thumb")] = made
             if layer.mask is not None:
@@ -737,6 +737,8 @@ class LayersPanel(QWidget):
             self.rename_active()
         elif isinstance(layer, VectorLayer) and layer.content == "text" and part == "thumb":
             window.edit_text(layer)
+        elif isinstance(layer, VectorLayer) and layer.content == "smart" and part == "thumb":
+            self.session.guarded(window.smart_edit)
         elif isinstance(layer, AdjustLayer) and part == "thumb":
             self.session.guarded(window.edit_adjustment, layer)
         elif part in ("thumb", "fx") and not isinstance(layer, AdjustLayer):
@@ -789,6 +791,7 @@ class LayersPanel(QWidget):
         names: list = ["layer_properties", "layer_rename", "layer_style", None, "layer_duplicate", "layer_merge", "layer_clip", None]
         if isinstance(layer, VectorLayer) or layer.styles:
             names.append("layer_rasterize")
+        names += ["smart_edit", "smart_replace", "smart_export", "smart_layers"] if getattr(layer, "content", "") == "smart" else ["smart_new"]
         if isinstance(layer, GroupLayer):
             names.append("layer_ungroup")
         else:

@@ -79,6 +79,9 @@ class _TemplateVFS:
             return True
         return self._vfs.exists(vpath)
 
+    def borrow(self, vpath: str) -> bool:
+        return self._vfs.borrow(vpath)
+
 
 def template_materials(dirs: Iterable[str], carid: str, vfs, load: Callable,
                        variant_keys: Iterable[str] = (), variant_dir: Optional[str] = None,

@@ -1078,7 +1078,7 @@ def warm_up(backend: str | None, env_id: str = "", gpu: bool = True) -> None:
     with _WARM_LOCK:
         for key, wanted, job, args in (
                 (("gpu", backend or "auto"), gpu, _warm_gpu, (backend,)),
-                (("env", env_id), bool(env_id), _warm_environment, (backend, env_id))):
+                (("env", env_id, envmod.chosen_install()), bool(env_id), _warm_environment, (backend, env_id))):
             if not wanted or key in _WARMING:
                 continue
             _WARMING[key] = event = threading.Event()
@@ -1088,7 +1088,7 @@ def warm_up(backend: str | None, env_id: str = "", gpu: bool = True) -> None:
 
 def _warming(backend: str | None, env_id: str) -> bool:
     with _WARM_LOCK:
-        for key in (("gpu", backend or "auto"), ("env", env_id)):
+        for key in (("gpu", backend or "auto"), ("env", env_id, envmod.chosen_install())):
             event = _WARMING.get(key)
             if event is not None and not event.is_set():
                 return True
@@ -1242,6 +1242,7 @@ class WgpuViewport(QWidget):
         self._mat_groups: dict = {}
         self._frame_bg = None
         self._env_id = envmod.get_preference()
+        self._env_install = envmod.chosen_install()
         self._env_dirty = True
         self._env_tex = None
         self._env_view = None
@@ -1317,9 +1318,11 @@ class WgpuViewport(QWidget):
     def set_environment(self, env_id: str):
         if env_id not in envmod.ENVIRONMENTS:
             env_id = envmod.DEFAULT
-        if env_id != self._env_id:
-            self._env_id = env_id
+        install = envmod.chosen_install()
+        if (env_id, install) != (self._env_id, self._env_install):
+            self._env_id, self._env_install = env_id, install
             self._env_dirty = True
+            self._scene_env = self._shadow_key = None
             warm_up(self._backend, env_id, gpu=False)
             self._invalidate()
 
@@ -2405,7 +2408,7 @@ class WgpuViewport(QWidget):
                     cache = ("window" if str(draw_key[1]).startswith(_WIN) else "layered", vpath)
                 if image is None:
                     continue
-                cache += getattr(image, "channels", 4), image.width()
+                cache += getattr(image, "channels", 4), image.width(), getattr(image, "lone", False)
                 try:
                     view = self._texture_view(image, bool(loaded.srgb.get(vpath)), cache)
                 except OSError as e:

@@ -44,14 +44,14 @@ def _save(data: dict) -> None:
     os.replace(tmp, path)
 
 
-def register(carid: str, mod_path: str) -> None:
+def register(carid: str, mod_path: str, addon: bool = False) -> None:
     if not carid or not mod_path:
         return
     mod_path = os.path.abspath(mod_path)
     with _LOCK:
         data = _load()
         existing = [p for p in data.get(carid, []) if _norm(p) != _norm(mod_path)]
-        data[carid] = [mod_path] + existing
+        data[carid] = existing + [mod_path] if addon else [mod_path] + existing
         try:
             _save(data)
         except OSError as e:

@@ -1,0 +1,24 @@
+/* What the pages of UXP panels look like before their own styles: the colours are those of the window (script_panels.py fills them in). */
+:root {
+    color-scheme: {scheme};
+    --uxp-host-background-color: {ground}; --uxp-host-text-color: {text}; --uxp-host-text-color-secondary: {faint}; --uxp-host-border-color: {line}; --uxp-host-link-text-color: {link};
+    --uxp-host-link-hover-text-color: {link}; --uxp-host-label-text-color: {text}; --uxp-host-widget-hover-background-color: {hover}; --uxp-host-widget-hover-text-color: {text}; --uxp-host-widget-hover-border-color: {accent};
+    --uxp-host-font-size: 12px; --uxp-host-font-size-smaller: 11px; --uxp-host-font-size-larger: 14px;
+    --accent: {accent}; --line: {line}; --field: {field}; --hover: {hover}; --link: {link};
+}
+html, body { height: 100%; }
+body { margin: 0; padding: 8px; box-sizing: border-box; background: {ground}; color: {text}; font: 12px {font}; overflow: auto; }
+uxp-panel { display: block; min-height: 100%; }
+button { font: inherit; font-weight: 600; color: {text}; background: transparent; border: 2px solid {line}; border-radius: 14px; min-height: 26px; padding: 2px 14px; cursor: pointer; }
+button:hover { background: {hover}; }
+button:disabled { opacity: .45; }
+input:not([type]), input[type=text], input[type=number], input[type=search], input[type=password], input[type=url], input[type=email], textarea, select {
+    font: inherit; color: {text}; background: {field}; border: 1px solid {line}; border-radius: 4px; min-height: 26px; padding: 2px 8px; box-sizing: border-box; }
+input:focus, textarea:focus, select:focus { outline: none; border-color: {accent}; }
+input[type=range], input[type=checkbox], input[type=radio] { accent-color: {accent}; }
+a { color: {link}; }
+::-webkit-scrollbar { width: 10px; height: 10px; }
+::-webkit-scrollbar-thumb { background: {line}; border-radius: 5px; border: 2px solid {ground}; }
+::-webkit-scrollbar-corner { background: transparent; }
+dialog { color: {text}; background: {ground}; border: 1px solid {line}; }
+dialog.skin-maker-alone { position: fixed; inset: 0; width: 100%; height: 100%; max-width: none; max-height: none; margin: 0; border: 0; padding: 12px; box-sizing: border-box; overflow: auto; }

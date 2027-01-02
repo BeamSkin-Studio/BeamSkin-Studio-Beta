@@ -11,7 +11,8 @@ import numpy as np
 from PySide6.QtCore import QRect
 from PySide6.QtGui import QPainterPath
 
-from core.skin_maker import depth
+from core.skin_maker import depth, fast
+from core.skin_maker.fast import loops
 from core.skin_maker.foreign import INFO, Damaged, ExtraChannel, Opened, Plainer, SavedPath, info_from, info_text, with_paint_areas
 from core.skin_maker.layers import GroupLayer, Layer, MaskLayer, PixelLayer
 from core.skin_maker.tiles import MAX_SIDE, Surface, premultiplied, straight
@@ -20,7 +21,7 @@ from core.skin_maker.work import WORKERS, run_all
 _SIDE = 64
 (_END, _COLORMAP, _ACTIVE, _FLOATING, _OPACITY, _MODE, _VISIBLE, _LOCK_ALPHA, _APPLY_MASK, _OFFSETS, _COLOR, _COMPRESSION, _GUIDES,
  _RESOLUTION, _PARASITES, _VECTORS, _LOCK_CONTENT, _GROUP, _ITEM_PATH, _GROUP_FLAGS, _LOCK_POSITION, _FLOAT_OPACITY, _COMPOSITE, _COMPOSITE_SPACE,
- _BLEND_SPACE, _FLOAT_COLOR, _PATHS) = (0, 1, 2, 5, 6, 7, 8, 10, 11, 15, 16, 17, 18, 19, 21, 25, 28, 29, 30, 31, 32, 33, 35, 36, 37, 38, 23)
+ _BLEND_SPACE, _FLOAT_COLOR, _PATHS, _SELECTED, _TATTOO) = (0, 1, 2, 5, 6, 7, 8, 10, 11, 15, 16, 17, 18, 19, 21, 25, 28, 29, 30, 31, 32, 33, 35, 36, 37, 38, 23, 4, 20)
 _OLD_MODES = ("normal", "dissolve", "normal", "multiply", "screen", "overlay", "difference", "add", "subtract", "darken", "lighten", "hue", "saturation",
               "color", "luminosity", "divide", "color_dodge", "color_burn", "hard_light", "soft_light", "grain_extract", "grain_merge", "normal")
 _NEW_MODES = {23: "overlay", 24: "hue", 25: "saturation", 26: "color", 27: "luminosity", 28: "normal", 29: "normal", 30: "multiply", 31: "screen",
@@ -178,7 +179,11 @@ def _drawable(file: _File, spot: int, form: _Format, packing: int, plain: Option
                 if not len(which):
                     continue
                 size_ = wide * tall * bpp
-                if packing == 1:
+                if packing == 1 and fast.ON:
+                    raw = loops.unpack(whole, mine[which], size_, bpp)
+                    if raw is None:
+                        raise Damaged("the texels end too early")
+                elif packing == 1:
                     low = int(mine[which].min())
                     high = min(len(whole), int(mine[which].max()) + size_ * 3 // 2 + 256)
                     raw = _unpacked(whole[low:high], mine[which] - low, size_).reshape(len(which), bpp, -1).transpose(0, 2, 1)
@@ -384,6 +389,9 @@ def read_xcf(data: bytes, progress: Callable = lambda done: None) -> Opened:
             layer.mask = MaskLayer(surface, 255 if isinstance(layer, GroupLayer) else 0, layer)
             layer.mask_on = bool(_number(own, _APPLY_MASK, 1))
         made.append((way, layer))
+        out.numbers[layer] = _number(own, _TATTOO)
+        if _ACTIVE in own:
+            out.active = layer
     tops = []
     for way, layer in made:
         parent = places.get(way[:-1]) if len(way) > 1 else None
@@ -405,10 +413,11 @@ def read_xcf(data: bytes, progress: Callable = lambda done: None) -> Opened:
         r = file.at(spot)
         size = r.ints("II")
         name, own = r.text(), r.props()
-        if 4 in own:
-            continue
         surface = Surface(width, height, 1, form.bits)
         _drawable(file, r.offset(), form, packing, None, lambda x, y, texels: surface.write(np.ascontiguousarray(texels[..., 0]), x, y), size)
+        if _SELECTED in own:
+            out.selection = surface if surface.cells else None
+            continue
         color = tuple(own[_COLOR][:3]) if _COLOR in own else (255, 0, 0)
         out.channels.append(ExtraChannel(name, surface, color, _opacity(own), bool(_number(own, _VISIBLE))))
     progress(1.0)
@@ -427,11 +436,12 @@ def _name(text: str) -> bytes:
 
 class _Out:
 
-    def __init__(self, f, picture, progress: Callable):
-        self.f, self.picture, self.progress = f, picture, progress
+    def __init__(self, f, picture, progress: Callable, pack: bool = True):
+        self.f, self.picture, self.progress, self.pack = f, picture, progress, zlib.compress if pack else lambda data, _level: bytes(data)
         self.width, self.height, self.kind = picture.width, picture.height, np.dtype("u1" if picture.bits == 8 else "<u2")
         self.pool = ThreadPoolExecutor(WORKERS, thread_name_prefix="xcf")
         self.whole = self.width * self.height <= 8192 * 8192
+        self.numbers: dict = getattr(picture, "numbers", {})
 
     def put(self, at: int, *offsets) -> None:
         here = self.f.tell()
@@ -452,8 +462,8 @@ class _Out:
             tall = min(_SIDE, height - number * _SIDE)
             band = depth.with_bits(read(QRect(box.left(), box.top() + number * _SIDE, width, tall)), 8 * self.kind.itemsize)
             if not band.any():
-                return [zlib.compress(bytes(min(_SIDE, width - x * _SIDE) * tall * bpp), 1) for x in (0, columns - 1)[:columns]] + [None]
-            return [zlib.compress(np.ascontiguousarray(band[:, x * _SIDE:(x + 1) * _SIDE], self.kind), 3) for x in range(columns)]
+                return [self.pack(bytes(min(_SIDE, width - x * _SIDE) * tall * bpp), 1) for x in (0, columns - 1)[:columns]] + [None]
+            return [self.pack(np.ascontiguousarray(band[:, x * _SIDE:(x + 1) * _SIDE], self.kind), 3) for x in range(columns)]
         offsets, at = [], f.tell()
         step = WORKERS * 4
         for begin in range(0, rows, step):
@@ -481,7 +491,7 @@ class _Out:
         f, group = self.f, isinstance(layer, GroupLayer)
         box = self._box_of(layer)
         start = f.tell()
-        props = [_prop(_FLOAT_OPACITY, "f", layer.opacity), _prop(_OPACITY, "I", round(layer.opacity * 255)), _prop(_VISIBLE, "I", layer.visible),
+        props = [_prop(_OPACITY, "I", round(layer.opacity * 255)), _prop(_FLOAT_OPACITY, "f", layer.opacity), _prop(_VISIBLE, "I", layer.visible),
                  _prop(_LOCK_CONTENT, "I", layer.lock_pixels), _prop(_LOCK_ALPHA, "I", layer.lock_alpha), _prop(_LOCK_POSITION, "I", layer.lock_position),
                  _prop(_APPLY_MASK, "I", layer.mask is not None and layer.mask_on), _prop(_OFFSETS, "ii", box.left(), box.top()),
                  _prop(_MODE, "I", _NUMBERS.get(layer.mode, 28))]
@@ -489,6 +499,8 @@ class _Out:
         props += [_prop(_COMPOSITE, "i", how), _prop(_COMPOSITE_SPACE, "i", 2 if layer.mode != "pass" else 0), _prop(_BLEND_SPACE, "i", 2 if layer.mode != "pass" else 0)]
         if group:
             props = [_prop(_GROUP), *props, _prop(_GROUP_FLAGS, "I", int(layer.open))]
+        if layer in self.numbers:
+            props.append(_prop(_TATTOO, "I", self.numbers[layer]))
         if len(way) > 1:
             props.append(_prop(_ITEM_PATH, f"{len(way)}I", *way))
         f.write(struct.pack(">III", box.width(), box.height(), 1) + _name(layer.name) + b"".join(props) + _prop(_END))
@@ -517,10 +529,10 @@ class _Out:
             out = out.united(self._box_of(child))
         return QRect(0, 0, 1, 1) if out.isEmpty() else out
 
-    def channel(self, channel: ExtraChannel) -> int:
+    def channel(self, channel: ExtraChannel, selected: bool = False) -> int:
         f, start = self.f, self.f.tell()
         f.write(struct.pack(">II", self.width, self.height) + _name(channel.name) + _prop(_OPACITY, "I", round(channel.opacity * 255))
-                + _prop(_VISIBLE, "I", channel.visible) + _prop(_COLOR, "3B", *channel.color) + _prop(_END))
+                + _prop(_VISIBLE, "I", channel.visible) + _prop(_COLOR, "3B", *channel.color) + (_prop(_SELECTED) if selected else b"") + _prop(_END))
         spot = f.tell()
         f.write(bytes(8))
         self.put(spot, self.texels(lambda area: channel.surface.read(area)[..., None], QRect(0, 0, self.width, self.height), 1))
@@ -528,8 +540,10 @@ class _Out:
 
     def write(self, layers: list) -> None:
         f, picture = self.f, self.picture
-        channels = list(getattr(picture, "channels", ()))
-        everything = []
+        channels, everything = list(getattr(picture, "channels", ())), []
+        selection = getattr(picture, "selection", None)
+        if selection is not None:
+            channels.append(ExtraChannel("Selection Mask", selection))
 
         def listed(several: list, way: tuple) -> None:
             for i, layer in enumerate(reversed(several)):
@@ -537,10 +551,12 @@ class _Out:
                 if isinstance(layer, GroupLayer):
                     listed(layer.children, (*way, i))
         listed(layers, ())
-        props = [_prop(_COMPRESSION, "B", 2), _prop(_RESOLUTION, "ff", 72.0, 72.0)]
+        props = [_prop(_COMPRESSION, "B", 2 if self.pack is zlib.compress else 0), _prop(_RESOLUTION, "ff", 72.0, 72.0)]
         if picture.guides:
             props.append(struct.pack(">II", _GUIDES, 5 * len(picture.guides)) + b"".join(
                 struct.pack(">ib", round(at), 1 if axis == "y" else 2) for axis, at in picture.guides))
+        if self.numbers:
+            props.append(_prop(_TATTOO, "I", max(self.numbers.values())))
         about = info_text(picture).encode() + b"\0"
         about = _name(INFO) + struct.pack(">II", 1, len(about)) + about
         props.append(struct.pack(">II", _PARASITES, len(about)) + about)
@@ -557,7 +573,7 @@ class _Out:
             self.progress((i + 1) / (len(everything) + len(channels)))
         offsets.append(0)
         for i, channel in enumerate(channels):
-            offsets.append(self.channel(channel))
+            offsets.append(self.channel(channel, selection is not None and channel is channels[-1]))
             self.progress((len(everything) + i + 1) / (len(everything) + len(channels)))
         self.put(table, *offsets)
 
@@ -610,11 +626,11 @@ def _path_out(saved: SavedPath, number: int) -> bytes:
     return out
 
 
-def write_xcf(path: str, picture, progress: Callable = lambda done: None) -> set:
+def write_xcf(path: str, picture, progress: Callable = lambda done: None, plain: bool = False) -> set:
     plainer = Plainer(picture.width, picture.height, ("groups", "pass", "masks"), _NUMBERS)
-    layers = with_paint_areas(plainer, picture.root.children)
+    layers = picture.root.children if plain else with_paint_areas(plainer, picture.root.children)
     with open(path, "wb") as f:
-        out = _Out(f, picture, progress)
+        out = _Out(f, picture, progress, not plain)
         try:
             out.write(layers)
         finally:

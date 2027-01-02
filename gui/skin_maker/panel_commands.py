@@ -438,7 +438,7 @@ class PanelCommands:
 
 
 def _place(layer) -> QRectF:
-    if not isinstance(layer, VectorLayer) or layer.content == "svg":
+    if not isinstance(layer, VectorLayer) or layer.content in ("svg", "smart"):
         return QRectF(layer.bounds())
     matrix, box = layer.shown_matrix(), layer.path().boundingRect()
     if layer.settings.get("line") is not None:

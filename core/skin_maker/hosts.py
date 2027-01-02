@@ -19,7 +19,7 @@ from typing import Callable, Optional
 import numpy as np
 from PySide6.QtCore import QRect
 
-from core.skin_maker import depth
+from core.skin_maker import depth, wine
 from core.skin_maker.ops import Op
 from core.skin_maker.tiles import TILE, Surface, _halve, keys_in, mix, premultiplied, straight, tile_rect
 from core.skin_maker.work import run_all
@@ -28,6 +28,7 @@ PAINTNET, PHOTOSHOP = "paintnet", "photoshop"
 NAMES = {PAINTNET: "Paint.NET", PHOTOSHOP: "Photoshop"}
 _WINDOWS = os.name == "nt"
 _HIDDEN = 0x08000000 if _WINDOWS else 0
+NOT_ALWAYS = ("crashed", "late", "start", "part", "room", "wine")
 
 
 class HostProblem(Exception):
@@ -44,7 +45,7 @@ def _part(name: str) -> str:
 def _home() -> str:
     if _WINDOWS:
         base = os.environ.get("LOCALAPPDATA") or os.path.expanduser(r"~\AppData\Local")
-        return os.path.join(base, "BeamSkinStudio", "plugin_runtime")
+        return os.path.abspath(os.path.join(base, "BeamSkinStudio", "plugin_runtime"))
     return os.path.join(os.environ.get("XDG_CACHE_HOME") or os.path.expanduser("~/.cache"), "BeamSkinStudio", "plugin_runtime")
 
 
@@ -65,6 +66,8 @@ def _place(packed: str) -> str:
 
 def ready() -> bool:
     try:
+        if not _WINDOWS and not wine.ready():
+            return False
         return os.path.isfile(os.path.join(_place(_part("runtime.tar.xz")), "coreclr.dll"))
     except OSError:
         return False
@@ -149,16 +152,27 @@ class _Line:
 
     def stop(self) -> None:
         try:
-            self.process.kill()
+            self.process.kill() if _WINDOWS else wine.stop(self.process)
         except OSError:
             pass
 
 
 def _started(args: list, **more) -> subprocess.Popen:
+    if not _WINDOWS:
+        if not wine.prepare():
+            raise HostProblem("wine")
+        args, more = [wine.find(), *args], {**more, "env": wine.environment(), "start_new_session": True}
     try:
         return subprocess.Popen(args, creationflags=_HIDDEN, stderr=subprocess.DEVNULL, **more)
     except OSError as e:
         raise HostProblem("start", str(e)) from None
+
+
+def _theirs(path: str) -> str:
+    return path if _WINDOWS else wine.theirs(path)
+
+
+_SELF = os.getpid() if _WINDOWS else 0
 
 
 class Hosts:
@@ -176,16 +190,14 @@ class Hosts:
             return line
 
     def _open_paintnet(self) -> _Line:
-        if not _WINDOWS:
-            raise HostProblem("windows")
-        kept = os.path.join(self.folder, "paintnet")
+        kept = os.path.abspath(os.path.join(self.folder, "paintnet"))
         os.makedirs(kept, exist_ok=True)
-        process = _started([_part("addon_host64.exe"), "effects", runtime(), _part("PluginHost.dll"), kept,
+        process = _started([_part("addon_host64.exe"), "effects", _theirs(runtime()), _theirs(_part("PluginHost.dll")), _theirs(kept),
                             "System.Runtime.Serialization.EnableUnsafeBinaryFormatterSerialization=true"],
                            stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, encoding="utf-8")
         line = _Line(process, process.stdout, process.stdin)
         try:
-            line.wait(30)
+            line.wait(30 if _WINDOWS else 90)
         except HostProblem:
             line.stop()
             raise HostProblem("start") from None
@@ -204,27 +216,31 @@ class Hosts:
     def look_into(self, kind: str, files: list) -> dict:
         if not files:
             return {}
-        if not _WINDOWS:
-            return {path: {"error": "windows"} for path in files}
+        ours = {_theirs(path): path for path in files}
         if kind == PHOTOSHOP:
-            done = subprocess.run([_part("addon_host64.exe"), "photoshop", "list"], input="\n".join(files) + "\n", capture_output=True, text=True,
-                                  encoding="utf-8", errors="replace", creationflags=_HIDDEN, timeout=60)
-            said = [json.loads(line) for line in done.stdout.splitlines() if line.startswith("{")]
-            return {one["file"]: one for one in said if "file" in one}
+            process = _started([_part("addon_host64.exe"), "photoshop", "list"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, encoding="utf-8", errors="replace")
+            try:
+                told = process.communicate("\n".join(ours) + "\n", timeout=60)[0]
+            except subprocess.TimeoutExpired:
+                process.kill()
+                raise HostProblem("late") from None
+            said = [json.loads(line) for line in told.splitlines() if line.startswith("{")]
+            return {ours.get(one["file"], one["file"]): one for one in said if "file" in one}
         out: dict = {}
         left = list(files)
         while left:
             line = self.line(kind)
             line.said.clear()
             try:
-                line.send({"do": "list", "files": left})
+                line.send({"do": "list", "files": [_theirs(path) for path in left]})
                 while True:
                     found = line.wait(60)
                     if "listed" in found:
                         return out
                     if "file" in found:
-                        out[found["file"]] = found
-                        left = [f for f in left if f != found["file"]]
+                        path = ours.get(found["file"], found["file"])
+                        out[path] = {**found, "error": "gpu"} if _for_gpu(found) else found
+                        left = [f for f in left if f != path]
             except HostProblem as e:
                 self.forget(kind)
                 out[left[0]] = {"error": e.code}
@@ -240,12 +256,15 @@ class Hosts:
             values: Optional[dict] = None, brush: float = 20) -> "Job":
         width, height = exchange.width, exchange.height
         at = window[0] + window[2] // 2, window[1] + window[3] // 2
+        file, source, result = (_theirs(path) for path in (effect["file"], exchange.source, exchange.result))
         if kind == PHOTOSHOP:
-            told = {"file": effect["file"], "entry": effect["type"], "name": effect["name"], "source": exchange.source, "result": exchange.result, "width": width,
+            if effect.get("bits") == 32 and not _WINDOWS and wine.ready() and not wine.runs_32():
+                raise HostProblem("wine32")
+            told = {"file": file, "entry": effect["type"], "name": effect["name"], "source": source, "result": result, "width": width,
                     "height": height, "first": ",".join(map(str, first)), "second": ",".join(map(str, second)), "ask": int(ask),
-                    "at": f"{at[0]},{at[1]}", "process": os.getpid(), "memory": self.memory(effect)}
+                    "at": f"{at[0]},{at[1]}", "process": _SELF, "memory": _theirs(self.memory(effect))}
             if exchange.box is not None:
-                told["selection"], told["rect"] = exchange.selection, ",".join(map(str, exchange.box))
+                told["selection"], told["rect"] = _theirs(exchange.selection), ",".join(map(str, exchange.box))
             process = _started([_part(f"addon_host{effect.get('bits', 64)}.exe"), "photoshop", "run", *(f"{k}={v}" for k, v in told.items())],
                                stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, text=True, encoding="utf-8")
             line = _Line(process, process.stdout, None)
@@ -253,12 +272,32 @@ class Hosts:
             line = self.line(kind)
             line.said.clear()
             process = line.process
-        ctypes.windll.user32.AllowSetForegroundWindow(process.pid)
+        _to_front(process)
         if kind == PAINTNET:
-            line.send({"do": "run", "file": effect["file"], "type": effect["type"], "source": exchange.source, "result": exchange.result, "width": width,
+            line.send({"do": "run", "file": file, "type": effect["type"], "source": source, "result": result, "width": width,
                        "height": height, "ask": bool(ask), "values": values or None, "first": list(first), "second": list(second), "brush": brush,
-                       "process": os.getpid(), "at": list(at), "window": list(window), "selection": exchange.boxes or [[0, 0, width, height]]})
+                       "process": _SELF, "at": list(at), "window": list(window), "selection": exchange.boxes or [[0, 0, width, height]]})
         return Job(self, kind, line)
+
+    def file(self, do: str, form, window: tuple = (0, 0, 0, 0), **more) -> "Job":
+        line = self.line(PAINTNET)
+        line.said.clear()
+        _to_front(line.process)
+        more = {key: _theirs(value) if key in ("path", "folder") else value for key, value in more.items()}
+        if "layers" in more:
+            more["layers"] = [{**one, "file": _theirs(one["file"])} for one in more["layers"]]
+        line.send({"do": do, "file": _theirs(form.file), "type": form.type, "index": form.index, "process": _SELF,
+                   "at": [window[0] + window[2] // 2, window[1] + window[3] // 2], **more})
+        return Job(self, PAINTNET, line)
+
+
+def _to_front(process: subprocess.Popen) -> None:
+    if _WINDOWS:
+        ctypes.windll.user32.AllowSetForegroundWindow(process.pid)
+
+
+def _for_gpu(found: dict) -> bool:
+    return not _WINDOWS and "d3d11.dll" in (found.get("said") or "")
 
 
 class Job:
@@ -276,6 +315,8 @@ class Job:
                     self.ended = True
                     out.append({"error": "crashed"})
                 break
+            if _for_gpu(found) or _for_gpu(found.get("trouble") or {}):
+                found = {"error": "gpu"}
             out.append(found)
             self.ended = "done" in found or "error" in found
         return out
@@ -424,6 +465,9 @@ def kind_of(path: str) -> str:
     if ext == ".8bf":
         return PHOTOSHOP
     try:
+        if ext == ".cs":
+            with open(path, "rb") as f:
+                return PAINTNET if _SOURCE.search(f.read(8 << 20)) else ""
         if ext != ".dll" or os.path.getsize(path) > 256 << 20 or OF_THE_PROGRAM.match(os.path.basename(path)):
             return ""
         with open(path, "rb") as f:
@@ -433,6 +477,7 @@ def kind_of(path: str) -> str:
     return PAINTNET if data[:2] == b"MZ" and b"BSJB" in data and (b"PaintDotNet." in data or b"\0PaintDotNet\0" in data) else ""
 
 
+_SOURCE = re.compile(rb"#region\s+UICode|\b(?:void|IDeviceImage)\s+(?:Render|OnRender|OnDraw|OnCreateOutput)\s*\(|\bclass\s+\w+\s*:[^{]*Effect\b")
 OF_THE_PROGRAM = re.compile(r"(?i)(paintdotnet|system|microsoft|windowsbase|presentation\w*|computesharp|communitytoolkit|terrafx)\.|(paintdotnet|netstandard|mscorlib)\b")
 """Not plugins: parts of Paint.NET and of .NET, which PluginHost.dll and the runtime have already."""
 

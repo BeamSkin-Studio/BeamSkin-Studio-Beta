@@ -273,7 +273,7 @@ def read_ahead() -> None:
                 break
 
 
-_TRANSLATIONS: Optional[dict] = None
+_TRANSLATIONS: Optional[tuple] = None
 
 
 def translate(text) -> str:
@@ -282,9 +282,9 @@ def translate(text) -> str:
         return ""
     if "." not in text or " " in text:
         return text
-    if _TRANSLATIONS is None:
+    content, known = find_beamng_content(), _TRANSLATIONS
+    if known is None or known[0] != content:
         table: dict = {}
-        content = find_beamng_content()
         folder = (os.path.join(os.path.dirname(content), "locales", "translations", "en-US")
                   if content else "")
         for name in ("main.translation.json", "vehiclesGenerated.translation.json"):
@@ -295,8 +295,8 @@ def translate(text) -> str:
                     table.update({k: v for k, v in data.items() if isinstance(v, str)})
             except (OSError, ValueError):
                 pass
-        _TRANSLATIONS = table
-    return _TRANSLATIONS.get(text, text)
+        known = _TRANSLATIONS = (content, table)
+    return known[1].get(text, text)
 
 
 def _entries_in(root: str, carid: str, origin: str, label: str, extra_roots=()) -> list[ConfigEntry]:
@@ -492,6 +492,12 @@ def for_variant(entries, carid: str, variant: str = "", variant_suffixes=None) -
         suffixes.add(variant.strip().casefold())
     if not suffixes or not entries:
         return entries
+    from core.config import user_variant_configs
+    mine = user_variant_configs(carid, variant) if variant else set()
+    if mine:
+        return [e for e in entries if e.stem.casefold() in mine] or entries
+    others = set().union(*(user_variant_configs(carid, s) for s in suffixes))
+    entries = [e for e in entries if e.stem.casefold() not in others] or entries
     read_design_slots(entries)
     if variant:
         mine = variant.strip().casefold()

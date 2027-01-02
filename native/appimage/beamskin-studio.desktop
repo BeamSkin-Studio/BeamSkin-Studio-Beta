@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=BeamSkin Studio
+Comment=Make skins for BeamNG.drive
+Exec=beamskin-studio
+Icon=beamskin-studio
+Categories=Graphics;
+Terminal=false
+StartupWMClass=BeamSkin Studio

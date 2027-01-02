@@ -44,7 +44,7 @@ class Recovery(QObject):
 
     def look(self, now: bool = False) -> None:
         window = self.window
-        if self._task is not None or window._busy is not None or window._export_task is not None or (
+        if self._task is not None or window._busy is not None or (
                 QApplication.mouseButtons() != Qt.MouseButton.NoButton) or not now and time.monotonic() < self._rest:
             return
         waiting = []

@@ -14,10 +14,11 @@ _THREADS = max(1, min(16, os.cpu_count() or 1))
 
 
 def _load():
-    if sys.platform != "win32" or platform.machine().lower() not in ("amd64", "x86_64") or os.environ.get("BSS_NO_FAST"):
+    name = {"win32": "fast64.dll", "linux": "fast64.so"}.get(sys.platform)
+    if not name or platform.machine().lower() not in ("amd64", "x86_64") or os.environ.get("BSS_NO_FAST"):
         return None
     try:
-        library = ctypes.CDLL(os.path.join(os.path.dirname(os.path.abspath(__file__)), "fast64.dll"))
+        library = ctypes.CDLL(os.path.join(os.path.dirname(os.path.abspath(__file__)), name))
         if not library.fast_usable() or library.fast_version() != _k.VERSION:
             return None
         library.fast_start.argtypes, library.fast_start.restype = [ctypes.c_int], None
@@ -33,6 +34,7 @@ def _load():
         library.fast_pile.argtypes = [spot, whole, spot, spot, spot, spot, whole, whole, whole]
         library.fast_oil.argtypes = library.fast_oil_wide.argtypes = [spot, spot, spot, whole, whole, whole, whole]
         library.fast_escape.argtypes = [spot, spot, spot, spot, spot, spot, ctypes.c_int64, whole, real]
+        library.fast_unpack.argtypes = [spot, spot, ctypes.c_int64, spot, whole, whole, whole]
         library.fast_start(_THREADS)
         return library
     except Exception as e:

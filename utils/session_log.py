@@ -18,7 +18,8 @@ _GONE = "===== The session ended without being closed"
 _FROZEN_S = 20
 _PROBLEMS = ("[WARN", "[ERROR", "[FATAL", "[CRITICAL")
 _APP = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-_SECRET = ("token", "password", "secret", "mail", "session_key")
+ONLY_HELP = "[DEBUG] not the app itself: this process only helps with a start that went wrong"
+_SECRET = ("token", "password", "secret", "mail", "session_key", "authorization")
 
 
 def folder() -> str:
@@ -283,7 +284,9 @@ def _catch_native(path: str) -> None:
     global _native_path, _native_fd
     if sys.platform == "win32" and sys.__stderr__ is None:
         import ctypes
-        crt = ctypes.CDLL("ucrtbase")
+        kernel = ctypes.windll.kernel32
+        kernel.GetModuleHandleW.restype = ctypes.c_void_p
+        crt = ctypes.CDLL("ucrtbase", handle=kernel.GetModuleHandleW(ctypes.c_wchar_p("ucrtbase.dll")))
         crt.__acrt_iob_func.restype = ctypes.c_void_p
         crt._wfreopen.restype = ctypes.c_void_p
         crt._get_osfhandle.restype = ctypes.c_void_p
@@ -292,13 +295,17 @@ def _catch_native(path: str) -> None:
             raise OSError(f"cannot write {path}")
         crt.setvbuf(stderr, None, 4, ctypes.c_size_t(0))
         _native_fd = crt._fileno(stderr)
-        kernel = ctypes.windll.kernel32
         kernel.SetStdHandle(ctypes.c_ulong(-12 & 0xFFFFFFFF), ctypes.c_void_p(crt._get_osfhandle(_native_fd)))
         os.environ.setdefault("QT_FORCE_STDERR_LOGGING", "1")
     else:
         _native_fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o644)
     _native_path = path
     faulthandler.enable(file=_native_fd, all_threads=True)
+    faulthandler.dump_traceback_later(_FROZEN_S, repeat=True, file=_native_fd)
+
+
+def no_window_expected() -> None:
+    faulthandler.cancel_dump_traceback_later()
 
 
 def heartbeat() -> None:

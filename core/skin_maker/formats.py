@@ -16,7 +16,7 @@ import numpy as np
 from PySide6.QtCore import QRect, QRectF
 from PySide6.QtGui import QPainterPath, QTransform
 
-from core.skin_maker import dds, dds_read, depth, ops, png, styles, tiles
+from core.skin_maker import dds, dds_read, depth, inside, ops, png, styles, tiles
 from core.skin_maker.compose import compose_list
 from core.skin_maker.document import Document, Snapshot
 from core.skin_maker.foreign import ExtraChannel, Opened, SavedPath, composed
@@ -26,13 +26,14 @@ from core.skin_maker.tiles import MAX_SIDE, TILE, Cell, Surface, premultiplied, 
 from core.skin_maker.work import run_all
 
 PROJECT = ".bslive"
-_VERSION = 3
+_VERSION = 4
 PHOTOSHOP = (".psd", ".psb")
 GIMP = (".xcf", ".xcfgz")
 PAINTNET = (".pdn",)
 LAYERED = (*PHOTOSHOP, *GIMP, *PAINTNET)
 SAVED_AS = {".psd": "Photoshop", ".psb": "Photoshop, very large pictures", ".xcf": "GIMP", ".pdn": "Paint.NET"}
-PICTURES = (".png", ".jpg", ".jpeg", ".dds", ".svg", ".webp", ".bmp", ".tga", *LAYERED)
+PICTURES = (".png", ".jpg", ".jpeg", ".dds", ".svg", ".webp", ".bmp", ".tga", ".tif", ".tiff", ".gif", ".avif", ".ico", ".jp2", ".j2k", ".jpx", ".jfif", ".qoi",
+            ".pcx", ".sgi", ".ppm", ".pgm", *LAYERED)
 _BAND = 1024
 
 
@@ -48,7 +49,7 @@ class TooLarge(ValueError):
     pass
 
 
-def _tiled(width: int, height: int, band: Callable, premultiplied_already: bool = False, bits: int = 8) -> Surface:
+def tiled(width: int, height: int, band: Callable, premultiplied_already: bool = False, bits: int = 8) -> Surface:
     if width > MAX_SIDE or height > MAX_SIDE:
         raise TooLarge(f"{width} x {height}")
     out = Surface(width, height, 4, bits)
@@ -70,7 +71,7 @@ def _read_dds(data: bytes, every: bool = False) -> Optional[list]:
         raise TooLarge(f"{width} x {height}")
 
     def one(picture: int) -> Surface:
-        return _tiled(width, height, dds_read.reader(found, data, picture), found.premultiplied, found.bits)
+        return tiled(width, height, dds_read.reader(found, data, picture), found.premultiplied, found.bits)
     if found.contents == dds.CUBE and max(4 * width, 3 * height) <= MAX_SIDE:
         out = Surface(4 * width, 3 * height, 4, found.bits)
         for i, (x, y) in enumerate(_UNFOLDED):
@@ -103,6 +104,22 @@ def read_layers(path: str, progress: Callable = lambda done: None) -> Opened:
     return found.sort_out()
 
 
+def read_any(path: str) -> Opened:
+    ext = os.path.splitext(path)[1].lower()
+    if ext == PROJECT:
+        document = project_document(load_project(path), path)
+        return Opened(document.width, document.height, list(document.root.children), channels=document.channels, paths=document.paths, guides=document.guides,
+                      bits=document.bits)
+    if ext in LAYERED or path.lower().endswith(".xcf.gz"):
+        return read_layers(path)
+    if ext in (".svg", ".svgz"):
+        settings = svg_settings(path)
+        width, height = max(1, round(settings["width"])), max(1, round(settings["height"]))
+        return Opened(width, height, [VectorLayer(os.path.basename(path), "svg", settings, QTransform(), width, height)])
+    surface = read_picture(path)
+    return Opened(surface.width, surface.height, [PixelLayer("Background", surface)], bits=surface.bits)
+
+
 def foreign_document(found: Opened, path: str = "", parent=None) -> Document:
     document = Document(found.width, found.height, None, parent, found.bits)
     document.root.children.clear()
@@ -117,12 +134,12 @@ def foreign_document(found: Opened, path: str = "", parent=None) -> Document:
     return document
 
 
-def _part(path: str) -> str:
+def part_of(path: str) -> str:
     return f"{path}.{os.getpid()}.part"
 
 
 def write_layers(path: str, picture: Snapshot, progress: Callable = lambda done: None, wait: bool = False) -> set:
-    ext, part, done = os.path.splitext(path)[1].lower(), _part(path), False
+    ext, part, done = os.path.splitext(path)[1].lower(), part_of(path), False
     try:
         if ext in PHOTOSHOP:
             from core.skin_maker.psd_write import write_psd
@@ -143,7 +160,7 @@ def write_layers(path: str, picture: Snapshot, progress: Callable = lambda done:
 
 
 def take_over(path: str, really: bool = True) -> None:
-    part = _part(path)
+    part = part_of(path)
     try:
         if really:
             os.replace(part, path)
@@ -170,7 +187,7 @@ def _read_fine_png(path: str) -> Optional[Surface]:
         out = np.full((count, width, 4), 65535, np.uint16)
         out[..., :3] = rows[..., None]
         return out
-    return _tiled(width, height, band, bits=16)
+    return tiled(width, height, band, bits=16)
 
 
 def read_picture(path: str, plain: bool = False) -> Surface:
@@ -205,7 +222,7 @@ def read_picture(path: str, plain: bool = False) -> Surface:
                     raise TooLarge(f"{size[0]} x {size[1]}")
                 texels = png_pixels.load_rgba(data, 1 << 20)
                 if texels is not None:
-                    return _tiled(*size, lambda top, count: texels[top:top + count])
+                    return tiled(*size, lambda top, count: texels[top:top + count])
             if len(data) > 26 and data[24] == 16:
                 size = struct.unpack_from(">2I", data, 16)
                 if max(size) > MAX_SIDE:
@@ -226,9 +243,17 @@ def read_picture(path: str, plain: bool = False) -> Surface:
             out = np.full((count, wide.shape[1], 4), 65535, np.uint16)
             out[..., :3] = wide[top:top + count, :, None]
             return out
-        return _tiled(wide.shape[1], wide.shape[0], shades, bits=16)
-    image = ImageOps.exif_transpose(image).convert("RGBA")
-    return _tiled(*image.size, lambda top, count: np.asarray(image.crop((0, top, image.width, top + count))))
+        return tiled(wide.shape[1], wide.shape[0], shades, bits=16)
+    if image.mode == "F":
+        part = np.nan_to_num(np.asarray(image), posinf=1.0, neginf=0.0)
+        gray = (np.clip(part, 0.0, 1.0) * 65535 + 0.5).astype(np.uint16)
+        return tiled(gray.shape[1], gray.shape[0], lambda top, count: np.dstack([gray[top:top + count]] * 3 + [np.full_like(gray[top:top + count], 65535)]), bits=16)
+    try:
+        image = ImageOps.exif_transpose(image).convert("RGBA")
+    except (OSError, SyntaxError, ValueError, struct.error) as e:
+        print(f"[WARNING] skin_maker: {type(e).__name__} in a picture file: {e}")
+        raise Unreadable(path) from None
+    return tiled(*image.size, lambda top, count: np.asarray(image.crop((0, top, image.width, top + count))))
 
 
 def read_pictures(path: str) -> list:
@@ -379,7 +404,7 @@ def write_svg(path: str, picture: Snapshot, progress: Callable = lambda done: No
             body = together([plain, *run[1:]])
         elif isinstance(layer, GroupLayer):
             body = several(layer.children)
-        elif isinstance(layer, VectorLayer) and not layer.matrix.isAffine():
+        elif isinstance(layer, VectorLayer) and (layer.content == inside.SMART or not layer.matrix.isAffine()):
             plain = copy.copy(layer)
             plain.opacity, plain.mode = 1.0, "normal"
             body = together([plain])
@@ -525,7 +550,7 @@ def write_picture(path: str, picture: Snapshot, channel: str = COLOR, size: Opti
     rows = _rows_of(picture, channel, width, height, fine)
     if matte is not None:
         rows = _on(rows, matte)
-    part = f"{path}.{os.getpid()}.part"
+    part = part_of(path)
     try:
         if ext == ".dds":
             options = options or dds.Options()
@@ -582,6 +607,10 @@ def _tiles_in(data: bytes, width: int, height: int, channels: int = 4) -> Surfac
     return out
 
 
+def _numbers_of(m: QTransform) -> list:
+    return [m.m11(), m.m12(), m.m13(), m.m21(), m.m22(), m.m23(), m.m31(), m.m32(), m.m33()]
+
+
 def _points(path: QPainterPath) -> list:
     return [[path.elementAt(i).type.value, round(path.elementAt(i).x, 4), round(path.elementAt(i).y, 4)] for i in range(path.elementCount())]
 
@@ -606,18 +635,36 @@ def save_project(path: str, picture: Snapshot, progress: Callable = lambda done:
     layers = [layer for layer in picture.layers()]
     try:
         with zipfile.ZipFile(part, "w", zipfile.ZIP_STORED) as z:
+            files: dict = {}
+
+            def smart(number: int, settings: dict) -> dict:
+                settings.pop("seen", None)
+                data, drawn, at, blocks = (settings.pop(name, None) for name in ("data", "drawn", "at", "blocks"))
+                if data and id(data) not in files:
+                    files[id(data)] = f"inside/{len(files)}{inside.ending(data, settings['name'])}"
+                    z.writestr(files[id(data)], data)
+                kept = {"file": files.get(id(data)) if data else None}
+                if drawn is not None:
+                    kept.update(drawn=f"layers/{number}.tiles", at=_numbers_of(at))
+                    z.writestr(kept["drawn"], _tiles_out(drawn))
+                for key, block in (blocks or {}).items():
+                    kept.setdefault("blocks", {})[key.decode("latin-1")] = name = f"layers/{number}.{key.decode('latin-1')}"
+                    z.writestr(name, block, zipfile.ZIP_DEFLATED)
+                return kept
+
             def described(layer: Layer) -> dict:
                 entry = {"kind": layer.kind, **layer.props()}
                 number = layers.index(layer)
                 if isinstance(layer, GroupLayer):
                     entry.update(open=layer.open, children=[described(c) for c in layer.children])
                 elif isinstance(layer, VectorLayer):
-                    m, settings = layer.matrix, dict(layer.settings)
+                    settings = dict(layer.settings)
                     if layer.content == "svg":
                         z.writestr(f"layers/{number}.svg", bytes(settings.pop("data")), zipfile.ZIP_DEFLATED)
                         entry["file"] = f"layers/{number}.svg"
-                    entry.update(content=layer.content, settings=settings, matrix=[
-                        m.m11(), m.m12(), m.m13(), m.m21(), m.m22(), m.m23(), m.m31(), m.m32(), m.m33()])
+                    elif layer.content == inside.SMART:
+                        entry["inside"] = smart(number, settings)
+                    entry.update(content=layer.content, settings=settings, matrix=_numbers_of(layer.matrix))
                 elif isinstance(layer, AdjustLayer):
                     entry.update(filter=layer.filter_id, values=layer.values)
                 else:
@@ -632,12 +679,14 @@ def save_project(path: str, picture: Snapshot, progress: Callable = lambda done:
                     for i, c in enumerate(picture.channels)]
             for entry, one in zip(kept, picture.channels):
                 z.writestr(entry["file"], _tiles_out(one.surface))
-            manifest = {"format": "BeamSkin Studio live skin", "version": _VERSION if picture.bits > 8 else 2, "width": picture.width,
+            manifest = {"format": "BeamSkin Studio live skin", "version": 2, "width": picture.width,
                         "height": picture.height, "colorable": picture.colorable, "info": picture.info, "guides": picture.guides,
                         "channels": kept, "paths": [{"name": p.name, "working": p.working, "data": _points(p.path)} for p in picture.paths],
                         "active": picture.active_index, "layers": [described(c) for c in picture.root.children]}
             if picture.bits > 8:
-                manifest["bits"] = picture.bits
+                manifest.update(bits=picture.bits, version=3)
+            if any(getattr(layer, "content", "") == inside.SMART for layer in layers):
+                manifest["version"] = _VERSION
             z.writestr("manifest.json", json.dumps(manifest, indent=1), zipfile.ZIP_DEFLATED)
             z.writestr("preview.png", _preview(picture))
         os.replace(part, path)
@@ -675,6 +724,18 @@ def load_project(path: str) -> dict:
         if manifest.get("version", 0) > _VERSION:
             raise TooNew(path)
         width, height = manifest["width"], manifest["height"]
+        files: dict = {}
+
+        def smart(kept: dict) -> dict:
+            out, name = {}, kept.get("file")
+            if name:
+                files[name] = files.get(name) or (z.read(name), inside.Seen())
+                out["data"], out["seen"] = files[name]
+            if kept.get("drawn"):
+                out.update(drawn=_tiles_in(z.read(kept["drawn"]), width, height), at=QTransform(*kept["at"]))
+            if kept.get("blocks"):
+                out["blocks"] = {key.encode("latin-1"): z.read(name) for key, name in kept["blocks"].items()}
+            return out
 
         def made(entry: dict) -> Layer:
             if entry["kind"] == "group":
@@ -686,7 +747,11 @@ def load_project(path: str) -> dict:
                 settings = dict(entry["settings"])
                 if entry["content"] == "svg":
                     settings["data"] = z.read(entry["file"])
+                elif entry["content"] == inside.SMART:
+                    settings.update(smart(entry["inside"]))
                 layer = VectorLayer(entry["name"], entry["content"], settings, QTransform(*entry["matrix"]), width, height)
+                if layer.content == inside.SMART and "drawn" not in settings:
+                    inside.picture(layer.settings)
             elif entry["kind"] == "adjust":
                 layer = AdjustLayer(entry["name"], entry["filter"], _fixed(entry["values"]), width, height)
             else:
@@ -720,5 +785,5 @@ def project_document(loaded: dict, path: str, parent=None) -> Document:
     return document
 
 
-__all__ = ["GIMP", "LAYERED", "PAINTNET", "PHOTOSHOP", "PICTURES", "PROJECT", "PALETTE", "QRectF", "SAVED_AS", "TooLarge", "take_over", "composed", "foreign_document", "read_layers", "write_layers", "read_picture", "svg_settings", "fitted", "placed",
+__all__ = ["GIMP", "LAYERED", "PAINTNET", "PHOTOSHOP", "PICTURES", "PROJECT", "PALETTE", "QRectF", "SAVED_AS", "TooLarge", "take_over", "composed", "foreign_document", "read_any", "read_layers", "write_layers", "read_picture", "svg_settings", "fitted", "placed",
            "write_picture", "save_project", "load_project", "project_document"]

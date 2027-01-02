@@ -6,10 +6,10 @@ from collections import OrderedDict
 from typing import Optional
 
 import numpy as np
-from PySide6.QtCore import QByteArray, QPointF, QRect, QRectF, Qt
+from PySide6.QtCore import QPointF, QRect, QRectF, Qt
 from PySide6.QtGui import QColor, QFont, QFontMetricsF, QPainter, QPainterPath, QPen, QTransform
 
-from core.skin_maker import depth, fast
+from core.skin_maker import depth, fast, inside
 from core.skin_maker.filters import FILTERS, table_of, through
 from core.skin_maker.shapes import is_line, shape_path, special_line, stroked
 from core.skin_maker.tiles import TILE, Surface, make_cell, painting, tile_rect
@@ -352,14 +352,14 @@ class VectorLayer(Layer):
             self._path = text_path(self.settings) if self.content == "text" else shape_path(self.settings)
         return self._path
 
-    def _renderer(self):
+    def _picture(self):
         if self._svg is None:
-            from PySide6.QtSvg import QSvgRenderer
-            self._svg = QSvgRenderer(QByteArray(self.settings["data"]))
+            from core.skin_maker.svg import Picture
+            self._svg = Picture(self.settings["data"])
         return self._svg
 
     def own_rect(self) -> QRectF:
-        if self.content == "svg":
+        if self.content in ("svg", "smart"):
             return QRectF(0, 0, self.settings["width"], self.settings["height"])
         around = self.settings["line_width"] / 2 if self.settings["line"] else 0
         if self.content == "shape" and special_line(self.settings):
@@ -367,6 +367,8 @@ class VectorLayer(Layer):
         return self.path().boundingRect().adjusted(-around, -around, around, around)
 
     def reach(self) -> QRect:
+        if self.content == "smart":
+            return inside.box(self.settings, self.shown_matrix()).toAlignedRect().adjusted(-2, -2, 2, 2)
         return self.shown_matrix().mapRect(self.own_rect()).toAlignedRect().adjusted(-2, -2, 2, 2)
 
     def bounds(self):
@@ -374,15 +376,22 @@ class VectorLayer(Layer):
 
     def paint(self, painter: QPainter) -> None:
         painter.setRenderHints(QPainter.RenderHint.Antialiasing | QPainter.RenderHint.SmoothPixmapTransform)
+        if self.content == "smart":
+            inside.paint(painter, self.settings, self.shown_matrix())
+            return
         painter.setTransform(self.shown_matrix(), True)
         if self.content == "svg":
-            self._renderer().render(painter, self.own_rect())
+            self._picture().paint(painter, self.own_rect())
         else:
             paint_path(painter, self.path(), self.settings, self.content == "text")
 
     _SIDE = 4
 
     def tile(self, key, level):
+        if self.content == "smart":
+            drawn = inside.still(self.settings, self.shown_matrix(), self.width, self.height, self.bits)
+            if drawn is not None:
+                return drawn.tile(key, level)
         found = (level, key)
         if found in self._made:
             self._made.move_to_end(found)

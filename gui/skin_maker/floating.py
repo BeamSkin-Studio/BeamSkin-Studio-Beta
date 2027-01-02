@@ -80,7 +80,8 @@ class PanelTitle(QFrame):
             return [self.dock]
         order = [name for places in window.session.profile.docks.values() for group in places for name in group]
         names = sorted(window.docks, key=lambda name: order.index(name) if name in order else len(order))
-        return [window.docks[name] for name in names if window.docks[name] in there]
+        own = [window.docks[name] for name in names if window.docks[name] in there]
+        return own + sorted((d for d in there if d not in own), key=lambda d: d.objectName())
 
     def _told(self) -> None:
         for dock in getattr(self.dock.parentWidget(), "docks", {}).values():
@@ -89,6 +90,8 @@ class PanelTitle(QFrame):
 
     def _menu(self, _c=False) -> None:
         menu = QMenu(self)
+        if hasattr(self.dock, "add_to_menu"):
+            self.dock.add_to_menu(menu)
         for one in self.group():
             action = menu.addAction(titled(one.windowTitle()), one.raise_)
             action.setCheckable(True)
@@ -161,7 +164,7 @@ class PanelTitle(QFrame):
         bare = look == "gimp" and self.dock.objectName() == "tools" and not self.dock.isFloating()
         for widget in (self.name, self.close_button, self.float_button):
             widget.setVisible(not look)
-        self.menu_button.setVisible(bool(look) and not bare)
+        self.menu_button.setVisible(bool(look) and not bare or bool(getattr(self.dock, "more", None)))
         self.setMinimumHeight(0)
         self.setMaximumHeight(16777215)
         if look:

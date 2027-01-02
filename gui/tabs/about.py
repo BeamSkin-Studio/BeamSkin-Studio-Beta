@@ -1,6 +1,7 @@
 from __future__ import annotations
 import json
 import os
+import threading
 import webbrowser
 from typing import Optional
 
@@ -14,6 +15,7 @@ from PySide6.QtWidgets import (
 from gui.theme   import COLORS, font
 from gui.state   import state
 from gui.widgets import notify
+from core import github
 from core.user_errors import describe
 
 try:
@@ -34,7 +36,6 @@ except ImportError as _exc:
 _LOCALES_DIR = os.path.join(get_bundle_path(), "core", "localization", "languages")
 
 
-_WEBSITE = "https://beamskin-studio.github.io/BeamSkin-Studio-Beta/"
 _DISCORD = "https://discord.gg/mbr3YxZzrr"
 
 _BUILT_WITH = (
@@ -243,7 +244,7 @@ class AboutTab(QWidget):
         row.addStretch(1)
         for button in (
                 self._link(t("about.whats_new", default="What’s new"), self._open_changelog),
-                self._link(t("about.website", default="Website"), lambda: webbrowser.open(_WEBSITE), _WEBSITE),
+                self._link(t("about.website", default="Website"), self._open_website),
                 self._link("GitHub", self._open_github),
                 self._link(t("problem_report.title", default="Report a problem"), self._report)):
             row.addWidget(button)
@@ -259,6 +260,12 @@ class AboutTab(QWidget):
         except Exception as e:
             print(f"[WARNING] _open_changelog: {type(e).__name__}: {e}")
             notify(self, t("settings.changelog_failed", default="The changelog couldn’t be opened.") + " " + describe(e), kind="error")
+
+    def _open_website(self) -> None:
+        def look():
+            import requests
+            webbrowser.open(github.find_site(requests.head))
+        threading.Thread(target=look, daemon=True).start()
 
     def _open_github(self) -> None:
         from core.updater import get_github_repo

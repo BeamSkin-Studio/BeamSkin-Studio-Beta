@@ -2,9 +2,10 @@ from __future__ import annotations
 
 import hashlib
 import os
-import sys
 import tempfile
 import threading
+
+from utils.packed import one_file
 
 PREVIEW_DIR = os.path.join(tempfile.gettempdir(), "BeamSkinStudio_preview")
 CACHE_DIR = os.path.join(PREVIEW_DIR, "_parsed")
@@ -33,12 +34,13 @@ def code_signature(*modules) -> str:
     if sig is not None:
         return sig
     parts: list = []
-    if getattr(sys, "frozen", False):
+    program = one_file()
+    if program:
         try:
-            st = os.stat(sys.executable)
-            parts.append(("exe", os.path.normcase(sys.executable), st.st_size, st.st_mtime_ns))
+            st = os.stat(program)
+            parts.append(("exe", os.path.normcase(program), st.st_size, st.st_mtime_ns))
         except OSError:
-            parts.append(("exe", sys.executable))
+            parts.append(("exe", program))
     for m in modules:
         path = getattr(m, "__file__", None)
         try:

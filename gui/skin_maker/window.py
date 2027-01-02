@@ -11,12 +11,14 @@ from PySide6.QtGui import QAction, QActionGroup, QColor, QIcon, QKeySequence, QP
 from PySide6.QtWidgets import (QApplication, QComboBox, QDockWidget, QFileDialog, QFrame, QHBoxLayout, QLabel,
                                QMainWindow, QMenu, QProgressBar, QPushButton, QScrollArea, QSizePolicy, QToolBar, QToolButton,
                                QVBoxLayout, QWidget, QWidgetAction)
+from shiboken6 import isValid
 
-from core import names
-from core.skin_maker import adding, dds, fast, formats, mod_export, plugins, presets, programs
+from core.skin_maker import adding, dds, fast, file_plugins, formats, plugins, presets, programs, project_files
+from core.skin_maker import hosts as hosting
 from core.skin_maker import vehicle as cars
 from core.skin_maker.document import Document
 from core.skin_maker.filters import FILTERS, Given
+from core.skin_maker.scripts.finding import is_panel
 from core.skin_maker.layers import COLOR, GroupLayer, PixelLayer, VectorLayer
 from core.skin_maker.profiles import PHOTOSHOP, PROFILES
 from core.skin_maker.tiles import TILE, image_of, keys_in
@@ -35,6 +37,10 @@ from gui.skin_maker.export_dialog import ExportDialog
 from gui.skin_maker.fields import field_for, tool_button
 from gui.skin_maker.floating import Floats, PanelTitle
 from gui.skin_maker.host_commands import HostCommands
+from gui.skin_maker.host_dialog import reason
+from gui.skin_maker.script_commands import ScriptCommands
+from gui.skin_maker.smart_commands import SmartCommands
+from gui.skin_maker.script_panels import Panels
 from gui.skin_maker.header import PICTURE, Documents, Header, short_name, take_title_bar, under_title
 from gui.skin_maker.kit import COLORS, L, Slider, Store, Task, icon, sound, titled, use_colors, window_style
 from gui.skin_maker.layer_commands import ADJUST, LayerCommands
@@ -53,7 +59,6 @@ from gui.skin_maker.tools import fit_options, make_tools
 from gui.skin_maker.view_commands import ViewCommands
 from gui.widgets import notify
 
-_LIVE_MS = 1500
 _STATE = 4
 _PANELS = ("view3d", "color", "swatches", "layers", "history", "options", "tools")
 
@@ -102,13 +107,12 @@ _SCREENS = ("Standard screen mode", "Full screen mode with menu bar", "Full scre
 
 
 @sound
-class SkinMakerWindow(EditCommands, LayerCommands, ViewCommands, TemplateCommands, HostCommands, OutsideCommands, PanelCommands, QMainWindow):
-    def __init__(self, author: str = "", mod_name: str = "", carid: str = "", variant: str = "", store: Optional[Store] = None,
-                 mods_folder: str = ""):
+class SkinMakerWindow(EditCommands, LayerCommands, SmartCommands, ViewCommands, TemplateCommands, HostCommands, ScriptCommands, OutsideCommands, PanelCommands, QMainWindow):
+    def __init__(self, project: Callable, carid: str = "", variant: str = "", store: Optional[Store] = None):
         super().__init__()
         fast.use_memory()
         take_title_bar(self)
-        self.author, self.mod_name, self.mods_folder = author, mod_name, mods_folder
+        self.project = project
         self.store = store or Store()
         self.session = Session(self.store, self)
         self.session.run = self.run_blocking
@@ -120,8 +124,6 @@ class SkinMakerWindow(EditCommands, LayerCommands, ViewCommands, TemplateCommand
         self._busy: Optional[_Busy] = None
         self._loading = 0
         self._load_task: Optional[Task] = None
-        self._export_task: Optional[Task] = None
-        self._export_again = False
         self._entries: list = []
         self._car_key: Optional[tuple] = None
         self._last_of: dict = {}
@@ -143,15 +145,12 @@ class SkinMakerWindow(EditCommands, LayerCommands, ViewCommands, TemplateCommand
         self.actions: dict = {}
         self.plugins = Plugins(self)
         self.plugins.changed.connect(self._plugins_changed)
+        self.panels = Panels(self)
         self._make_actions()
         self._make_center()
         self._make_docks()
         self._make_menus()
         self._make_status()
-        self._live_timer = QTimer(self)
-        self._live_timer.setSingleShot(True)
-        self._live_timer.setInterval(_LIVE_MS)
-        self._live_timer.timeout.connect(self._save_live)
         self._tab_timer = QTimer(self)
         self._tab_timer.setSingleShot(True)
         self._tab_timer.setInterval(600)
@@ -203,15 +202,13 @@ class SkinMakerWindow(EditCommands, LayerCommands, ViewCommands, TemplateCommand
         a("import", L("Import as layer..."), self.import_files, "add")
         a("export", L("Export picture..."), self.export, "export")
         a("print", L("Print..."), self.print_picture, "print")
-        a("quick_export", L("Save to mod"), self.quick_export, "live")
-        a("export_target", L("Save to another skin..."), lambda: self.quick_export(True))
-        a("live_save", L("Save to mod after every change"), self._live_toggled, "live", True)
-        for text, speed in dialogs.speeds() if fast.ON else ():
-            a(f"speed_{speed}", text, lambda _on, speed=speed: self._set_mod_speed(speed), "", True)
+        a("to_project", L("Use in project"), self.to_project, "check")
+        a("to_other_skin", L("Use in another skin..."), lambda: self.to_project(True))
         a("close", L("Close"), lambda: self.close_document(self.tabs.currentIndex()))
 
         self._edit_actions()
         self._layer_actions()
+        self._smart_actions()
         self._filter_actions()
         a("plugins", L("Plugins and presets..."), self.manage_plugins, "plugin")
         a("plugins_new", L("New plugin"), lambda: None).setMenu(self.plugins.examples_menu(QMenu(self)))
@@ -317,17 +314,14 @@ class SkinMakerWindow(EditCommands, LayerCommands, ViewCommands, TemplateCommand
         self.workspace_box.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         self.workspace_box.currentIndexChanged.connect(lambda _i: self.set_workspace(self.workspace_box.currentData()))
         row.addWidget(self.workspace_box)
-        self.save_button = QPushButton(L("Save to mod"))
-        self.save_button.setObjectName("accent")
-        self.save_button.setFocusPolicy(Qt.FocusPolicy.NoFocus)
-        self.save_button.clicked.connect(self.actions["quick_export"].trigger)
-        for button in (self.save_button, self.template_box):
+        self.project_button = QPushButton(L("Use in project"))
+        self.project_button.setObjectName("accent")
+        self.project_button.setToolTip(L("Puts the picture into a skin on the Project page"))
+        self.project_button.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.project_button.clicked.connect(self.actions["to_project"].trigger)
+        for button in (self.project_button, self.template_box):
             button.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
-        row.addWidget(self.save_button)
-        live = QToolButton()
-        live.setDefaultAction(self.actions["live_save"])
-        live.setFocusPolicy(Qt.FocusPolicy.NoFocus)
-        row.addWidget(live)
+        row.addWidget(self.project_button)
 
         self._extras = extras
         self.header = Header(self, self.tabs, extras, self._strip)
@@ -659,6 +653,10 @@ class SkinMakerWindow(EditCommands, LayerCommands, ViewCommands, TemplateCommand
                 menu.addMenu(self._recent)
             elif entry == "*panels":
                 menu.addActions([dock.toggleViewAction() for dock in self.docks.values()])
+                added = [self.actions[f.id] for f in FILTERS.values() if is_panel(f) and f.host["entry"].kind != "command"]
+                if added:
+                    menu.addSeparator()
+                    menu.addActions(added)
             elif entry == "*workspaces":
                 menu.addActions(list(self._space_actions.values()))
             elif entry == "*adjustment_layers":
@@ -696,6 +694,7 @@ class SkinMakerWindow(EditCommands, LayerCommands, ViewCommands, TemplateCommand
             part.addAction(self.actions[f.id])
 
     def _plugins_changed(self) -> None:
+        self.panels.keep(self.plugins.found)
         self._filter_actions()
         self._fill_menus()
         self._fill_header()
@@ -1112,12 +1111,12 @@ class SkinMakerWindow(EditCommands, LayerCommands, ViewCommands, TemplateCommand
 
     def _hide_panels(self, tools: bool = True) -> None:
         if self._panels_hidden:
-            for widget in self._panels_hidden:
+            for widget in filter(isValid, self._panels_hidden):
                 widget.show()
             self._panels_hidden = None
         else:
             bars = (self.toolbox, *((self.options_host,) if self.session.profile.look == "photoshop" else ())) if tools else ()
-            self._panels_hidden = [w for w in (*self.docks.values(), *bars) if w.isVisible()]
+            self._panels_hidden = [w for w in (*self.docks.values(), *self.panels.docks(), *bars) if w.isVisible()]
             for widget in self._panels_hidden:
                 widget.hide()
 
@@ -1216,7 +1215,6 @@ class SkinMakerWindow(EditCommands, LayerCommands, ViewCommands, TemplateCommand
         carid, variant = self.car()
         if document is not None and (document.info.get("car"), document.info.get("variant", "")) != (carid, variant):
             document.info.update(car=carid, variant=variant, config="", target="", slot=cars.MAIN)
-            self._live_off()
         self.load_car()
 
     def _config_chosen(self, i: int) -> None:
@@ -1403,7 +1401,6 @@ class SkinMakerWindow(EditCommands, LayerCommands, ViewCommands, TemplateCommand
             return
         import time
         self.session.document = document
-        self._live_off()
         self.canvas.set_document(document)
         self.session.document_changed.emit()
         if document is not None:
@@ -1467,7 +1464,7 @@ class SkinMakerWindow(EditCommands, LayerCommands, ViewCommands, TemplateCommand
         if there:
             off = {name for need, met in self._conditions().items() if not met for name in self.NEEDS[need]}
         else:
-            off = {name for name in on if name not in self._ALWAYS and not name.startswith(("panel_", "plugins"))}
+            off = {name for name in on if name not in self._ALWAYS and not name.startswith(("panel_", "plugins")) and not (name in FILTERS and is_panel(FILTERS[name]))}
         for name, action in on.items():
             if action.isEnabled() == (name in off):
                 action.setEnabled(name not in off)
@@ -1476,7 +1473,6 @@ class SkinMakerWindow(EditCommands, LayerCommands, ViewCommands, TemplateCommand
         active = document.active
         for name, checked in (("colorable", document.colorable), ("quick_mask", document.quick is not None), ("mask_over", document.mask_over),
                               ("bits_8", document.bits == 8), ("bits_16", document.bits == 16),
-                              *((f"speed_{speed}", speed == self._mod_speed()) for speed in dds.SPEEDS if fast.ON),
                               ("mask_off", active is not None and active.mask is not None and not active.mask_on)):
             self._check(name, checked)
         text = L("Merge layers") if len(document.chosen()) > 1 else L("Merge group") if isinstance(active, GroupLayer) else (
@@ -1508,7 +1504,7 @@ class SkinMakerWindow(EditCommands, LayerCommands, ViewCommands, TemplateCommand
         return folder if os.path.isdir(folder) else ""
 
     def _ask_files(self, title: str, several: bool) -> list:
-        pictures = " ".join(f"*{ext}" for ext in formats.PICTURES)
+        pictures = " ".join(f"*{ext}" for ext in dict.fromkeys((*formats.PICTURES, *(e for form in file_plugins.FORMATS for e in form.load))))
         every = f"{pictures} *.svg" if ".svg" not in formats.PICTURES else pictures
         kinds = [L("Pictures") + f" ({every})"]
         if not several:
@@ -1523,20 +1519,42 @@ class SkinMakerWindow(EditCommands, LayerCommands, ViewCommands, TemplateCommand
         for path in self._ask_files(L("Open"), False):
             self.open_path(path)
 
-    def open_path(self, path: str) -> bool:
+    def _layers_in(self, path: str, by_plugin: bool = False) -> Optional[Callable]:
+        ext = os.path.splitext(path)[1].lower()
+        if ext in formats.LAYERED and not by_plugin:
+            return lambda progress, _c: formats.read_layers(path, progress)
+        form = file_plugins.reader(path) if by_plugin or ext not in (*formats.PICTURES, formats.PROJECT) else None
+        return None if form is None else self._read_by_plugin(form, path)
+
+    def _could_not_open(self, path: str, error: Exception) -> None:
+        name = os.path.basename(path)
+        if isinstance(error, formats.TooNew):
+            text = L("“{name}” was made with a newer version of BeamSkin Studio.", name=name)
+        elif isinstance(error, formats.TooLarge):
+            text = L("“{name}” is larger than 16384 × 16384 pixels.", name=name)
+        elif isinstance(error, formats.Unreadable):
+            text = L("“{name}” is damaged, or not a picture that can be opened here.", name=name)
+        else:
+            print(f"[WARNING] skin_maker: open {path}: {type(error).__name__}: {error}")
+            text = L("“{name}” could not be opened.", name=name) + " " + (
+                reason(error.code, hosting.PAINTNET, error.said) if isinstance(error, hosting.HostProblem) else describe(error))
+        notify(self, text, kind="error")
+
+    def open_path(self, path: str, by_plugin: bool = False) -> bool:
         for i, document in enumerate(self.documents):
             if document.path and os.path.normcase(document.path) == os.path.normcase(path):
                 self.tabs.setCurrentIndex(i)
                 return True
         name = os.path.basename(path)
         ext = os.path.splitext(path)[1].lower()
+        layered = self._layers_in(path, by_plugin)
         try:
             if ext == formats.PROJECT:
                 loaded = self.run_blocking(lambda _p, _c: formats.load_project(path), L("Opening {name}", name=name))
                 document = formats.project_document(loaded, path)
                 self.add_document(document, os.path.splitext(name)[0])
                 self._remember(path)
-            elif ext == ".svg":
+            elif ext == ".svg" and layered is None:
                 settings = formats.svg_settings(path)
                 scale = 4096 / max(settings["width"], settings["height"])
                 document = Document(max(1, round(settings["width"] * scale)), max(1, round(settings["height"] * scale)), None)
@@ -1545,8 +1563,8 @@ class SkinMakerWindow(EditCommands, LayerCommands, ViewCommands, TemplateCommand
                                               document.width, document.height))
                 document.active = document.root.children[0]
                 self.add_document(document, os.path.splitext(name)[0])
-            elif ext in formats.LAYERED:
-                found = self.run_blocking(lambda progress, _c: formats.read_layers(path, progress), L("Opening {name}", name=name))
+            elif layered is not None:
+                found = self.run_blocking(layered, L("Opening {name}", name=name))
                 document = formats.foreign_document(found, path if ext in formats.SAVED_AS else "")
                 document.lost = found.flattened | ({"left_out"} if found.left_out else set())
                 self.add_document(document, os.path.splitext(name)[0])
@@ -1562,15 +1580,10 @@ class SkinMakerWindow(EditCommands, LayerCommands, ViewCommands, TemplateCommand
             return True
         except Cancelled:
             return False
-        except formats.TooNew:
-            notify(self, L("“{name}” was made with a newer version of BeamSkin Studio.", name=name), kind="error")
-        except formats.TooLarge:
-            notify(self, L("“{name}” is larger than 16384 × 16384 pixels.", name=name), kind="error")
-        except formats.Unreadable:
-            notify(self, L("“{name}” is damaged, or not a picture that can be opened here.", name=name), kind="error")
         except Exception as e:
-            print(f"[WARNING] skin_maker: open {path}: {type(e).__name__}: {e}")
-            notify(self, L("“{name}” could not be opened.", name=name) + " " + describe(e), kind="error")
+            if isinstance(e, formats.Unreadable) and not by_plugin and file_plugins.reader(path) is not None:
+                return self.open_path(path, True)
+            self._could_not_open(path, e)
         return False
 
     def open_copy(self, path: str, name: str, own: str):
@@ -1620,12 +1633,12 @@ class SkinMakerWindow(EditCommands, LayerCommands, ViewCommands, TemplateCommand
         for path in self._ask_files(L("Import as layer"), True):
             self.import_path(path)
 
-    def import_path(self, path: str) -> None:
+    def import_path(self, path: str, by_plugin: bool = False) -> None:
         document, name = self.session.document, os.path.basename(path)
-        title = os.path.splitext(name)[0]
+        title, layered = os.path.splitext(name)[0], self._layers_in(path, by_plugin)
         self.session.settle()
         try:
-            if path.lower().endswith(".svg"):
+            if path.lower().endswith(".svg") and layered is None:
                 settings = formats.svg_settings(path)
                 matrix = formats.fitted(settings["width"], settings["height"], document)
                 scale = min(document.width / settings["width"], document.height / settings["height"]) * 0.5
@@ -1633,9 +1646,11 @@ class SkinMakerWindow(EditCommands, LayerCommands, ViewCommands, TemplateCommand
                     matrix = QTransform.fromScale(scale, scale) * QTransform.fromTranslate(
                         (document.width - settings["width"] * scale) / 2, (document.height - settings["height"] * scale) / 2)
                 document.add_vector(title, "svg", settings, matrix, L("Import"))
-            elif path.lower().endswith(formats.LAYERED):
-                def read(progress, _cancelled):
-                    found = formats.read_layers(path, progress)
+            elif layered is not None:
+                def read(progress, cancelled):
+                    found = layered(progress, cancelled)
+                    if found is None:
+                        return None
                     if len(found.layers) > 1 and (found.width, found.height) == (document.width, document.height):
                         return found, None
                     return found, self._imported(formats.composed(found.layers, found.width, found.height))
@@ -1661,13 +1676,11 @@ class SkinMakerWindow(EditCommands, LayerCommands, ViewCommands, TemplateCommand
             self._use_tool("move")
         except Cancelled:
             pass
-        except formats.TooLarge:
-            notify(self, L("“{name}” is larger than 16384 × 16384 pixels.", name=name), kind="error")
-        except formats.Unreadable:
-            notify(self, L("“{name}” is damaged, or not a picture that can be opened here.", name=name), kind="error")
         except Exception as e:
-            print(f"[WARNING] skin_maker: import {path}: {type(e).__name__}: {e}")
-            notify(self, L("“{name}” could not be opened.", name=name) + " " + describe(e), kind="error")
+            if isinstance(e, formats.Unreadable) and not by_plugin and file_plugins.reader(path) is not None:
+                self.import_path(path, True)
+            else:
+                self._could_not_open(path, e)
 
     def _larger(self, surface) -> bool:
         document = self.session.document
@@ -1687,7 +1700,9 @@ class SkinMakerWindow(EditCommands, LayerCommands, ViewCommands, TemplateCommand
         if document is None:
             return False
         self.session.settle()
-        path = document.path
+        path, (owner, uid) = document.path, self._inside_of(document)
+        if owner is not None and not elsewhere:
+            return self._save_inside(document, owner, uid)
         if elsewhere or not path:
             path = self._ask_place(document)
             if not path:
@@ -1765,17 +1780,26 @@ class SkinMakerWindow(EditCommands, LayerCommands, ViewCommands, TemplateCommand
     def export(self) -> None:
         document = self.session.document
         self.session.settle()
-        kinds = ((".dds", L("DDS for the game")), (".png", "PNG"), (".jpg", "JPG"), (".svg", "SVG"))
+        kinds = {f"{name} (*{ext})": (ext,) for ext, name in ((".dds", L("DDS for the game")), (".png", "PNG"), (".jpg", "JPG"))}
+        forms = {f"{form.name.replace('(', '[').replace(')', ']')} ({' '.join('*' + e for e in form.save)})": form for form in file_plugins.writers()}
+        kinds.update({text: form.save for text, form in forms.items()})
         start = os.path.join(self._folder(), document.name)
-        path, kind = QFileDialog.getSaveFileName(self, L("Export picture"), start, ";;".join(f"{n} (*{e})" for e, n in kinds))
+        path, kind = QFileDialog.getSaveFileName(self, L("Export picture"), start, ";;".join(kinds))
         if not path:
             return
         ext = os.path.splitext(path)[1].lower()
-        if ext not in (".dds", ".png", ".jpg", ".jpeg", ".svg"):
-            ext = next(e for e, n in kinds if kind.startswith(n))
-            path += ext
+        ext = {".jpeg": ".jpg"}.get(ext, ext)
+        if ext not in kinds.get(kind, ()):
+            other = next((text for text, endings in kinds.items() if ext and ext in endings), None)
+            if other is None:
+                ext = kinds[kind][0]
+                path += ext
+            kind = other or kind
         self.store.set("folder", os.path.dirname(path))
-        kept, key = dict(self.store.get("export", {})), ext.replace(".jpeg", ".jpg")[1:]
+        if kind in forms:
+            self._export_as(path, lambda: self._export_by_plugin(forms[kind], path))
+            return
+        kept, key = dict(self.store.get("export", {})), ext[1:]
         if ext == ".png" and document.bits > 8:
             key += "16"
         known = kept.get(key)
@@ -1785,13 +1809,19 @@ class SkinMakerWindow(EditCommands, LayerCommands, ViewCommands, TemplateCommand
         kept[key] = sheet.kept_settings()
         self.store.set("export", kept)
         picture, how = document.snapshot(), sheet.settings()
+        self._export_as(path, lambda: self.run_blocking(lambda progress, _c: formats.write_picture(path, picture, progress=progress, **how) or True,
+                                                        L("Exporting")))
+
+    def _export_as(self, path: str, work: Callable) -> None:
         try:
-            self.run_blocking(lambda progress, _c: formats.write_picture(path, picture, progress=progress, **how) or True, L("Exporting"))
+            if not work():
+                return
         except Cancelled:
             return
         except Exception as e:
             print(f"[WARNING] skin_maker: export {path}: {type(e).__name__}: {e}")
-            notify(self, L("The picture could not be exported.") + " " + describe(e), kind="error")
+            notify(self, L("The picture could not be exported.") + " " + (
+                reason(e.code, hosting.PAINTNET, e.said) if isinstance(e, hosting.HostProblem) else describe(e)), kind="error")
             return
         notify(self, L("Exported “{name}”.", name=os.path.basename(path)), kind="success")
 
@@ -1864,148 +1894,71 @@ class SkinMakerWindow(EditCommands, LayerCommands, ViewCommands, TemplateCommand
         document.deleteLater()
         return True
 
-    def _snapshots(self, document) -> dict:
-        out = {}
-        key = (document.info.get("car"), document.info.get("variant", ""))
+    def _project_skin(self, document, skins: list) -> Optional[dict]:
+        place = document.info.get("target")
+        return next((skin for skin in skins if place and place in [project_files.place_of(skin.get(field)) for field in project_files.FIELDS]), None)
+
+    def _pictures_for(self, document, skin: Optional[dict]) -> dict:
+        out, key = {}, (document.info.get("car"), document.info.get("variant", ""))
         for d in sorted(self.documents, key=lambda d: getattr(d, "used", 0)):
-            if (d.info.get("car"), d.info.get("variant", "")) == key:
+            if (d.info.get("car"), d.info.get("variant", "")) == key and (
+                    not skin or not d.info.get("target") or self._project_skin(d, [skin]) is not None):
                 out[d.info.get("slot", cars.MAIN)] = d
         out[document.info.get("slot", cars.MAIN)] = document
-        return {slot: d.snapshot() for slot, d in out.items()}
+        return out
 
-    def _mod_speed(self) -> str:
+    def _speed(self) -> str:
         there, chosen = [speed for _text, speed in dialogs.speeds()], self.store.get("mod_speed", dds.MEDIUM)
         return chosen if chosen in there else there[0]
 
-    def _set_mod_speed(self, speed: str) -> None:
-        if speed != self._mod_speed():
-            self.store.set("mod_speed", speed)
-        self._update_actions()
-
-    def quick_export(self, ask: bool = False) -> None:
-        document = self.session.document
+    def to_project(self, ask: bool = False) -> None:
+        document, project = self.session.document, self.project()
         self.session.settle()
-        carid, variant = document.info.get("car", ""), document.info.get("variant", "")
-        folder = document.info.get("target", "")
-        target = mod_export.target_at(folder, carid, variant) if folder else None
-        if target is None or ask:
-            found = mod_export.targets(carid, variant, self.mods_folder)
-            sheet = dialogs.ModDialog(self, found, self.car_box.currentText(), self.mod_name,
-                                      "" if document.name == L("Untitled") else document.name, folder, document.colorable, self._mod_speed())
+        if project.generating:
+            notify(self, L("The mod is being generated right now. Try again when it is finished."), kind="warning")
+            return
+        carid, variant, colorable = document.info.get("car", ""), document.info.get("variant", ""), document.colorable
+        skins = project.skins_of(carid, variant)
+        known = self._project_skin(document, skins)
+        skin, name = known, "" if document.name == L("Untitled") else document.name
+        if skin is None or ask or bool(skin.get("is_colorable")) != colorable:
+            def stays_white(skin: dict) -> bool:
+                return bool(project_files.empty_slots(skin, colorable, carid, variant, self._pictures_for(document, skin)))
+            sheet = dialogs.ProjectDialog(self, project.vehicle_name(carid, variant), skins, skin or project.skin_in_form(), name, colorable,
+                                          stays_white, self._speed())
             if not sheet.exec():
-                self._live_off()
                 return
-            self._set_mod_speed(sheet.speed.currentData())
-            target = sheet.target()
-            if target is None:
-                self._create_in_mod(document, names.clean(sheet.mod.currentText()), names.clean(sheet.skin.text()))
-                return
-            self._take_target(document, target)
-        self._export_to(document, target, False)
-
-    def _take_target(self, document, target) -> None:
-        for d in self.documents:
-            if (d.info.get("car"), d.info.get("variant", "")) == (document.info.get("car"), document.info.get("variant", "")):
-                if d is document or not d.info.get("target"):
-                    d.info["target"] = target.folder
-
-    def _create_in_mod(self, document, mod: str, skin: str) -> None:
-        snapshots, speed = self._snapshots(document), self._mod_speed()
-        carid, variant = document.info["car"], document.info.get("variant", "")
+            skin, name = sheet.target(), sheet.name()
+            self.store.set("mod_speed", sheet.speed.currentData())
+        if skin is not None:
+            name = skin.get("name", "")
+        pictures, speed, now = self._pictures_for(document, skin), self._speed(), dict(skin or {})
+        snapshots = {slot: d.snapshot() for slot, d in pictures.items()}
         try:
-            target = self.run_blocking(lambda progress, _c: mod_export.create(
-                mod, skin, self.author, carid, variant, snapshots, self.mods_folder, progress, self.car_box.currentText(), speed),
-                L("Saving to the mod"))
+            files = self.run_blocking(lambda progress, _c: project_files.write(now, name, colorable, carid, variant, snapshots, progress, speed),
+                                      L("Saving the textures"))
         except Cancelled:
             return
-        except mod_export.ExportError as e:
-            self._live_off()
-            texts = {"exists": L("This mod already has a skin called “{name}”. Choose it from the list, or use another name.", name=skin),
-                     "no_template": L("There is no skin template for this vehicle.")}
-            notify(self, texts.get(e.reason, describe(e)), kind="error")
-            return
         except Exception as e:
-            self._live_off()
-            print(f"[WARNING] skin_maker: new skin in {mod}: {type(e).__name__}: {e}")
-            notify(self, L("The skin could not be saved to the mod.") + " " + describe(e), kind="error")
+            print(f"[WARNING] skin_maker: textures for the project: {type(e).__name__}: {e}")
+            notify(self, L("The skin could not be put into the project.") + " " + describe(e), kind="error")
             return
-        self._take_target(document, target)
+        if not project.take_textures(carid, variant, skin, name, colorable, files):
+            notify(self, L("This skin is no longer in the project."), kind="warning")
+            return
+        for slot, d in pictures.items():
+            d.info["target"] = project_files.place_of(files[project_files.fields(colorable, slot)[COLOR]])
         if document.name == L("Untitled"):
-            document.name = skin
+            document.name = name
             self._history_changed(document)
-        notify(self, L("“{name}” is in the mod “{mod}”. Reload the vehicle in the game (Ctrl+R) to see it.", name=skin, mod=target.mod),
-               kind="success")
-
-    def _export_to(self, document, target, quiet: bool) -> None:
-        if self._export_task is not None:
-            self._export_again = True
-            return
-        snapshots, speed = self._snapshots(document), self._mod_speed()
-        task = self._export_task = Task(lambda progress, _c: mod_export.update(target, snapshots, progress, speed), self)
-        self.save_button.setText(L("Saving..."))
-
-        def finish():
-            self._export_task = None
-            self.save_button.setText(L("Save to mod"))
-            if self._export_again:
-                self._export_again = False
-                self._live_timer.start()
-
-        def done(files):
-            finish()
-            if quiet:
-                self.hint_label.setText(L("Saved to “{name}”.", name=target.name))
-            else:
-                notify(self, L("Saved to “{name}” ({files}).", name=target.name,
-                               files=", ".join(os.path.basename(f) for f in files)), kind="success")
-
-        def failed(error):
-            finish()
-            self._live_off()
-            if isinstance(error, mod_export.ExportError) and error.reason == "no_palette":
-                text = L("This skin has no paint mask. Make a new skin for a colorable one.")
-            elif isinstance(error, mod_export.ExportError):
-                document.info["target"] = ""
-                text = L("The skin’s folder is gone. Choose where to save it.")
-            else:
-                text = L("The skin could not be saved to the mod.") + " " + describe(error)
-            notify(self, text, kind="error")
-        task.done.connect(done)
-        task.failed.connect(failed)
-        task.start()
-
-    def _live_toggled(self, on: bool) -> None:
-        if not on:
-            self._live_timer.stop()
-            return
-        self.quick_export()
-        if not self.session.document.info.get("target"):
-            self._live_off()
-
-    def _live_off(self) -> None:
-        if self.actions["live_save"].isChecked():
-            self.actions["live_save"].setChecked(False)
+        if skin is not None and skin is known:
+            text = L("“{name}” has the new picture in your project. Generate the mod again to see it in the game.", name=name)
+        else:
+            text = L("“{name}” is in your project. Generate Mod on the Project page puts it in the game.", name=name)
+        notify(self, text, kind="success")
 
     def _picture_changed(self, document) -> None:
         self._tab_pictures()
-        if self.actions["live_save"].isChecked() and document in self.documents:
-            self._live_timer.start()
-
-    def _save_live(self) -> None:
-        document = self.session.document
-        if document is None or not self.actions["live_save"].isChecked():
-            return
-        tool = self.session.tool
-        if QApplication.mouseButtons() != Qt.MouseButton.NoButton or tool.pending() or self._busy or (
-                self._asking or QApplication.activeModalWidget() is not None):
-            self._live_timer.start()
-            return
-        target = mod_export.target_at(document.info.get("target", ""), document.info.get("car", ""), document.info.get("variant", ""))
-        if target is None:
-            self._live_off()
-            notify(self, L("The skin’s folder is gone. Choose where to save it."), kind="warning")
-            return
-        self._export_to(document, target, True)
 
     def _mirror_changed(self, _i) -> None:
         self.session.mirror = self.mirror_box.currentData()
@@ -2110,13 +2063,13 @@ class SkinMakerWindow(EditCommands, LayerCommands, ViewCommands, TemplateCommand
         late.timeout.connect(busy.show)
         late.start(250)
         task.progress.connect(busy.progress)
-        QApplication.instance().installEventFilter(self)
+        self._guard(True)
         try:
             with sharing():
                 task.start()
                 loop.exec()
         finally:
-            QApplication.instance().removeEventFilter(self)
+            self._guard(False)
             self._busy, self._gate, self._over = None, before, None
             late.stop()
             busy.hide()
@@ -2131,7 +2084,28 @@ class SkinMakerWindow(EditCommands, LayerCommands, ViewCommands, TemplateCommand
               QEvent.Type.KeyPress, QEvent.Type.KeyRelease, QEvent.Type.Shortcut, QEvent.Type.ShortcutOverride,
               QEvent.Type.TabletPress, QEvent.Type.TabletMove, QEvent.Type.TabletRelease, QEvent.Type.Drop}
 
+    def _guard(self, on: bool) -> None:
+        self._guards += 1 if on else -1
+        if on:
+            new = [one for host in {self, self._over or self} for one in (host, *host.findChildren(QWidget), *host.findChildren(QAction))]
+            for one in new:
+                one.installEventFilter(self)
+            self._guarded = self._guarded + new
+        elif not self._guards:
+            for one in self._guarded:
+                if isValid(one):
+                    one.removeEventFilter(self)
+            self._guarded = []
+
+    _guards = 0
+    _guarded: list = []
+
     def eventFilter(self, watched, event):
+        if self._guards and event.type() == QEvent.Type.ChildPolished and isinstance(event.child(), QWidget):
+            new = [event.child(), *event.child().findChildren(QWidget)]
+            for one in new:
+                one.installEventFilter(self)
+            self._guarded = self._guarded + new
         if self._gate is not None and event.type() == QEvent.Type.Shortcut and isinstance(watched, QAction):
             return self._busy is not None or watched.parent() is self and watched not in [self.actions[n] for n in self.VIEWING]
         if self._gate is not None and event.type() in self._INPUT and isinstance(watched, QWidget) and (
@@ -2147,8 +2121,7 @@ class SkinMakerWindow(EditCommands, LayerCommands, ViewCommands, TemplateCommand
         self._asking = dialog if on else None
         self._gate = (lambda widget: widget is self.canvas or any(
             host is widget or host.isAncestorOf(widget) for host in (car, self.statusBar()))) if on else None
-        app = QApplication.instance()
-        (app.installEventFilter if on else app.removeEventFilter)(self)
+        self._guard(on)
         self.canvas.only_view = on
         self.canvas.update_cursor()
         if on:
@@ -2205,8 +2178,6 @@ class SkinMakerWindow(EditCommands, LayerCommands, ViewCommands, TemplateCommand
                 self._asking.activateWindow()
             return
         self.session.settle()
-        if self._live_timer.isActive() and self._export_task is None:
-            self._save_live()
         while self.documents:
             if not self.close_document(self.tabs.currentIndex()):
                 event.ignore()
@@ -2214,8 +2185,6 @@ class SkinMakerWindow(EditCommands, LayerCommands, ViewCommands, TemplateCommand
         self._loading += 1
         if self._load_task is not None:
             self._load_task.cancel()
-        if self._export_task is not None:
-            self._export_task.join(30)
         self._keep_layout()
         carid, variant = self.car()
         for key, value in (("car", carid), ("variant", variant), ("tools", self.session.options),
@@ -2224,6 +2193,7 @@ class SkinMakerWindow(EditCommands, LayerCommands, ViewCommands, TemplateCommand
             self.store.set(key, value)
         self.store.save()
         self.recovery.stop()
+        self.panels.close()
         self.viewport.stop()
         self._forget_outside()
         self.plugins.hosts.close()

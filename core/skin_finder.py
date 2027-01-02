@@ -266,22 +266,28 @@ def _absolute(definition: dict, folder: str, vfs) -> None:
 
 class Meshes:
 
-    def __init__(self, vfs, carid: str):
+    def __init__(self, vfs, carid: str, read: Optional[dict] = None):
         self.vfs, self.carid = vfs, carid
+        read = {} if read is None else read
         self.materials: dict[str, set] = {}
         self.names: dict[str, str] = {}
         self.files: list[str] = []
+        self.where: dict[str, set] = {}
         from core.model_preview.dae_search import shape_files
         for folder in (f"vehicles/{carid}/", "vehicles/common/"):
             for path in shape_files(vfs, folder):
-                try:
-                    pairs = list(self._pairs(path))
-                except Exception as e:
-                    print(f"[WARNING] skin_finder: model {path!r} can't be read: {type(e).__name__}: {e}")
+                if path not in read:
+                    try:
+                        read[path] = list(self._pairs(path))
+                    except Exception as e:
+                        print(f"[WARNING] skin_finder: model {path!r} can't be read: {type(e).__name__}: {e}")
+                        read[path] = None
+                if read[path] is None:
                     continue
                 self.files.append(path)
-                for mesh, material in pairs:
+                for mesh, material in read[path]:
                     self.materials.setdefault(mesh.casefold(), set()).add(material.casefold())
+                    self.where.setdefault(mesh.casefold(), set()).add(path)
                     self.names.setdefault(material.casefold(), material)
 
     def _pairs(self, path: str):
@@ -542,13 +548,13 @@ class _Finder:
 
     def _configurations(self) -> list:
         if self._sets is None:
-            self._sets = list(self._read_configurations())
+            self._sets = [meshes for _path, meshes in self._read_configurations(
+                self.files.vfs.files(f"vehicles/{self.carid}/", ".pc", recursive=False))]
         return self._sets
 
-    def _read_configurations(self):
+    def _read_configurations(self, paths: list):
         from core.model_preview.variants import chosen_from_pc
-        paths = self.files.vfs.files(f"vehicles/{self.carid}/", ".pc", recursive=False)
-        tables = [{}]
+        tables = [("", {})]
         for path in paths[:_MOST_CONFIGS]:
             try:
                 chosen = chosen_from_pc(parse_loose_json(_text(self.files.vfs.read(path))))
@@ -556,10 +562,10 @@ class _Finder:
                 print(f"[DEBUG] skin_finder: {path!r}: {type(e).__name__}: {e}")
                 continue
             if chosen:
-                tables.append(chosen)
+                tables.append((path, chosen))
         slots_of = {name: _slots(body) for name, body in self.files.parts.items()}
         meshes_of = {name: [m.casefold() for m in _meshes(body)] for name, body in self.files.parts.items()}
-        for chosen in tables:
+        for path, chosen in tables:
             main = chosen.get("__main")
             todo = [main] if main in slots_of else self.files.main_parts()[:1]
             seen, meshes = set(), set()
@@ -571,7 +577,7 @@ class _Finder:
                 meshes.update(meshes_of[part])
                 todo += [chosen.get(s.name, s.default) or "" for s in slots_of[part]]
             if meshes:
-                yield meshes
+                yield path, meshes
 
     def _joins(self, base: str, main: str) -> str:
         same = self._same_sheet(base, main) if self.by_base[base] and self.by_base[main] else None
@@ -588,12 +594,15 @@ class _Finder:
             return ""
         return "it has a sheet of its own"
 
-    def _groups(self, base: str, uv_set: int):
+    def _groups(self, base: str, uv_set: int, only: Optional[set] = None):
         from core.model_preview.dae_geometry import parse_shape
-        meshes = self.worn.get(base) or ()
+        meshes = self.worn.get(base) or set()
+        if only is not None:
+            meshes = meshes & only
         if not meshes:
             return
-        for path in self._meshes.files:
+        files = set().union(*(self._meshes.where.get(mesh, ()) for mesh in meshes))
+        for path in (p for p in self._meshes.files if p in files):
             model = parse_shape(self._meshes.vfs.shape_file(path), uv_set, only=lambda nodes: [
                 n for n in nodes if n.casefold() in meshes])
             for g in model.groups:
@@ -640,10 +649,10 @@ class _Finder:
         share = float(used.mean())
         return share, area / share if share else 0.0, used
 
-    def _places(self, base: str, uv_set: int, cells: int = 48):
+    def _places(self, base: str, uv_set: int, cells: int = 48, only: Optional[set] = None):
         import numpy as np
         where, weight, ends = np.zeros((cells * cells, 3)), np.zeros(cells * cells), []
-        for _mesh, corners, g in self._groups(base, uv_set):
+        for _mesh, corners, g in self._groups(base, uv_set, only):
             if not g.has_uv:
                 continue
             points = np.asarray(corners[:, 0:3], dtype=np.float64).reshape(-1, 3, 3)
@@ -718,13 +727,15 @@ class _Finder:
 
     def _typical(self, base: str) -> Optional[_Skin]:
         stock = self._stock(base)
+        trim = {_file_key(s.get("opacityMap")) for s in stages_of(self.files.materials.get(base) or {})} - {""}
         entries = []
         for skin in self.by_base[base]:
             made = self._entry(skin, stock)
             if made:
-                layer = made[0]["Stages"][made[1]]
+                layer, over = made[0]["Stages"][made[1]], made[0]["Stages"][made[1] + 1:]
                 entries.append((skin, made, any(not f.startswith("@") for f in self._sheet(skin, stock)),
-                                uses_second_uv(layer), bool(layer.get("opacityMap"))))
+                                uses_second_uv(layer),
+                                bool(layer.get("opacityMap")) or any(_file_key(s.get("opacityMap")) in trim for s in over)))
         if not entries:
             return None
 
@@ -885,6 +896,7 @@ class _Finder:
 class _NoMeshes:
     materials: dict = {}
     files: list = []
+    where: dict = {}
 
 
 _NO_MESHES = _NoMeshes()
@@ -928,8 +940,132 @@ def _finished(stage: dict, own: set, carid: str) -> dict:
     return layer
 
 
+_OWN_BODY, _OWN_SHARE = 1.5, 0.1
+_OWN_LAYOUT = 5.0
+_SAME_WAY, _OTHER_WAY = 0.6, 0.35
+
+
+def joined(car: CarFiles, addon: CarFiles, vfs) -> CarFiles:
+    both = object.__new__(CarFiles)
+    both.vfs, both.carid = vfs, addon.carid
+    for name in ("parts", "part_files", "materials", "material_names"):
+        setattr(both, name, {**getattr(car, name), **getattr(addon, name)})
+    skins = {s.name.casefold(): s for s in (*car.skins, *addon.skins)}
+    both.skins, both.unread = list(skins.values()), car.unread + addon.unread
+    return both
+
+
+class _AddonFinder(_Finder):
+
+    def __init__(self, both: CarFiles, open_meshes, car: CarFiles, addon: CarFiles):
+        super().__init__(both, open_meshes)
+        self.car, self.addon = car, addon
+        folder = f"vehicles/{addon.carid}/".lower()
+        self.brought = {mesh.casefold() for name, body in addon.parts.items()
+                        if addon.part_files[name].lower().startswith(folder) for mesh in _meshes(body)}
+        self.brought -= {mesh.casefold() for body in car.parts.values() for mesh in _meshes(body)}
+
+    def bodywork(self) -> dict:
+        out = {}
+        for base, meshes in self.worn.items():
+            definition = self.files.materials.get(base)
+            painted = takes_paint(definition) if definition else self.outside(base) > 0
+            if meshes & self.brought and painted and not _is_other(base) and not self._see_through(base):
+                areas = self._areas(base)
+                size = sum(areas.get(mesh, 0.0) for mesh in meshes & self.brought)
+                if size > 0.05:
+                    out[base] = size
+        return out
+
+    def _ways(self, base: str, uv_set: int, only: Optional[set], cells: int = 48):
+        import numpy as np
+        way, size = np.zeros((cells * cells, 3)), np.zeros(cells * cells)
+        for _mesh, corners, g in self._groups(base, uv_set, only):
+            if not g.has_uv:
+                continue
+            points = np.asarray(corners[:, 0:3], dtype=np.float64).reshape(-1, 3, 3)
+            uvs = np.asarray(corners[:, 6:8], dtype=np.float64).reshape(-1, 3, 2)
+            whole = np.ptp(uvs, axis=1).max(axis=1) < 0.5
+            points, uvs = points[whole], uvs[whole]
+            normal = np.cross(points[:, 1] - points[:, 0], points[:, 2] - points[:, 0])
+            for share in ((1 / 3, 1 / 3, 1 / 3), (0.7, 0.15, 0.15), (0.15, 0.7, 0.15), (0.15, 0.15, 0.7)):
+                uv = np.floor((np.tensordot(uvs, share, axes=([1], [0])) % 1.0) * cells).astype(int) % cells
+                np.add.at(way, uv[:, 1] * cells + uv[:, 0], normal)
+                np.add.at(size, uv[:, 1] * cells + uv[:, 0], np.linalg.norm(normal, axis=1))
+        length = np.linalg.norm(way, axis=1)
+        return way / np.maximum(length, 1e-9)[:, None], (size > 0) & (length > 0.3 * size)
+
+    def _alike(self, base: str, main: str) -> Optional[float]:
+        import numpy as np
+        uv_set = 1
+        for skin in self.by_base.get(main, ())[:1]:
+            index, _fields = self._skin_layer(skin, self._stock(main))
+            uv_set = int(index >= 0 and uses_second_uv(stages_of(skin.definition)[index]))
+        (new, has_new), (old, has_old) = (self._ways(base, uv_set, self.brought & self.worn.get(base, set())),
+                                          self._ways(main, uv_set, self.worn.get(main, set()) - self.brought))
+        both = has_new & has_old
+        if both.sum() < 100:
+            return None
+        return float((np.einsum("ij,ij->i", new[both], old[both]) > 0.7).mean())
+
+    def _is_jumbled(self, base: str) -> bool:
+        alike = self._alike(base, base) if self.worn.get(base, set()) - self.brought else None
+        return alike is not None and alike < _OTHER_WAY
+
+    def own_body(self, work: dict, covered: set) -> Optional[tuple]:
+        new = {b: size for b, size in work.items() if b not in covered and b not in self.car.materials
+               and not self.worn.get(b, set()) - self.brought}
+        whole = self.plan()
+        entries = {name.rsplit(".", 2)[0].casefold(): (name, entry) for name, entry in whole.materials.items()}
+        moved = {b: size for b, size in work.items() if b in covered and size >= _OWN_LAYOUT and b in entries
+                 and self._is_jumbled(b)}
+        if sum(new.values()) < max(_OWN_BODY, _OWN_SHARE * sum(work.values())) and not moved or not entries:
+            return None
+        first = max(sorted(moved or new), key=(moved or new).get)
+        plan = SkinPlan(self.carid, whole.slot, whole.slot_types, whole.token, source_json=whole.source_json,
+                        source_jbeam=whole.source_jbeam)
+        main = next(iter(entries))
+        beside = not moved and (first in entries or not self._joins(first, main)
+                                or (self._alike(first, main) or 0.0) > _SAME_WAY)
+        if beside:
+            plan.materials.update(whole.materials)
+        uv_set = self.uv_set(first)
+        for base in sorted({**moved, **new}, key=lambda b: b != first):
+            if f"{self.files.material_names.get(base, base)}.{plan.token}.skinname" in plan.materials:
+                continue
+            why = "" if base == first else self._joins(base, main if beside else first)
+            entry = None if why else self._learned(base) or self._painted(base, uv_set)
+            if entry is None:
+                plan.left_out[base] = why or "it can't be read"
+                continue
+            plan.from_paint |= not self.by_base[base]
+            self._add(plan, base, entry)
+        plan.note(f"an add-on's own body: {', '.join(plan.materials)}"
+                  f"{' (on the sheet of the vehicle)' if beside else ''}")
+        mine = {**moved, **new}.keys() - plan.left_out.keys()
+        sizes = {path: sum(self._size(base, meshes & self.brought) for base in mine)
+                 for path, meshes in self._read_configurations(
+                     self.addon.vfs.files(f"vehicles/{self.carid}/", ".pc", recursive=False)) if path}
+        most = max(sizes.values(), default=0.0)
+        return plan, [posixpath.splitext(posixpath.basename(path))[0] for path, size in sizes.items()
+                      if most and size > 0.5 * most]
+
+
+def bodywork(car: CarFiles, addon: CarFiles, both: CarFiles, open_meshes) -> dict:
+    return _AddonFinder(both, open_meshes, car, addon).bodywork()
+
+
+def find_body(car: CarFiles, addon: CarFiles, both: CarFiles, open_meshes, work: dict, covered: set):
+    return _AddonFinder(both, open_meshes, car, addon).own_body(work, covered)
+
+
 def find(files: CarFiles, open_meshes=None, slot: str = "") -> SkinPlan:
     return _Finder(files, open_meshes).plan(slot)
+
+
+def main_slot(files: CarFiles) -> tuple:
+    name, types = _Finder(files).slot()
+    return (name, *types)
 
 
 class LooseFiles:

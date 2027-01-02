@@ -20,10 +20,10 @@ from core.skin_maker.layers import GroupLayer, Layer, PixelLayer
 from core.skin_maker.tiles import MAX_SIDE, Surface, premultiplied, straight
 from core.skin_maker.work import WORKERS
 
-_BLENDS = (("Normal", "normal"), ("Multiply", "multiply"), ("Additive", "add"), ("ColorBurn", "color_burn"), ("ColorDodge", "color_dodge"),
+BLENDS = (("Normal", "normal"), ("Multiply", "multiply"), ("Additive", "add"), ("ColorBurn", "color_burn"), ("ColorDodge", "color_dodge"),
            ("Reflect", "reflect"), ("Glow", "glow"), ("Overlay", "overlay"), ("Difference", "difference"), ("Negation", "negation"),
            ("Lighten", "lighten"), ("Darken", "darken"), ("Screen", "screen"), ("Xor", "xor"))
-_NUMBERS = {name: i for i, (_theirs, name) in enumerate(_BLENDS)}
+_NUMBERS = {name: i for i, (_theirs, name) in enumerate(BLENDS)}
 _PLAIN = {1: ("?", 1), 2: ("B", 1), 6: ("d", 8), 7: ("h", 2), 8: ("i", 4), 9: ("q", 8), 10: ("b", 1), 11: ("f", 4), 12: ("q", 8), 13: ("q", 8),
           14: ("H", 2), 15: ("I", 4), 16: ("Q", 8)}
 _PIECE = 1 << 18
@@ -274,8 +274,8 @@ def read_pdn(data: bytes, progress: Callable = lambda done: None) -> Opened:
         if number is None:
             op = next((of(p["blendOp"]) for p in props if p["blendOp"] is not None), None)
             name = "" if op is None else op.kind.rsplit("+", 1)[-1].removesuffix("BlendOp")
-            number = next((i for i, (theirs, _ours) in enumerate(_BLENDS) if theirs == name), 0)
-        new.mode = _BLENDS[number][1] if 0 <= number < len(_BLENDS) else "normal"
+            number = next((i for i, (theirs, _ours) in enumerate(BLENDS) if theirs == name), 0)
+        new.mode = BLENDS[number][1] if 0 <= number < len(BLENDS) else "normal"
         out.layers.append(new)
     return out
 
@@ -364,7 +364,7 @@ def _described(layers: list, width: int, height: int) -> bytes:
             ("Layer+height", _INT, height), ("Layer+properties", ("PaintDotNet.Layer+LayerProperties", data), _to(part["look"]))))
     for i, (layer, part) in enumerate(zip(layers, parts)):
         number = _NUMBERS.get(layer.mode, 0)
-        op = f"PaintDotNet.UserBlendOps+{_BLENDS[number][0]}BlendOp"
+        op = f"PaintDotNet.UserBlendOps+{BLENDS[number][0]}BlendOp"
         w.object(part["mix"], "PaintDotNet.BitmapLayer+BitmapLayerProperties", data, (("blendOp", (op, data), _to(part["op"])),))
         w.object(part["surface"], "PaintDotNet.Surface", core, (
             ("width", _INT, width), ("height", _INT, height), ("stride", _INT, 4 * width), ("scan0", ("PaintDotNet.MemoryBlock", core), _to(part["memory"]))))
@@ -390,9 +390,8 @@ def _small(picture) -> bytes:
     return out.getvalue()
 
 
-def write_pdn(path: str, picture, progress: Callable = lambda done: None) -> set:
-    width, height = picture.width, picture.height
-    plainer = Plainer(width, height, (), _NUMBERS)
+def plain_layers(picture) -> tuple:
+    plainer = Plainer(picture.width, picture.height, (), _NUMBERS)
     layers: list = []
 
     def flat(several: list, visible: bool = True) -> None:
@@ -403,8 +402,11 @@ def write_pdn(path: str, picture, progress: Callable = lambda done: None) -> set
                 layer.visible = layer.visible and visible
                 layers.append(layer)
     flat(with_paint_areas(plainer, picture.root.children))
-    if not layers:
-        layers.append(PixelLayer("Background", Surface(width, height)))
+    return layers or [PixelLayer("Background", Surface(picture.width, picture.height))], plainer.notes
+
+
+def write_pdn(path: str, picture, progress: Callable = lambda done: None) -> set:
+    width, height, (layers, notes) = picture.width, picture.height, plain_layers(picture)
     head = (f'<pdnImage width="{width}" height="{height}" layers="{len(layers)}" savedWithVersion="{_VERSION}"><custom>'
             f'<thumb png="{base64.b64encode(_small(picture)).decode()}" /><{INFO} about={quoteattr(info_text(picture))} />'
             '</custom></pdnImage>').encode()
@@ -427,7 +429,7 @@ def write_pdn(path: str, picture, progress: Callable = lambda done: None) -> set
                     data = job.result()
                     f.write(struct.pack(">II", which, len(data)) + data)
             progress((i + 1) / len(layers))
-    return plainer.notes
+    return notes
 
 
-__all__ = ["Layer", "read_pdn", "write_pdn"]
+__all__ = ["BLENDS", "Layer", "plain_layers", "read_pdn", "write_pdn"]

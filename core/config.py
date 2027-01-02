@@ -88,6 +88,11 @@ def user_variant_suffixes(carid: str) -> list[str]:
                   if isinstance(key, str) and key.lower().startswith(prefix))
 
 
+def user_variant_configs(carid: str, variant_suffix: str) -> set[str]:
+    found = user_variant_info(carid, variant_suffix).get("configs")
+    return {str(name).casefold() for name in found} if isinstance(found, list) else set()
+
+
 def is_single_layer_variant(carid: str, variant_suffix: str) -> bool:
     if not variant_suffix:
         return True

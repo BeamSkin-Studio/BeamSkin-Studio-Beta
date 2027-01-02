@@ -1,0 +1,7 @@
+#!/bin/sh
+# Qt's web view runs in processes of its own, started with this. They need the libraries that start.py has loaded for the app.
+HERE="$(dirname "$(readlink -f "$0")")"
+if [ -n "$BEAMSKIN_LIBRARIES" ]; then
+    export LD_LIBRARY_PATH="$BEAMSKIN_LIBRARIES${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+fi
+exec "$HERE/QtWebEngineProcess.real" "$@"

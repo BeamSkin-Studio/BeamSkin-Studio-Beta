@@ -126,3 +126,13 @@ def _add(path: QPainterPath, points: list) -> None:
         else:
             path.cubicTo(*handle(i, j, 1), *handle(j, i, -1), *points[j])
     path.closeSubpath()
+
+
+def outline_path(mask: np.ndarray, tolerance: float = 0.9) -> QPainterPath:
+    path = QPainterPath()
+    path.setFillRule(path.fillRule().OddEvenFill)
+    for loop in _loops(mask):
+        loop = _thinned(loop, tolerance)
+        if len(loop) > 2:
+            _add(path, loop)
+    return path

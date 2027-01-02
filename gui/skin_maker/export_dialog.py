@@ -6,7 +6,7 @@ from PySide6.QtCore import QLocale
 from PySide6.QtGui import QColor
 from PySide6.QtWidgets import QCheckBox, QComboBox, QHBoxLayout, QLineEdit, QSpinBox, QToolButton, QVBoxLayout, QWidget
 
-from core.skin_maker import dds, fast, formats, mod_export, png
+from core.skin_maker import dds, fast, formats, png, project_files
 from core.skin_maker.dds_kinds import KINDS
 from core.skin_maker.layers import COLOR, PALETTE
 from gui.skin_maker.dialogs import Sheet, speeds
@@ -294,10 +294,10 @@ class ExportDialog(Sheet):
         own, contents = (w, h), self.value("contents") if self.ext == ".dds" else dds.FLAT
         side = formats.cube_side(w, h) if contents == dds.CUBE else 0
         if side:
-            fit = mod_export.export_size(side, side)[0]
+            fit = project_files.export_size(side, side)[0]
             first, name = (w // side * fit, h // side * fit), lambda size: f"6 × {size[0] * side // w} × {size[0] * side // w}"
         else:
-            first, name = mod_export.export_size(w, h) if self.ext == ".dds" else own, lambda size: f"{size[0]} × {size[1]}"
+            first, name = project_files.export_size(w, h) if self.ext == ".dds" else own, lambda size: f"{size[0]} × {size[1]}"
         least = first[0] * side // w if side else min(first)
         sizes = [(first[0] >> i, first[1] >> i) for i in range(12) if i == 0 or least >> i >= 4]
         if contents == dds.VOLUME:

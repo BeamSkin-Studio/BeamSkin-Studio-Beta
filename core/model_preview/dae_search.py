@@ -14,7 +14,7 @@ from .vehicle_fs import VehicleFS
 
 CACHE_DIR = os.path.join(tempfile.gettempdir(), "BeamSkinStudio_preview")
 
-_KEY = "mesh-names"
+_KEY = "mesh-names-2"
 _NODE_TAG = re.compile(rb"<(?:[\w.-]+:)?node\b([^>]*)>")
 _ATTR = re.compile(rb'\b(?:name|id)\s*=\s*"([^"]*)"')
 _NAME_MEM: dict[str, frozenset] = {}

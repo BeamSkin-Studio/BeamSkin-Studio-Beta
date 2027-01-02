@@ -1,6 +1,7 @@
 from __future__ import annotations
 import importlib
 import os
+import threading
 import traceback
 from typing import Dict, Optional
 
@@ -12,9 +13,10 @@ from gui.theme import COLORS, APP_QSS, font
 from gui.state   import state
 from gui.icon_helper import logo_path, set_window_icon
 from gui.widgets import Toast, FadeStack, notify
-from utils import session_log
+from core import github
+from utils import session_log, start_watch
 
-from gui.components.navigation import Topbar, Sidebar
+from gui.components.navigation import Topbar, Sidebar, online_page_there
 from gui.components.preview    import HoverPreviewManager, create_preview_overlay
 
 try:
@@ -33,7 +35,8 @@ def _short_reason(exc: BaseException) -> str:
     return f"{type(exc).__name__}: {exc}{where}"
 
 
-class OnlineUnavailableTab(QWidget):
+class PageFailedTab(QWidget):
+
     def __init__(self, parent=None, error: str = "", **_):
         super().__init__(parent)
         self.setStyleSheet(f"background:{COLORS['app_bg']};")
@@ -47,14 +50,13 @@ class OnlineUnavailableTab(QWidget):
         icon.setStyleSheet("background:transparent;border:none;")
         col.addWidget(icon)
 
-        title = QLabel(t("online.unavailable", default="Online Features Unavailable"))
+        title = QLabel(t("errors.page_failed", default="This page could not be opened"))
         title.setFont(font(20, "bold"))
         title.setAlignment(Qt.AlignCenter)
         title.setStyleSheet(f"color:{COLORS['text']};background:transparent;")
         col.addWidget(title)
 
-        sub = QLabel(t("online.online_server",
-                        default="This feature requires an active server connection."))
+        sub = QLabel(t("errors.page_failed_text", default="The rest of BeamSkin Studio still works. Restart it to try again."))
         sub.setFont(font(13))
         sub.setAlignment(Qt.AlignCenter)
         sub.setWordWrap(True)
@@ -63,7 +65,7 @@ class OnlineUnavailableTab(QWidget):
 
         if error:
             col.addSpacing(10)
-            reason = QLabel(f"{t('online.load_error', default='Could not load the Online tab')}:\n{error}")
+            reason = QLabel(error)
             reason.setFont(font(11))
             reason.setAlignment(Qt.AlignCenter)
             reason.setWordWrap(True)
@@ -207,8 +209,9 @@ class BeamSkinStudioApp(QMainWindow):
                              {"refresh_vehicle_list_callback": self._refresh_vehicle_list, **quiet}),
             "settings":     ("gui.tabs.settings_tab", "SettingsTab", dict(quiet)),
             "about":        ("gui.tabs.about", "AboutTab", {}),
-            "online_tab":   ("gui.tabs.online_tab", "OnlineTab", dict(quiet)),
         })
+        if online_page_there():
+            self.tabs.offer("online_tab", ("gui.online.page", "OnlinePage", {}))
         if state.testing_mode:
             self.show_testing_page(True)
 
@@ -250,7 +253,7 @@ class BeamSkinStudioApp(QMainWindow):
             if name == "online_tab":
                 self.topbar.set_online_available(False)
                 return None
-            tab = OnlineUnavailableTab(self._stack, error=_short_reason(e))
+            tab = PageFailedTab(self._stack, error=_short_reason(e))
         self._stack.addWidget(tab)
         return tab
 
@@ -304,7 +307,7 @@ class BeamSkinStudioApp(QMainWindow):
             print(f"[WARNING] open_skin_maker: no project vehicle: {type(e).__name__}: {e}")
         try:
             from gui.skin_maker.window import SkinMakerWindow
-            window = SkinMakerWindow(self.sidebar.get_author(), self.sidebar.get_mod_name(), carid, variant)
+            window = SkinMakerWindow(lambda: self.tabs.get("generator"), carid, variant)
         except Exception as e:
             traceback.print_exc()
             from core.user_errors import describe
@@ -381,7 +384,7 @@ class BeamSkinStudioApp(QMainWindow):
         self._heartbeat.timeout.connect(session_log.heartbeat)
         self._heartbeat.start(4000)
         QApplication.instance().commitDataRequest.connect(
-            lambda _manager: session_log.ended("because the computer is shutting down"))
+            lambda _manager: (session_log.ended("because the computer is shutting down"), start_watch.tell(start_watch.OVER)))
         try:
             from gui.components import action_log
             action_log.start()
@@ -431,6 +434,13 @@ class BeamSkinStudioApp(QMainWindow):
         self._discord_timer.start()
         QApplication.instance().aboutToQuit.connect(self._discord.stop)
         self._push_discord_activity()
+        if is_discord_presence_enabled():
+            QTimer.singleShot(8000, lambda: threading.Thread(target=self._find_site, daemon=True).start())
+
+    @staticmethod
+    def _find_site():
+        import requests
+        github.find_site(requests.head)
 
     def _project_car_text(self) -> str:
         gen = self.tabs.get("generator")
@@ -458,7 +468,7 @@ class BeamSkinStudioApp(QMainWindow):
             "timestamps": {"start": self._discord.started_at},
             "buttons": [
                 {"label": t("discord.button_get", default="Get BeamSkin Studio")[:32],
-                 "url": "https://beamskin-studio.github.io/BeamSkin-Studio-Beta/"},
+                 "url": github.site()},
                 {"label": t("discord.button_discord", default="Join the Discord")[:32],
                  "url": "https://discord.gg/mbr3YxZzrr"},
             ],

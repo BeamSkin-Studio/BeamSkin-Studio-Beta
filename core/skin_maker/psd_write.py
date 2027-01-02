@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import struct
+import uuid
 import zlib
 from concurrent.futures import ThreadPoolExecutor
 from typing import Callable, Iterable, Optional
@@ -10,7 +11,7 @@ import numpy as np
 from PySide6.QtCore import QRect
 from PySide6.QtGui import QPainterPath
 
-from core.skin_maker import depth, styles
+from core.skin_maker import depth, inside, styles
 from core.skin_maker.filters import FILTERS
 from core.skin_maker.foreign import INFO, Plainer, TooMuch, info_text, packed_rows, with_paint_areas
 from core.skin_maker.layers import AdjustLayer, GroupLayer, Layer, MaskLayer, VectorLayer
@@ -44,6 +45,10 @@ class Object(tuple):
     pass
 
 
+class Many(tuple):
+    pass
+
+
 def _word(text: str) -> bytes:
     data = text.encode("latin-1")
     return struct.pack(">I", 0 if len(data) == 4 else len(data)) + data
@@ -69,6 +74,11 @@ def _value(value) -> bytes:
         return b"enum" + _word(value[0]) + _word(value[1])
     if isinstance(value, Object):
         return b"Objc" + descriptor(*value)
+    if isinstance(value, Many):
+        kind, parts = value
+        count = len(next(iter(parts.values())))
+        return b"ObAr" + struct.pack(">I", count) + unicode_text("") + _word(kind) + struct.pack(">I", len(parts)) + b"".join(
+            _word(key) + b"UnFl#Pxl" + struct.pack(f">I{count}d", count, *numbers) for key, numbers in parts.items())
     if isinstance(value, list):
         return b"VlLs" + struct.pack(">I", len(value)) + b"".join(_value(v) for v in value)
     raise TypeError(type(value))
@@ -337,6 +347,57 @@ def _shape(layer: VectorLayer, width: int, height: int) -> Optional[list]:
     return [(b"SoCo", _numbered("null", {"Clr ": _color(s["fill"])})), (b"vmsk", struct.pack(">II", 3, 0) + _full_path(path, width, height))]
 
 
+def _pascal(text: str) -> bytes:
+    data = text.encode("latin-1", "replace")[:255]
+    return bytes((len(data),)) + data
+
+
+def _smart(layer: VectorLayer) -> Optional[list]:
+    s = layer.settings
+    kept = inside.blocks(s, layer.matrix)
+    if kept is not None:
+        return [(key, kept[key]) for key in (b"PlLd", b"SoLd") if key in kept]
+    if inside.loses(s) or not s.get("data"):
+        return None
+    corners = inside.corners(s, layer.matrix)
+    across, down = _texels(s["width"]), _texels(s["height"])
+    warp = {"warpStyle": Enum(("warpStyle", "warpNone")), "warpValue": 0.0, "warpPerspective": 0.0, "warpPerspectiveOther": 0.0, "warpRotate": Enum(("Ornt", "Hrzn")),
+            "bounds": Object(("Rctn", {"Top ": _texels(0), "Left": _texels(0), "Btom": down, "Rght": across})), "uOrder": 4, "vOrder": 4}
+    never = Object(("null", {"numerator": 0, "denominator": 600}))
+    if s.get("mesh"):
+        lines_x, lines_y, points = s["mesh"]
+        if (len(lines_x), len(lines_y)) != (2, 2):
+            return None
+        warp["warpStyle"] = Enum(("warpStyle", "warpCustom"))
+        warp["customEnvelopeWarp"] = Object(("customEnvelopeWarp", {"meshPoints": Many(("rationalPoint", {
+            key: [point[i] for point in points] for i, key in enumerate(("Hrzn", "Vrtc"))}))}))
+    said = {"Idnt": s["uid"], "placed": str(uuid.uuid4()), "PgNm": 1, "totalPages": 1, "Crop": 1, "frameStep": never, "duration": never, "frameCount": 1, "Annt": 16,
+            "Type": 2, "Trnf": corners, "nonAffineTransform": corners, "warp": Object(("warp", warp)),
+            "Sz  ": Object(("Pnt ", {"Wdth": float(s["width"]), "Hght": float(s["height"])})), "Rslt": Unit(72, b"#Rsl")}
+    old = b"plcL" + struct.pack(">I", 3) + _pascal(s["uid"]) + struct.pack(">4I", 1, 1, 16, 2) + struct.pack(">8d", *corners) + struct.pack(">I", 0) + _numbered("warp", warp)
+    return [(b"PlLd", old), (b"SoLd", b"soLD" + struct.pack(">I", 4) + _numbered("null", said))]
+
+
+def _linked(layers: Iterable, big: bool, notes: set) -> bytes:
+    files, more = {}, {}
+    for layer in layers:
+        if isinstance(layer, VectorLayer) and layer.content == inside.SMART and _smart(layer) is not None:
+            s = layer.settings
+            if s["uid"] not in files:
+                data, name, lost = inside.for_photoshop(s)
+                files[s["uid"]] = name, data
+                notes |= lost
+            more.update({key: data for key, data in (inside.blocks(s, layer.matrix) or {}).items() if key in (b"FEid", b"FXid")})
+    out = []
+    for uid, (name, data) in files.items():
+        ext = inside.ending(data, name)
+        kind = {".psb": b"8BPB", ".psd": b"8BPS", ".png": b"png ", ".jpg": b"JPEG", ".jpeg": b"JPEG", ".tif": b"TIFF", ".gif": b"GIFf", ".bmp": b"BMP "}.get(ext, b"    ")
+        one = b"liFD" + struct.pack(">I", 2) + _pascal(uid) + unicode_text(name) + kind + (b"8BIM" if kind[:3] == b"8BP" else b"    ")
+        one += struct.pack(">QB", len(data), 0) + data
+        out.append(struct.pack(">Q", len(one)) + one + b"\0" * (-len(one) % 4))
+    return (_block(b"lnk2", b"".join(out), big) if out else b"") + b"".join(_block(key, data, big) for key, data in more.items())
+
+
 def _squeezed(plane: np.ndarray) -> tuple:
     steps = plane.copy()
     steps[:, 1:] -= plane[:, :-1]
@@ -368,7 +429,7 @@ class _Writer:
         self.picture, self.big, self.progress = picture, big, progress
         self.width, self.height, self.bits = picture.width, picture.height, picture.bits
         self.pool = ThreadPoolExecutor(WORKERS, thread_name_prefix="psd")
-        self.number = 0
+        self.number, self.notes = 0, set()
 
     def _counts(self, sizes) -> bytes:
         if not self.big and max(sizes, default=0) > 65535:
@@ -467,13 +528,14 @@ class _Writer:
             else:
                 extras = []
                 if isinstance(layer, VectorLayer):
-                    extras, surface = _shape(layer, self.width, self.height) or [], layer.to_surface()
+                    extras = (_smart(layer) if layer.content == inside.SMART else _shape(layer, self.width, self.height)) or []
+                    surface = layer.to_surface()
                 else:
                     surface = layer.surface
                 box = surface.bounds()
                 channels = nothing if box.isEmpty() else list(zip((-1, 0, 1, 2), self._planes(surface, box)))
                 out.append(self.record(layer.name, box if not box.isEmpty() else QRect(), channels, layer.mode, layer, [*extras, *self._common(layer)],
-                                       16 if extras else 0))
+                                       16 if extras and layer.content != inside.SMART else 0))
             self.done += 1
             self.progress(0.75 * min(1.0, self.done / max(1, self.count)))
         return out
@@ -540,29 +602,30 @@ class _Writer:
         f.write(struct.pack(">I", len(resources)) + resources)
         long = "Q" if self.big else "I"
         records = self.layers(layers)
+        linked = _linked((one for layer in layers for one in (layer, *(layer.walk() if isinstance(layer, GroupLayer) else ()))), self.big, self.notes)
         inner = struct.pack(">h", -len(records)) + b"".join(head for head, _texels in records)
         length = len(inner) + sum(len(texels) for _head, texels in records)
         fill = -length % 4
         if self.bits > 8:
             inner = b"8BIMMt16" + struct.pack(">" + long, 0) + b"8BIMLr16" + struct.pack(">" + long, length + fill) + inner
-            whole = struct.calcsize(">" + long) + 4 + len(inner) + sum(len(texels) for _head, texels in records) + fill
+            whole = struct.calcsize(">" + long) + 4 + len(inner) + sum(len(texels) for _head, texels in records) + fill + len(linked)
             if not self.big and whole > _MOST - (1 << 26):
                 raise TooMuch("file")
             f.write(struct.pack(">" + long, whole) + struct.pack(">" + long, 0) + struct.pack(">I", 0) + inner)
             for _head, texels in records:
                 f.write(texels)
-            f.write(b"\0" * fill)
+            f.write(b"\0" * fill + linked)
             self.merged(f)
             if not self.big and f.tell() > _MOST:
                 raise TooMuch("file")
             return
-        whole = struct.calcsize(">" + long) + length + fill + 4
+        whole = struct.calcsize(">" + long) + length + fill + 4 + len(linked)
         if not self.big and whole > _MOST - (1 << 26):
             raise TooMuch("file")
         f.write(struct.pack(">" + long, whole) + struct.pack(">" + long, length + fill) + inner)
         for _head, texels in records:
             f.write(texels)
-        f.write(b"\0" * fill + struct.pack(">I", 0))
+        f.write(b"\0" * fill + struct.pack(">I", 0) + linked)
         self.merged(f)
         if not self.big and f.tell() > _MOST:
             raise TooMuch("file")
@@ -572,8 +635,8 @@ def write_psd(path: str, picture, big: bool = False, progress: Callable = lambda
     plainer = Plainer(picture.width, picture.height, ("groups", "pass", "masks", "clip", "styles", "fill", "vector"), _KEYS, adjusts)
     layers = with_paint_areas(plainer, picture.root.children)
     for layer in picture.layers():
-        if isinstance(layer, VectorLayer) and _shape(layer, picture.width, picture.height) is None:
-            plainer.notes.add("text" if layer.content == "text" else "shapes")
+        if isinstance(layer, VectorLayer) and (_smart(layer) if layer.content == inside.SMART else _shape(layer, picture.width, picture.height)) is None:
+            plainer.notes.add({"text": "text", inside.SMART: "smart"}.get(layer.content, "shapes"))
     writer = _Writer(picture, big, progress)
     try:
         with open(path, "wb") as f:
@@ -581,7 +644,7 @@ def write_psd(path: str, picture, big: bool = False, progress: Callable = lambda
     finally:
         writer.pool.shutdown(cancel_futures=True)
     progress(1.0)
-    return plainer.notes
+    return plainer.notes | writer.notes
 
 
 __all__ = ["adjusts", "descriptor", "path_records", "unicode_text", "write_psd"]

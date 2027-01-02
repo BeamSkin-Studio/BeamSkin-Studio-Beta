@@ -106,17 +106,7 @@ def has_seen_changelog(version: str) -> bool:
     return version in _load_seen()
 
 
-def _get_remote_changelog_url() -> str:
-    import sys
-    if sys.platform == "win32":
-        return (
-            "https://raw.githubusercontent.com/BeamSkin-Studio/"
-            "BeamSkin-Studio-Beta/main/core/changelog.py"
-        )
-    return (
-        "https://raw.githubusercontent.com/BeamSkin-Studio/"
-        "BeamSkin-Studio-Linux-Beta/main/core/changelog.py"
-    )
+_REMOTE_CHANGELOG = "https://raw.githubusercontent.com/{}/main/core/changelog.py"
 
 
 def _normalise_version(v: str) -> str:
@@ -129,11 +119,11 @@ REMOTE_OK, REMOTE_OFFLINE, REMOTE_MISSING = "ok", "offline", "missing"
 
 def fetch_remote_release_notes(version: str) -> tuple[dict | None, str]:
     import requests
+    from core import github
     from core.changelog_source import ChangelogSourceError, parse_changelogs
 
-    url = _get_remote_changelog_url()
     try:
-        resp = requests.get(url, timeout=8)
+        resp = github.ask(_REMOTE_CHANGELOG, requests.get, timeout=8)
         resp.raise_for_status()
         releases = parse_changelogs(resp.text)
     except ChangelogSourceError as e:

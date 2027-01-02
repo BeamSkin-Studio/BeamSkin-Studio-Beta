@@ -53,8 +53,11 @@ def find_car_dae_sources(carid: str) -> list[CarModelSource]:
 
     install = None
     try:
+        from core.model_preview.vehicle_fs import find_beamng_content, holds_vehicles
         from core.settings import get_beamng_install_path
         install = get_beamng_install_path()
+        if not install or not holds_vehicles(os.path.join(install, "content")):
+            install = os.path.dirname(find_beamng_content())
     except Exception as exc:
         print(f"[WARNING] uv_exporter: BeamNG path lookup failed: {exc}")
 

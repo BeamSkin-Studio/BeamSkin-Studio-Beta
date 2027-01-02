@@ -9,14 +9,14 @@ from typing import Callable, Optional
 from xml.sax.saxutils import unescape
 
 import numpy as np
-from PySide6.QtCore import QPointF, QRect, Qt
-from PySide6.QtGui import QColor, QImage, QPainter, QPainterPath
+from PySide6.QtCore import QPointF, QRect, QRectF, Qt
+from PySide6.QtGui import QColor, QImage, QPainter, QPainterPath, QTransform
 
-from core.skin_maker import gradients, styles
+from core.skin_maker import gradients, inside, styles
 from core.skin_maker import depth as deep
 from core.skin_maker.blend import MODES
 from core.skin_maker.foreign import INFO, info_from
-from core.skin_maker.layers import AdjustLayer, GroupLayer, Layer, MaskLayer, PixelLayer
+from core.skin_maker.layers import AdjustLayer, GroupLayer, Layer, MaskLayer, PixelLayer, VectorLayer
 from core.skin_maker.tiles import MAX_SIDE, Surface, keys_in, premultiplied
 
 _MODES = {b"pass": "pass", b"norm": "normal", b"diss": "dissolve", b"dark": "darken", b"mul ": "multiply", b"idiv": "color_burn",
@@ -112,6 +112,9 @@ def _descriptor(r: _Reader) -> dict:
         if kind in (b"type", b"GlbC"):
             text()
             return name()
+        if kind == b"ObAr":
+            r.take(4)
+            return _descriptor(r)
         if kind in (b"alis", b"tdta", b"Pth "):
             return bytes(r.take(r.one("I")))
         raise Damaged(f"unknown setting {kind!r}")
@@ -465,7 +468,7 @@ class PsdFile:
             raise Damaged("no Photoshop file")
         self.left_out, self.layers, self._clear = 0, [], False
         self.more, self.paths, self.guides, self.flattened, self.info = [], [], [], set(), {}
-        self._names, self._looks = [], []
+        self._names, self._looks, self.files, self.filtered = [], [], {}, []
         self.bits = 16 if self.depth == 16 else 8
         if max(self.width, self.height) > MAX_SIDE:
             return
@@ -532,25 +535,99 @@ class PsdFile:
     def _length(self, r: _Reader, key: bytes = b"") -> int:
         return r.one("Q" if self.big and (not key or key in _WIDE) else "I")
 
-    def _extras(self, r: _Reader) -> dict:
-        out = {}
+    def _extras(self, r: _Reader, several: bool = False) -> dict:
+        out: dict = {}
         while r.left >= 12:
             if bytes(r.data[r.at:r.at + 4]) not in (b"8BIM", b"8B64"):
                 r.take(1)
                 continue
             r.take(4)
             key = bytes(r.take(4))
-            out[key] = r.take(min(self._length(r, key), r.left))
+            data = r.take(min(self._length(r, key), r.left))
+            if several:
+                out.setdefault(key, []).append(data)
+            else:
+                out[key] = data
         return out
+
+    def _files_in(self, r: _Reader) -> None:
+        while r.left >= 16:
+            length = r.one("Q")
+            one = r.part(min(length, r.left))
+            r.take(min(-(one.end - one.at) % 4, r.left))
+            try:
+                if bytes(one.take(4)) != b"liFD":
+                    continue
+                one.take(4)
+                uid = bytes(one.take(one.one("B"))).decode("latin-1")
+                name = bytes(one.take(2 * one.one("I"))).decode("utf-16-be", "replace").rstrip("\0")
+                one.take(8)
+                length, more = one.one("Q"), one.one("B")
+                if more:
+                    one.take(4)
+                    _descriptor(one)
+                self.files[uid] = name, bytes(one.take(length)), inside.Seen()
+            except (Damaged, struct.error) as e:
+                print(f"[WARNING] skin_maker: a file in a smart object not read: {e}")
+
+    def _smart(self, one: _Record, surface: Surface) -> Optional[Layer]:
+        data = one.extras.get(b"SoLd")
+        if data is None or not self.files:
+            return None
+        try:
+            r = _Reader(data)
+            if bytes(r.take(4)) != b"soLD":
+                return None
+            r.take(8)
+            said = _descriptor(r)
+            name, file, seen = self.files[said["Idnt"]]
+            settings = {"data": file, "name": name, "uid": said["Idnt"], "seen": seen}
+            size = said.get("Sz  ") or {}
+            width, height = float(size.get("Wdth", 0)), float(size.get("Hght", 0))
+            if width <= 0 or height <= 0:
+                whole = inside.picture(settings)
+                if whole is None:
+                    return None
+                width, height = whole.width, whole.height
+            matrix = inside.placed(width, height, said.get("nonAffineTransform") or said["Trnf"])
+            if matrix is None:
+                return None
+        except (Damaged, KeyError, TypeError, ValueError, struct.error) as e:
+            print(f"[WARNING] skin_maker: smart object {one.name!a} not read: {type(e).__name__}: {e}")
+            return None
+        warp, filters = said.get("quiltWarp") or said.get("warp") or {}, said.get("filterFX")
+        room = matrix.mapRect(QRectF(0, 0, width, height)).adjusted(-2, -2, 2, 2)
+        filtered = isinstance(filters, dict) and bool(filters.get("enab", True))
+        bent = (warp.get("warpStyle", "warpNone") != "warpNone" or filtered
+                or not room.contains(QRectF(surface.bounds())) and not surface.bounds().isEmpty())
+        kept = {key: bytes(one.extras[key]) for key in (b"PlLd", b"SoLd") if key in one.extras}
+        if isinstance(filters, dict):
+            kept.update(self.filtered)
+        settings.update(width=width, height=height, bent=bool(bent), drawn=surface, at=QTransform(matrix), blocks=kept)
+        mesh = None if filtered else inside.mesh_of(warp, width, height)
+        if mesh:
+            settings["mesh"] = mesh
+        layer = VectorLayer(one.name, inside.SMART, settings, matrix, self.width, self.height)
+        layer.bits = self.bits
+        return layer
 
     def _records(self, area: _Reader) -> list:
         if area.left < 4:
             return []
         inner = area.part(self._length(area))
-        if inner.left < 2 and area.left > 4:
-            area.part(area.one("I"))
-            extras = self._extras(area)
-            found = extras.get(b"Lr16")
+        extras = {}
+        if area.left > 4:
+            try:
+                area.part(area.one("I"))
+                extras = self._extras(area, True)
+            except (Damaged, struct.error) as e:
+                print(f"[WARNING] skin_maker: the end of the layers of a Photoshop file not read: {e}")
+        self.filtered = [(key, bytes(data)) for key in (b"FEid", b"FXid") for data in extras.get(key, ())]
+        for key in (b"lnk2", b"lnkD", b"lnk3"):
+            for data in extras.get(key, ()):
+                self._files_in(_Reader(data))
+        if inner.left < 2 and extras:
+            found = next(iter(extras.get(b"Lr16", ())), None)
             if found is None:
                 return []
             inner = _Reader(found)
@@ -601,9 +678,9 @@ class PsdFile:
                 continue
             if b"TySh" in one.extras or b"tySh" in one.extras:
                 self.flattened.add("text")
-            if any(key in one.extras for key in (b"SoLd", b"SoLE", b"PlLd")):
-                self.flattened.add("smart")
             layer = self._layer(one, kind, section, open_)
+            if any(key in one.extras for key in (b"SoLd", b"SoLE", b"PlLd")) and not isinstance(layer, VectorLayer):
+                self.flattened.add("smart")
             if layer is None:
                 self.left_out += 1
             else:
@@ -652,7 +729,7 @@ class PsdFile:
                 return None
         elif any(key in one.extras for key in (*_UNKNOWN, b"curv", b"phfl")):
             return None
-        return PixelLayer(one.name, surface)
+        return (self._smart(one, surface) if b"SoLd" in one.extras else None) or PixelLayer(one.name, surface)
 
     def _texels(self, one: _Record, shape: tuple) -> np.ndarray:
         planes = {}

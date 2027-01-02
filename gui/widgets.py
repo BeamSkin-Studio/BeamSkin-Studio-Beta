@@ -1,10 +1,10 @@
 from __future__ import annotations
 import re
-from typing import Optional
+from typing import Callable, Optional
 
-from PySide6.QtCore import Qt, QTimer, QPropertyAnimation, QEasingCurve, QRect, QEvent, Signal, Property, QPoint, QObject
-from PySide6.QtGui import QColor, QPainter, QBrush, QEnterEvent, QFontMetrics
-from PySide6.QtWidgets import QWidget, QFrame, QLabel, QPushButton, QLineEdit, QVBoxLayout, QHBoxLayout, QGraphicsOpacityEffect, QStackedWidget, QSizePolicy
+from PySide6.QtCore import Qt, QTimer, QPropertyAnimation, QVariantAnimation, QEasingCurve, QRect, QRectF, QPointF, QEvent, Signal, Property, QObject
+from PySide6.QtGui import QColor, QPainter, QPainterPath, QPen, QBrush, QEnterEvent, QFontMetrics
+from PySide6.QtWidgets import QWidget, QFrame, QLabel, QAbstractButton, QPushButton, QLineEdit, QScrollArea, QVBoxLayout, QHBoxLayout, QGraphicsOpacityEffect, QStackedWidget, QSizePolicy
 
 from gui.theme import COLORS, font, drop_shadow, fade_in
 
@@ -306,10 +306,10 @@ class HSeparator(QFrame):
         self.setStyleSheet(f"background:{COLORS['separator']};border:none;")
 
 _KINDS = {
-    "success": ("\u2713", "success", "#39E09B", "Success"),
-    "info":    ("i",      "info",    "#4a9eff", "Information"),
-    "warning": ("!",      "warning", "#ffa726", "Warning"),
-    "error":   ("\u2715", "error",   "#ff4444", "Error"),
+    "success": ("ok",      "success", "Success"),
+    "info":    ("info",    "accent",  "Information"),
+    "warning": ("warning", "warning", "Warning"),
+    "error":   ("error",   "error",   "Error"),
 }
 _KIND_ALIASES = {"ok": "success", "done": "success", "warn": "warning", "danger": "error",
                  "critical": "error", "fail": "error", "failed": "error"}
@@ -338,6 +338,155 @@ def _reading_ms(text: str) -> int:
     return 1500 + 260 * words
 
 
+def _first_sentence(text: str) -> tuple:
+    depth = 0
+    for at, char in enumerate(text):
+        if char in "“„«":
+            depth += 1
+        elif char in "”»":
+            depth = max(0, depth - 1)
+        elif char == "\n" or (not depth and char in "。！？"):
+            return text[:at + 1].strip(), text[at + 1:].strip()
+        elif not depth and char in ".!?" and text[at + 1:at + 2].isspace():
+            rest = text[at + 1:].strip()
+            if not rest[:1].islower():
+                return text[:at + 1].strip(), rest
+    return text, ""
+
+
+class Sign(QWidget):
+
+    _COLORS = {"ok": "success", "warning": "warning", "error": "error", "busy": "accent", "info": "accent"}
+
+    def __init__(self, kind: str = "waiting", size: int = 20, parent: Optional[QWidget] = None):
+        super().__init__(parent)
+        self.setObjectName("sign")
+        self.setStyleSheet("QWidget#sign { background:transparent; }")
+        self.setFixedSize(size, size)
+        self._kind, self._turn = kind, 0
+        self._timer = QTimer(self)
+        self._timer.setInterval(30)
+        self._timer.timeout.connect(self._step)
+
+    def set_kind(self, kind: str) -> None:
+        self._kind = kind
+        self._timer.start() if kind == "busy" else self._timer.stop()
+        self.update()
+
+    def _step(self) -> None:
+        self._turn = (self._turn + 9) % 360
+        self.update()
+
+    def paintEvent(self, _event):
+        kind = self._kind
+        color = QColor(COLORS[self._COLORS.get(kind, "text_secondary")])
+        s = self.width()
+        area = QRectF(1.5, 1.5, s - 3, s - 3)
+        with QPainter(self) as p:
+            p.setRenderHint(QPainter.RenderHint.Antialiasing)
+            pen = QPen(QColor(COLORS["border"]) if kind == "busy" else color, 1.8, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin)
+            p.setPen(pen)
+            p.drawEllipse(area)
+            pen.setColor(color)
+            p.setPen(pen)
+            def at(x, y): return QPointF(s * x, s * y)
+            if kind == "busy":
+                p.drawArc(area, -self._turn * 16, 100 * 16)
+            elif kind == "waiting":
+                p.drawPolyline([at(.5, .3), at(.5, .52), at(.64, .6)])
+            elif kind == "ok":
+                p.drawPolyline([at(.31, .52), at(.45, .66), at(.7, .37)])
+            elif kind == "nothing":
+                p.drawLine(at(.34, .5), at(.66, .5))
+            elif kind == "info":
+                p.drawPoint(at(.5, .3))
+                p.drawLine(at(.5, .47), at(.5, .71))
+            elif kind == "warning":
+                p.drawLine(at(.5, .29), at(.5, .54))
+                p.drawPoint(at(.5, .7))
+            elif kind == "error":
+                p.drawLine(at(.36, .36), at(.64, .64))
+                p.drawLine(at(.64, .36), at(.36, .64))
+
+
+class _ToastBar(QWidget):
+
+    HEIGHT = 8
+
+    def __init__(self, card: "Toast"):
+        super().__init__(card)
+        self.setObjectName("toastBar")
+        self.setStyleSheet("QWidget#toastBar { background:transparent; }")
+        self._card  = card
+        self.share  = 0.0
+        self._drawn = 0.0
+        self._then: Optional[Callable] = None
+        self._glide = QVariantAnimation(self)
+        self._glide.valueChanged.connect(self._at)
+        self._glide.finished.connect(self._arrived)
+
+    def go(self, share: float, ms: int, then: Optional[Callable] = None, curve=QEasingCurve.OutCubic) -> None:
+        self._glide.stop()
+        self._then = then
+        self._glide.setStartValue(float(self.share))
+        self._glide.setEndValue(float(min(1.0, max(0.0, share))))
+        self._glide.setEasingCurve(curve)
+        self._glide.setDuration(int(ms))
+        self._glide.start()
+
+    def stop(self) -> None:
+        self._glide.stop()
+
+    def _at(self, share) -> None:
+        self.share = float(share)
+        if abs(self.share - self._drawn) * self.width() >= 0.4:
+            self.update()
+
+    def _arrived(self) -> None:
+        self.update()
+        then, self._then = self._then, None
+        if then is not None:
+            then()
+
+    def paintEvent(self, _event):
+        self._drawn = self.share
+        area = QRectF(self.rect())
+        round_ = area.height() / 2
+        with QPainter(self) as p:
+            p.setRenderHint(QPainter.RenderHint.Antialiasing)
+            p.setPen(Qt.NoPen)
+            p.setBrush(QColor(COLORS["scroll_track"]))
+            p.drawRoundedRect(area, round_, round_)
+            if self.share > 0:
+                shape = QPainterPath()
+                shape.addRoundedRect(area, round_, round_)
+                p.setClipPath(shape)
+                p.setBrush(self._card.color())
+                p.drawRoundedRect(QRectF(0, 0, area.width() * self.share, area.height()), round_, round_)
+
+
+class _ToastClose(QAbstractButton):
+    def __init__(self, card: "Toast"):
+        super().__init__(card)
+        self.setObjectName("toastClose")
+        self.setStyleSheet("QWidget#toastClose { background:transparent; }")
+        self.setFixedSize(22, 22)
+        self.setCursor(Qt.PointingHandCursor)
+        self.setFocusPolicy(Qt.NoFocus)
+
+    def paintEvent(self, _event):
+        over = self.underMouse()
+        with QPainter(self) as p:
+            p.setRenderHint(QPainter.RenderHint.Antialiasing)
+            if over:
+                p.setPen(Qt.NoPen)
+                p.setBrush(QColor(COLORS["border"]))
+                p.drawRoundedRect(QRectF(self.rect()), 6, 6)
+            p.setPen(QPen(QColor(COLORS["text" if over else "text_secondary"]), 1.5, Qt.SolidLine, Qt.RoundCap))
+            p.drawLine(QPointF(7.5, 7.5), QPointF(14.5, 14.5))
+            p.drawLine(QPointF(14.5, 7.5), QPointF(7.5, 14.5))
+
+
 class _ToastStack(QObject):
 
     _GAP = 10
@@ -358,16 +507,19 @@ class _ToastStack(QObject):
 
     def find(self, kind: str, text: str):
         for toast in self.toasts:
-            if toast.kind == kind and toast.text == text and not toast.closing:
+            if toast.kind == kind and toast.text == text and not (toast.closing or toast.working):
                 return toast
         return None
 
+    def of_work(self):
+        return next((x for x in self.toasts if x.of_work and not (x.working or x.closing)), None)
+
     def add(self, toast: "Toast"):
-        self.toasts.append(toast)
-        live = [x for x in self.toasts if not x.closing]
+        at = next((i for i, x in enumerate(self.toasts) if x.working and not x.closing), len(self.toasts))
+        self.toasts.insert(at, toast)
+        live = [x for x in self.toasts if not (x.closing or x.working)]
         for old in live[:-_MAX_VISIBLE]:
             old.dismiss(force=True)
-        self.reflow(animate=False, only=toast)
         self.reflow(animate=True)
 
     def remove(self, toast: "Toast"):
@@ -375,16 +527,15 @@ class _ToastStack(QObject):
             self.toasts.remove(toast)
             self.reflow(animate=True)
 
-    def reflow(self, animate: bool = True, only=None):
+    def reflow(self, animate: bool = True):
         area = getattr(self.host, "toast_area", self.host.rect)()
-        y = area.bottom() - Toast._MARGIN
+        x = area.x() + area.width() - Toast.WIDTH - Toast.MARGIN
+        y = area.y() + area.height() - Toast.MARGIN
         for toast in reversed(self.toasts):
-            if toast.closing and toast is not only:
+            if toast.closing:
                 continue
-            y -= toast.height()
-            target = QPoint(area.right() - toast.width() - Toast._MARGIN, y)
-            if only is None or toast is only:
-                toast.slide_to(target, animate and toast.isVisible())
+            y -= toast.full_height
+            toast.slide_to(QRect(x, y, Toast.WIDTH, toast.full_height), animate)
             y -= self._GAP
         for toast in self.toasts:
             toast.raise_()
@@ -396,149 +547,290 @@ class _ToastStack(QObject):
 
 
 class Toast(QFrame):
-    _WIDTH      = 400
-    _MAX_HEIGHT = 260
-    _MARGIN     = 20
+    WIDTH     = 360
+    MARGIN    = 20
+    _SIDE     = 14
+    _TOP      = 12
+    _SIGN     = 20
+    _MAX_TEXT = 200
 
-    def __init__(
-        self,
-        parent: QWidget,
-        message: str,
-        kind: str = "info",
-        duration: int = 3000,
-        report: bool = False,
-    ):
+    def __init__(self, parent: QWidget, message: str, kind: str = "info", duration: int = 3000,
+                 report: bool = False, working: bool = False):
         super().__init__(parent)
-        self.kind = _kind(kind)
-        self.text = _clean_message(message)
-        self.closing = False
-        self.count = 1
-        self._hover = False
-        self._anim = None
-        icon, colour_key, fallback, spoken = _KINDS[self.kind]
-        accent = COLORS.get(colour_key, fallback)
-        self._duration = self._duration_for(duration)
+        self.setObjectName("toast")
+        self.setStyleSheet("QFrame#toast { background:transparent; border:none; }")
+        self.kind        = "info"
+        self.text        = ""
+        self.count       = 1
+        self.closing     = False
+        self.working     = False
+        self.of_work     = False
+        self.full_height = 0
+        self._duration   = 0
+        self._hover      = False
+        self._from = self._to = "accent"
+        self._mix        = 1.0
+        self._slide: Optional[QPropertyAnimation] = None
+        self._fading: Optional[QPropertyAnimation] = None
 
-        self.setObjectName("toastFrame")
-        self.setAccessibleName(f"{spoken}: {self.text}")
-        self.setStyleSheet(f"""
-            #toastFrame {{
-                background-color: {COLORS['card_bg']};
-                border-radius: 10px;
-                border: 1px solid {COLORS.get('border', '#2a2a2a')};
-                border-left: 4px solid {accent};
-            }}
-            QLabel#toastBadge {{
-                background: {accent}; color: {COLORS.get('card_bg', '#1e1e1e')};
-                border-radius: 11px; border: none;
-            }}
-            QLabel#toastCount {{
-                color: {accent}; background: transparent; border: none;
-            }}
-            QPushButton#toastClose {{
-                color: {COLORS.get('text_secondary', '#999999')}; background: transparent;
-                border: none; border-radius: 6px; padding: 0px;
-            }}
-            QPushButton#toastReport {{
-                color: {COLORS['accent']}; background: transparent; border: none; padding: 0px;
-                font-size: 12px; text-align: left; text-decoration: underline;
-            }}
-            QPushButton#toastClose:hover {{
-                color: {COLORS['text']}; background: {COLORS.get('border', '#2a2a2a')};
-            }}
-        """)
-
-        row = QHBoxLayout(self)
-        row.setContentsMargins(14, 12, 8, 12)
-        row.setSpacing(12)
-
-        badge = QLabel(icon)
-        badge.setObjectName("toastBadge")
-        badge.setFixedSize(22, 22)
-        badge.setAlignment(Qt.AlignCenter)
-        badge.setFont(font(11, "bold"))
-        row.addWidget(badge, 0, Qt.AlignTop)
-
-        msg_lbl = QLabel(self.text)
-        msg_lbl.setFont(font(13))
-        msg_lbl.setStyleSheet(f"color:{COLORS['text']};background:transparent;border:none;")
-        msg_lbl.setWordWrap(True)
-        msg_lbl.setTextInteractionFlags(Qt.TextSelectableByMouse)
-        msg_lbl.setAlignment(Qt.AlignTop | Qt.AlignLeft)
-        msg_lbl.setTextFormat(Qt.PlainText)
-        self._msg_lbl = msg_lbl
-
-        side = QHBoxLayout()
-        side.setContentsMargins(0, 0, 0, 0)
-        side.setSpacing(4)
-        self._count_lbl = QLabel("")
-        self._count_lbl.setObjectName("toastCount")
-        self._count_lbl.setFont(font(10, "bold"))
+        self._sign = Sign("info", self._SIGN, self)
+        self._body = QWidget(self)
+        self._body.setObjectName("toastBody")
+        self._body.setStyleSheet("QWidget#toastBody { background:transparent; }")
+        self._title  = self._words("text", True)
+        self._detail = self._words("text_secondary", False)
+        self._scroll: Optional[QScrollArea] = None
+        self._link   = QPushButton(_report_text(), self)
+        self._link.setStyleSheet(
+            f"QPushButton {{ color:{COLORS['accent']}; background:transparent; border:none; padding:0px;"
+            f" font-size:12px; font-weight:bold; text-align:left; }}"
+            f"QPushButton:hover {{ text-decoration:underline; }}")
+        self._link.setCursor(Qt.PointingHandCursor)
+        self._link.clicked.connect(self._report)
+        self._count_lbl = QLabel("", self)
+        self._count_lbl.setStyleSheet(
+            f"color:{COLORS['text_secondary']}; background:transparent; border:none; font-size:12px; font-weight:bold;")
         self._count_lbl.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
-        self._count_lbl.setFixedHeight(22)
         self._count_lbl.hide()
-        side.addWidget(self._count_lbl, 0, Qt.AlignTop)
-        close = QPushButton("\u2715")
-        close.setObjectName("toastClose")
-        close.setFixedSize(22, 22)
-        close.setFont(font(10))
-        close.setCursor(Qt.PointingHandCursor)
-        close.setToolTip("Dismiss")
-        close.setAccessibleName("Dismiss notification")
-        close.clicked.connect(lambda: self.dismiss(force=True))
-        side.addWidget(close, 0, Qt.AlignTop)
+        self._close = _ToastClose(self)
+        self._close.setToolTip(_t("common.close", "Close"))
+        self._close.setAccessibleName("Dismiss notification")
+        self._close.clicked.connect(lambda: self.dismiss(force=True))
+        self._bar = _ToastBar(self)
+        self._tint = QVariantAnimation(self)
+        self._tint.setDuration(260)
+        self._tint.valueChanged.connect(self._mixed)
 
-        self.setFixedWidth(self._WIDTH)
-        m = row.contentsMargins()
-        text_w = (self._WIDTH - m.left() - m.right() - badge.width() - 22 - 28 - 2 * row.spacing() - 2)
-        msg_lbl.ensurePolished()
-        msg_lbl.setText(self._make_wrappable(self.text, QFontMetrics(msg_lbl.font()), text_w))
-        msg_lbl.setFixedWidth(text_w)
-        text_h = max(msg_lbl.heightForWidth(text_w), 22)
-        msg_lbl.setMinimumHeight(text_h)
-        body: QWidget = msg_lbl
-        max_body_h = self._MAX_HEIGHT - m.top() - m.bottom()
-        if text_h > max_body_h:
-            from PySide6.QtWidgets import QScrollArea
-            scroll = QScrollArea()
-            scroll.setWidget(msg_lbl)
-            scroll.setWidgetResizable(False)
-            scroll.setFrameShape(QFrame.NoFrame)
-            scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
-            scroll.setFixedHeight(max_body_h)
-            scroll.setFixedWidth(text_w + 14)
-            scroll.setAlignment(Qt.AlignTop | Qt.AlignLeft)
-            scroll.setStyleSheet(
-                "QScrollArea{background:transparent;border:none;}"
-                "QScrollArea > QWidget > QWidget{background:transparent;}"
-            )
-            body = scroll
-        link_h = 0
-        if report:
-            link_h = 28
-            link = QPushButton(_report_text())
-            link.setObjectName("toastReport")
-            link.setFixedHeight(22)
-            link.setCursor(Qt.PointingHandCursor)
-            link.clicked.connect(self._report)
-            words = QVBoxLayout()
-            words.setSpacing(link_h - 22)
-            words.addWidget(body, 0, Qt.AlignLeft | Qt.AlignTop)
-            words.addWidget(link, 0, Qt.AlignLeft)
-            row.addLayout(words, 1)
+        if working:
+            self._work(message)
         else:
-            row.addWidget(body, 1, Qt.AlignLeft | Qt.AlignTop)
-        row.addLayout(side)
-        self.setFixedHeight(min(self._MAX_HEIGHT, text_h + m.top() + m.bottom()) + link_h)
-
-        self._timer = QTimer(self)
-        self._timer.setSingleShot(True)
-        self._timer.timeout.connect(self.dismiss)
-        _ToastStack.of(parent).add(self)
+            self._say(message, _kind(kind), report)
+            self._duration = self._duration_for(duration)
+            self._bar.share = 1.0
+        stack = _ToastStack.of(parent)
+        stack.add(self)
+        if self._slide is not None:
+            self._slide.stop()
+        place = self.geometry()
+        self.move(place.x(), place.y() + 14)
         self.show()
+        stack.reflow(animate=True)
+        self._fade(1.0, 200)
+        if not working:
+            self._run_down()
+
+    def _words(self, color: str, bold: bool) -> QLabel:
+        lbl = QLabel(self._body)
+        lbl.setStyleSheet(f"color:{COLORS[color]}; background:transparent; border:none; font-size:13px;"
+                          f" font-weight:{'bold' if bold else 'normal'};")
+        lbl.setFont(font(13, "bold" if bold else "normal"))
+        lbl.setWordWrap(True)
+        lbl.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        lbl.setAlignment(Qt.AlignTop | Qt.AlignLeft)
+        lbl.setTextFormat(Qt.PlainText)
+        return lbl
+
+    def _say(self, text: str, kind: str, report: bool = False) -> None:
+        sign, color, spoken = _KINDS[kind]
+        self.kind, self.text, self.working = kind, _clean_message(text), False
+        self.setAccessibleName(f"{spoken}: {self.text}")
+        self._sign.set_kind(sign)
+        self._link.setVisible(report)
+        self._close.show()
+        self._color_to(color)
+        self._fit()
+
+    def _work(self, text: str) -> None:
+        self.kind, self.text, self.working, self.of_work = "info", _clean_message(text), True, True
+        self.count = 1
+        self.setAccessibleName(self.text)
+        self._sign.set_kind("busy")
+        self._link.hide()
+        self._count_lbl.hide()
+        self._close.hide()
+        self._color_to("accent")
+        self._fit()
+
+    def set_text(self, text: str) -> None:
+        text = _clean_message(text)
+        if self.working and text != self.text:
+            self.text = text
+            self.setAccessibleName(text)
+            self._fit()
+            self._reflow()
+
+    def set_progress(self, share: float) -> None:
+        if self.working:
+            self._bar.go(share, 180)
+
+    def finish(self, message: str, kind: str = "success", duration: int = 0, report: bool = False) -> None:
+        k, text = _kind(kind), _clean_message(message)
+        self._say(text, k, _may_report(k, text, report))
+        self._duration = self._duration_for(duration)
+        self._reflow()
+        self._bar.go(1.0, 260, self._run_down)
+
+    def again(self, text: str) -> None:
+        self._work(text)
+        self._reflow()
+        self._bar.go(0.0, 180)
+
+    def color(self) -> QColor:
+        a, b, m = QColor(COLORS[self._from]), QColor(COLORS[self._to]), self._mix
+        return QColor.fromRgbF(*(x + (y - x) * m for x, y in zip(a.getRgbF()[:3], b.getRgbF()[:3])))
+
+    def _color_to(self, key: str) -> None:
+        self._tint.stop()
+        self._from, self._to = self._to, key
+        if self.isVisible() and self._from != key:
+            self._mix = 0.0
+            self._tint.setStartValue(0.0)
+            self._tint.setEndValue(1.0)
+            self._tint.start()
+        else:
+            self._mix = 1.0
+            self.update()
+
+    def _mixed(self, value) -> None:
+        self._mix = float(value)
+        self.update()
+        self._bar.update()
+
+    def paintEvent(self, _event):
+        with QPainter(self) as p:
+            p.setRenderHint(QPainter.RenderHint.Antialiasing)
+            p.setPen(QPen(self.color(), 1))
+            p.setBrush(QColor(COLORS["frame_bg"]))
+            p.drawRoundedRect(QRectF(self.rect()).adjusted(.5, .5, -.5, -.5), 10, 10)
+
+    def _fit(self) -> None:
+        right = self.WIDTH - 8 - self._close.width()
+        self._close.move(right, self._TOP - 1)
+        self._sign.move(self._SIDE, self._TOP)
+        left = self._SIDE + self._SIGN + 12
+        if self.count > 1:
+            self._count_lbl.setText(f"\u00d7{self.count}")
+            self._count_lbl.ensurePolished()
+            wide = self._count_lbl.sizeHint().width()
+            right -= wide + 4
+            self._count_lbl.setGeometry(right, self._TOP, wide, self._SIGN)
+        width = right - 6 - left
+        y = self._put_words(width)
+        if y > self._MAX_TEXT:
+            y = self._put_words(width - 14)
+        shown: QWidget = self._body
+        if y > self._MAX_TEXT or self._scroll is not None:
+            if self._scroll is None:
+                self._scroll = QScrollArea(self)
+                self._scroll.setWidget(self._body)
+                self._scroll.setFrameShape(QFrame.NoFrame)
+                self._scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+                self._scroll.setStyleSheet("QScrollArea { background:transparent; border:none; }"
+                                           "QScrollArea > QWidget > QWidget { background:transparent; }")
+            self._scroll.show()
+            self._scroll.resize(width, min(y, self._MAX_TEXT))
+            shown = self._scroll
+        one_line = QFontMetrics(self._title.font()).height()
+        above = max(0, (self._SIGN - one_line) // 2)
+        shown.move(left, self._TOP + above)
+        y = self._TOP + max(self._SIGN, above + shown.height())
+        if not self._link.isHidden():
+            self._link.ensurePolished()
+            self._link.setGeometry(left, y + 5, self._link.sizeHint().width(), 20)
+            y += 25
+        self.full_height = y + 9 + _ToastBar.HEIGHT + self._TOP
+
+    def _put_words(self, width: int) -> int:
+        title, detail = _first_sentence(self.text)
+        y = 0
+        for lbl, text in ((self._title, title), (self._detail, detail)):
+            lbl.ensurePolished()
+            lbl.setText(self._make_wrappable(text, QFontMetrics(lbl.font()), width))
+            lbl.setVisible(bool(text))
+            if text:
+                y += 3 if y else 0
+                lbl.setGeometry(0, y, width, lbl.heightForWidth(width))
+                y += lbl.height()
+        self._body.resize(width, y)
+        return y
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self._bar.setGeometry(self._SIDE, self.height() - self._TOP - _ToastBar.HEIGHT, self.width() - 2 * self._SIDE, _ToastBar.HEIGHT)
+
+    @staticmethod
+    def _make_wrappable(text: str, metrics=None, width: int = 0) -> str:
+        def _soften(m):
+            word = m.group(0)
+            if metrics is not None and width and metrics.horizontalAdvance(word) <= width:
+                return word
+            parts = re.sub(r"([\\/_.:,-])", "\\1\u200b", word).split("\u200b")
+            if metrics is not None and width:
+                parts = ["\u200b".join(x) if metrics.horizontalAdvance(x) > width else x for x in parts]
+            return "\u200b".join(parts)
+        return re.sub(r"\S{24,}", _soften, text)
+
+    def _duration_for(self, requested: int) -> int:
+        return int(min(_MAX_MS, max(_MIN_MS[self.kind], int(requested or 0), _reading_ms(self.text))))
+
+    def _run_down(self, at_least: int = 0) -> None:
+        if not (self._hover or self.working or self.closing):
+            self._bar.go(0.0, max(at_least, round(self._duration * self._bar.share)), self.dismiss, QEasingCurve.Linear)
+
+    def bump(self, duration: int = 0):
+        self.count += 1
+        self._count_lbl.show()
+        self._fit()
+        self._reflow()
+        self._duration = max(self._duration, self._duration_for(duration))
+        self._bar.go(1.0, 200, self._run_down)
         self.raise_()
-        fade_in(self, 200)
-        self._timer.start(self._duration)
+
+    def enterEvent(self, event):
+        self._hover = True
+        if not (self.working or self.closing):
+            self._bar.stop()
+        super().enterEvent(event)
+
+    def leaveEvent(self, event):
+        self._hover = False
+        self._run_down(2500)
+        super().leaveEvent(event)
+
+    def _reflow(self) -> None:
+        stack = getattr(self.parent(), "_toast_stack", None)
+        if stack is not None:
+            stack.reflow(animate=True)
+
+    def slide_to(self, place: QRect, animate: bool):
+        if self._slide is not None:
+            self._slide.stop()
+            self._slide = None
+        if not (animate and self.isVisible()) or self.geometry() == place:
+            self.setGeometry(place)
+            return
+        self._slide = QPropertyAnimation(self, b"geometry", self)
+        self._slide.setDuration(180)
+        self._slide.setStartValue(self.geometry())
+        self._slide.setEndValue(place)
+        self._slide.setEasingCurve(QEasingCurve.OutCubic)
+        self._slide.start()
+
+    def _fade(self, to: float, ms: int, then: Optional[Callable] = None) -> None:
+        if self._fading is not None:
+            self._fading.stop()
+        effect = self.graphicsEffect()
+        if effect is None:
+            effect = QGraphicsOpacityEffect(self)
+            effect.setOpacity(1.0 - to)
+            self.setGraphicsEffect(effect)
+        self._fading = QPropertyAnimation(effect, b"opacity", self)
+        self._fading.setDuration(ms)
+        self._fading.setStartValue(effect.opacity())
+        self._fading.setEndValue(to)
+        self._fading.setEasingCurve(QEasingCurve.OutCubic)
+        self._fading.finished.connect(then or (lambda: self.setGraphicsEffect(None)))
+        self._fading.start()
 
     def _report(self):
         from gui.components.report_dialog import open_report
@@ -547,105 +839,64 @@ class Toast(QFrame):
         self.dismiss(force=True)
         open_report(window)
 
-    def _duration_for(self, requested: int) -> int:
-        return int(min(_MAX_MS, max(_MIN_MS[self.kind], int(requested or 0), _reading_ms(self.text))))
-
-    @staticmethod
-    def _make_wrappable(text: str, metrics=None, width: int = 0) -> str:
-        def _soften(m):
-            word = m.group(0)
-            if metrics is not None and width and metrics.horizontalAdvance(word) <= width:
-                return word
-            return re.sub(r"([\\/_.:,-])", "\\1\u200b", word)
-        return re.sub(r"\S{24,}", _soften, text)
-
-    def bump(self, duration: int = 0):
-        self.count += 1
-        self._count_lbl.setText(f"\u00d7{self.count}")
-        self._count_lbl.show()
-        self._duration = max(self._duration, self._duration_for(duration))
-        if not self._hover:
-            self._timer.start(self._duration)
-        self.raise_()
-
-    def slide_to(self, target: QPoint, animate: bool):
-        if self._anim is not None:
-            self._anim.stop()
-            self._anim = None
-        if not animate or self.pos() == target:
-            self.move(target)
-            return
-        anim = QPropertyAnimation(self, b"pos", self)
-        anim.setDuration(180)
-        anim.setStartValue(self.pos())
-        anim.setEndValue(target)
-        anim.setEasingCurve(QEasingCurve.OutCubic)
-        anim.start()
-        self._anim = anim
-
-    def enterEvent(self, event):
-        self._hover = True
-        self._timer.stop()
-        super().enterEvent(event)
-
-    def leaveEvent(self, event):
-        self._hover = False
-        if not self.closing:
-            self._timer.start(2500)
-        super().leaveEvent(event)
-
-    def _reposition(self):
-        stack = getattr(self.parent(), "_toast_stack", None)
-        if stack is not None:
-            stack.reflow(animate=False)
-
-    def _dismiss(self):
-        self.dismiss()
-
     def dismiss(self, force: bool = False):
         if self.closing or (self._hover and not force):
             return
         self.closing = True
-        self._timer.stop()
+        self.working = False
+        self._bar.stop()
+        focus = self.window().focusWidget()
+        if focus is not None and self.isAncestorOf(focus):
+            focus.clearFocus()
+        self._fade(0.0, 220, self._gone)
+
+    def _gone(self) -> None:
         stack = getattr(self.parent(), "_toast_stack", None)
-        fx = QGraphicsOpacityEffect(self)
-        self.setGraphicsEffect(fx)
-        anim = QPropertyAnimation(fx, b"opacity", self)
-        anim.setDuration(220)
-        anim.setStartValue(1.0)
-        anim.setEndValue(0.0)
-        anim.setEasingCurve(QEasingCurve.OutCubic)
+        if stack is not None:
+            stack.remove(self)
+        self.deleteLater()
 
-        def gone():
-            if stack is not None:
-                stack.remove(self)
-            self.deleteLater()
 
-        anim.finished.connect(gone)
-        anim.start(QPropertyAnimation.DeleteWhenStopped)
+def _t(key: str, default: str) -> str:
+    from core.localization import t
+    return t(key, default=default)
 
 
 def _report_text() -> str:
-    from core.localization import t
-    return t("problem_report.title", default="Report a problem")
+    return _t("problem_report.title", "Report a problem")
+
+
+def _may_report(kind: str, text: str, report: bool) -> bool:
+    if kind == "error" and not report:
+        from core.user_errors import is_unexplained
+        report = is_unexplained(text)
+    print(f"[NOTICE] {kind}: {text}")
+    return report
+
+
+def _host(parent: QWidget) -> QWidget:
+    central = getattr(parent, "centralWidget", None)
+    return (central() or parent) if callable(central) else parent
 
 
 def notify(parent: QWidget, message: str, kind: str = "info", duration: int = 0, report: bool = False) -> "Toast":
-    host = parent
-    central = getattr(parent, "centralWidget", None)
-    if callable(central):
-        host = central() or parent
-    stack = _ToastStack.of(host)
+    host = _host(parent)
     k, text = _kind(kind), _clean_message(message)
-    print(f"[NOTICE] {k}: {text}")
-    if k == "error" and not report:
-        from core.user_errors import is_unexplained
-        report = is_unexplained(text)
-    existing = stack.find(k, text)
+    report = _may_report(k, text, report)
+    existing = _ToastStack.of(host).find(k, text)
     if existing is not None:
         existing.bump(duration)
         return existing
     return Toast(host, text, kind=k, duration=duration, report=report)
+
+
+def notify_progress(parent: QWidget, message: str) -> "Toast":
+    host = _host(parent)
+    card = _ToastStack.of(host).of_work()
+    if card is not None:
+        card.again(message)
+        return card
+    return Toast(host, message, working=True)
 
 
 class SectionHeader(QWidget):

@@ -1,6 +1,6 @@
 import numpy as np
 
-VERSION = 5
+VERSION = 6
 TILE = 256
 UNKNOWN = object()
 

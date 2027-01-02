@@ -1,5 +1,4 @@
 from __future__ import annotations
-from typing import Callable, Optional
 
 from PySide6.QtCore    import QTimer
 from PySide6.QtWidgets import QWidget
@@ -7,10 +6,7 @@ from PySide6.QtWidgets import QWidget
 from gui.widgets import notify
 
 
-def run_startup_sequence(
-    parent: QWidget,
-    show_offline_dialog_fn: Optional[Callable] = None,
-) -> None:
+def run_startup_sequence(parent: QWidget) -> None:
     def _step1_update_check():
         try:
             from core.updater import check_for_updates
@@ -26,17 +22,6 @@ def run_startup_sequence(
             show_changelog_if_needed(parent, CURRENT_VERSION)
         except Exception as e:
             print(f"[ERROR] show_changelog_if_needed raised: {e}")
-        QTimer.singleShot(100, _step3_offline)
-
-    def _step3_offline():
-        try:
-            from utils import connection as _conn
-            if not _conn.is_online:
-                print("[DEBUG] run_startup_sequence: offline detected")
-                if show_offline_dialog_fn:
-                    show_offline_dialog_fn()
-        except Exception as e:
-            print(f"[DEBUG] run_startup_sequence: offline check skipped: {e}")
 
     QTimer.singleShot(300, _step1_update_check)
 

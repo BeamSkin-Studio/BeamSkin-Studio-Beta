@@ -50,6 +50,7 @@ _OPTIONAL_NAMES = {p for p, _ in _OPTIONAL}
 READY_SIGNAL     = os.path.join(tempfile.gettempdir(), "BeamSkinStudio_ready.signal")
 POLL_INTERVAL_MS = 40
 SPLASH_LIMIT_S   = 30
+HELP_LIMIT_S     = 8
 
 _FAILED_NOTE     = os.path.join(tempfile.gettempdir(), "BeamSkinStudio_optional_failed.txt")
 _FAILED_NOTE_AGE = 7 * 24 * 3600
@@ -118,12 +119,18 @@ _main_app = None
 if __name__ == "__main__" and _main_py and not _missing:
     _main_app = _start_main_app(_main_py)
 
-from PySide6.QtCore import Qt, QThread, Signal, QObject, QTimer
-from PySide6.QtGui  import QFont, QPixmap
-from PySide6.QtWidgets import (
-    QApplication, QWidget, QFrame, QLabel, QVBoxLayout, QPushButton, QProgressBar,
-)
-from gui.theme import COLORS
+try:
+    from PySide6.QtCore import Qt, QThread, Signal, QObject, QTimer
+    from PySide6.QtGui  import QFont, QPixmap
+    from PySide6.QtWidgets import (
+        QApplication, QWidget, QFrame, QLabel, QVBoxLayout, QPushButton, QProgressBar,
+    )
+    from gui.theme import COLORS
+except ImportError as exc:
+    if _main_app is None:
+        raise
+    print(f"[LAUNCHER] no splash screen: {exc}")
+    sys.exit(0)
 
 
 class _InstallSignals(QObject):
@@ -433,6 +440,7 @@ class _SplashCloser(QObject):
         self._splash   = splash
         self._main_app = main_app
         self._give_up  = time.monotonic() + SPLASH_LIMIT_S
+        self._crashed  = False
         self._timer = QTimer(self)
         self._timer.setInterval(POLL_INTERVAL_MS)
         self._timer.timeout.connect(self._look)
@@ -470,10 +478,13 @@ class _SplashCloser(QObject):
             code = 0
         elif self._main_app.poll() is not None:
             code = self._main_app.returncode
-            print(f"[LAUNCHER] main.py ended before its window was shown (exit code {code})")
             if code:
-                self._timer.stop()
-                self._offer_report(code)
+                if not self._crashed:
+                    print(f"[LAUNCHER] main.py ended before its window was shown (exit code {code})")
+                    self._crashed, self._give_up = True, time.monotonic() + HELP_LIMIT_S
+                elif time.monotonic() > self._give_up:
+                    self._timer.stop()
+                    self._offer_report(code)
                 return
         elif time.monotonic() > self._give_up:
             code = 0

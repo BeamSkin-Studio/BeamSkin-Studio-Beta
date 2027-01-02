@@ -13,12 +13,14 @@ from core.skin_maker.compose import together
 from core.skin_maker.document import Document, Locked
 from core.skin_maker.filters import FILTERS
 from core.skin_maker.layers import COLOR, PALETTE, AdjustLayer, GroupLayer, Layer, MaskLayer, PixelLayer, VectorLayer
+from core.skin_maker.scripts.finding import is_panel, is_script
 from core.skin_maker.tiles import MAX_SIDE, Surface, from_pixels, image_of, pixels_of
 from core.user_errors import describe
 from gui.confirmation_dialog import ask_choice
 from gui.skin_maker import dialogs
 from gui.skin_maker.filter_dialog import FilterDialog
 from gui.skin_maker.kit import Cancelled, L
+from gui.skin_maker.smart_commands import is_smart
 from gui.skin_maker.tools import cells_of
 from gui.widgets import notify
 
@@ -144,7 +146,7 @@ class EditCommands:
         "channel": ("selection_load",),
         "layer": ("layers_all", "layer_duplicate", "layer_delete", "layer_merge", "layer_rename", "layer_properties", "layer_hide", "layer_lock",
                   "layer_lock_alpha", "layer_up", "layer_down", "layer_top", "layer_bottom", "go_up", "go_down", "go_top", "go_bottom",
-                  "layer_clip", "layer_style", "flip_h", "flip_v", "turn_right", "turn_left", "turn_half", "transform", "transform_skew",
+                  "layer_clip", "layer_style", "smart_new", "flip_h", "flip_v", "turn_right", "turn_left", "turn_half", "transform", "transform_skew",
                   "transform_distort", "transform_perspective", "select_layer", "layer_via_copy", "layer_via_cut", "copy", "cut",
                   "fill", "fill_first", "fill_second", "fill_first_kept", "fill_second_kept", "erase_selected"),
         "plain": ("mask_show", "mask_hide"),
@@ -152,6 +154,8 @@ class EditCommands:
         "mask": ("mask_delete", "mask_off", "mask_to_selection", "mask_invert", "mask_feather"),
         "mask on pixels": ("mask_apply",),
         "raster": ("layer_rasterize",),
+        "smart": ("smart_copy", "smart_edit", "smart_export", "smart_replace", "smart_layers"),
+        "skin": ("to_project", "to_other_skin"),
         "group": ("layer_ungroup",),
         "last selection": ("reselect",),
         "last filter": ("repeat_filter", "reshow_filter"),
@@ -172,6 +176,7 @@ class EditCommands:
             "plain and selection": active is not None and not mask and chosen, "mask": mask,
             "mask on pixels": mask and isinstance(active, PixelLayer),
             "raster": isinstance(active, VectorLayer) or active is not None and bool(active.styles),
+            "smart": is_smart(active), "skin": self._inside_of(document)[0] is None and bool(document.info.get("car")),
             "group": isinstance(active, GroupLayer), "last selection": not chosen and document.last_selection is not None,
             "last filter": self._last_filter is not None and self._last_filter[0] in FILTERS,
             "last transform": self.session.tools["move"].last is not None, "several documents": len(self.documents) > 1,
@@ -512,7 +517,14 @@ class EditCommands:
     _last_filter: Optional[tuple] = None
 
     def filter(self, name: str, values: Optional[dict] = None, ask: bool = True) -> None:
+        if is_panel(FILTERS[name]):
+            found = FILTERS[name]
+            self.panels.open(found.owner, found.host["panel"], found.host["entry"])
+            return
         self.session.settle()
+        if is_script(FILTERS[name]):
+            self._scripted(name, values, ask)
+            return
         if FILTERS[name].host is not None:
             self._hosted(name, values, ask)
             return

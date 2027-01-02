@@ -126,6 +126,10 @@ def default_chosen_parts(
             )
         if not matches:
             matches = _configs_filling_variant_slot(vfs, configs, variant_key)
+        if not matches:
+            from core.config import user_variant_configs
+            noted = user_variant_configs(carid, variant)
+            matches = sorted((path for name, path in configs.items() if name.casefold() in noted), key=str.casefold)
         if matches:
             config_path = matches[0]
         else:

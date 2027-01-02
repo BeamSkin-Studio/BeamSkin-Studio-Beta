@@ -150,6 +150,7 @@ def process_custom_variant(
     mod_path: str = "",
     uv_map_paths: Optional[list] = None,
     plan=None,
+    configs: Optional[list] = None,
 ) -> bool:
     from utils.file_ops import add_variant_to_json, delete_variant_folders
 
@@ -178,6 +179,7 @@ def process_custom_variant(
             "kind": kind,
             "mod": mod_path,
             "uv_maps": _copy_variant_uv_maps(carid, uv_map_paths or []),
+            "configs": list(configs or []) or None,
         })
     except Exception as e:
         print(f"[ERROR] {carid!r}+{suffix_upper} was not added: {type(e).__name__}: {e}")
@@ -263,13 +265,14 @@ def _remove_variant_files(carid: str, suffix_lower: str, entry: dict) -> None:
     mod = entry.get("mod")
     if mod:
         try:
-            from utils.file_ops import load_added_variants_json
+            from core.mod_kinds import mod_holds
+            from utils.file_ops import load_added_variants_json, load_added_vehicles_json
             from core.uv_exporter import mod_locations
             still_used = any(
                 v.get("carid") == carid and v.get("mod")
                 and os.path.normcase(os.path.abspath(v["mod"])) == os.path.normcase(os.path.abspath(mod))
                 for v in load_added_variants_json().values()
-            )
+            ) or carid in load_added_vehicles_json() and mod_holds(mod, carid)
             if not still_used:
                 mod_locations.forget(carid, mod)
         except Exception as e:

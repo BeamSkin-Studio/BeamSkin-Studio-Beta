@@ -248,6 +248,7 @@ class UVExporterTab(QWidget):
         self._reloading_for_channel_switch = False
         self._workers: set[QThread] = set()
         self._render_worker: RenderWorker | None = None
+        self._saving_model = False
 
         self._mode = preview_store.get_option("uv_exporter_mode", "configs")
         if self._mode not in ("configs", "legacy"):
@@ -563,6 +564,12 @@ class UVExporterTab(QWidget):
         self.export_button.setMinimumHeight(40)
         self.export_button.clicked.connect(self._on_export_clicked)
         sp.addWidget(self.export_button)
+        self.export_model_button = QPushButton("")
+        self.export_model_button.setCursor(Qt.PointingHandCursor)
+        self.export_model_button.setEnabled(False)
+        self.export_model_button.setMinimumHeight(34)
+        self.export_model_button.clicked.connect(self._on_export_model_clicked)
+        sp.addWidget(self.export_model_button)
         self.render_progress = QProgressBar()
         self.render_progress.setRange(0, 0)
         self.render_progress.setTextVisible(False)
@@ -628,6 +635,11 @@ class UVExporterTab(QWidget):
         ))
         self.clear_selection_btn.setText(_t("uv_exporter.clear", "Clear"))
         self.export_button.setText(_t("uv_exporter.export", "Export UV Template PNG…"))
+        self.export_model_button.setText(_t("uv_exporter.export_model", "Export 3D Model (.dae)…"))
+        self.export_model_button.setToolTip(_t(
+            "uv_exporter.export_model_tip",
+            "The checked parts as a 3D model, to paint on in Substance Painter and similar programs.\n"
+            "Its only UV map is the one of the skin, so what you paint fits the vehicle."))
         if self.current_mesh is None and not self.file_label.text():
             self.file_label.setText(_t("uv_exporter.no_file", "No model loaded"))
         if self.current_mesh is None:
@@ -863,6 +875,8 @@ class UVExporterTab(QWidget):
             self._on_configs(result, error)
         elif kind == "config_load":
             self._on_config_loaded(result, error)
+        elif kind == "model_export":
+            self._on_model_exported(result, error)
 
     def _on_configs(self, result, error: str):
         if error or result is None:
@@ -1238,6 +1252,7 @@ class UVExporterTab(QWidget):
 
         self._current_source = source
         self.current_path = path
+        self._config_model = None
         self._reloading_for_channel_switch = channel_switch
         self.file_label.setText(
             f"{source.carid}: {source.member or source.path}"
@@ -1247,6 +1262,7 @@ class UVExporterTab(QWidget):
         )
         self.load_progress.show()
         self.export_button.setEnabled(False)
+        self.export_model_button.setEnabled(False)
         self.warnings_box.hide()
         if not channel_switch:
             self.uv_channel_row.setVisible(False)
@@ -1623,12 +1639,10 @@ class UVExporterTab(QWidget):
         self.resolution_hint.setText(" ".join(hints))
 
     def _update_export_enabled(self):
-        busy = self._render_worker is not None and self._render_worker.isRunning()
-        self.export_button.setEnabled(
-            self.current_mesh is not None
-            and len(self.group_list.checked_names()) > 0
-            and not busy
-        )
+        busy = self._saving_model or self._render_worker is not None and self._render_worker.isRunning()
+        ready = self.current_mesh is not None and len(self.group_list.checked_names()) > 0 and not busy
+        self.export_button.setEnabled(ready)
+        self.export_model_button.setEnabled(ready)
 
     def _current_options(self, width: int | None = None, height: int | None = None) -> RenderOptions:
         color = self.color_button.color()
@@ -1696,15 +1710,67 @@ class UVExporterTab(QWidget):
         self.preview_label.setPixmap(pix)
         self._update_export_enabled()
 
+    def _file_stem(self) -> str:
+        if self._config_model is not None and self._config_entry is not None:
+            return f"{self._config_entry.carid}_{self._config_entry.stem}"
+        return self._carid or os.path.splitext(os.path.basename(self.current_path or "template"))[0]
+
+    def _on_export_model_clicked(self):
+        if self.current_mesh is None:
+            return
+        out_path, _ = QFileDialog.getSaveFileName(
+            self, _t("uv_exporter.export_model_title", "Export 3D Model"), f"{self._file_stem()}.dae", "COLLADA (*.dae)"
+        )
+        if not out_path:
+            return
+        if not out_path.lower().endswith(".dae"):
+            out_path += ".dae"
+        mesh, model, path, skin = self.current_mesh, self._config_model, self.current_path, set(self._config_skin)
+        carid, variant, title = self._carid or "", self._variant, self._file_stem()
+        names, uv_set = set(self.group_list.checked_names()), int(mesh.active_uv_set or 0)
+        skin_material = "_".join(filter(None, (carid, variant, "skin")))
+
+        def job():
+            from core.uv_exporter import model_file
+            try:
+                if model is not None:
+                    parts = model_file.parts_of(model, names, uv_set, skin, skin_material)
+                else:
+                    parts = model_file.parts_of_file(path, mesh, names, uv_set, texture_bases(carid, variant) if carid else (), skin_material)
+                model_file.write_dae(out_path, parts, title)
+            except MeshParseError as e:
+                return "", str(e)
+            return out_path, ""
+
+        self._saving_model = True
+        self._update_export_enabled()
+        self.render_progress.show()
+        self.status_label.setText(_t("uv_exporter.saving_model", "Saving the 3D model…"))
+        self._jobs.submit("model_export", job, queue="export")
+
+    def _on_model_exported(self, result, error: str):
+        self._saving_model = False
+        out_path, problem = result or ("", error or "no result")
+        if not out_path:
+            self._on_render_failed(problem)
+            return
+        self.render_progress.hide()
+        self._update_export_enabled()
+        text = _t("uv_exporter.saved_to", "Saved to {path}", path=out_path)
+        if self._shape:
+            width, height = (4096, round(4096 / self._shape)) if self._shape >= 1 else (round(4096 * self._shape), 4096)
+            text += "\n" + _t("uv_exporter.model_size_hint",
+                              "In the other program, set the texture size to {width} x {height}. That is the shape of this vehicle's skins.",
+                              width=width, height=height)
+        self.status_label.setText(text)
+        self._notify(_t("uv_exporter.model_exported", "3D model saved"), "success", 3000)
+
     def _on_export_clicked(self):
         if self.current_mesh is None:
             return
         w = self.width_combo.currentData()
         h = self.height_combo.currentData()
-        stem = self._carid or os.path.splitext(os.path.basename(self.current_path or "template"))[0]
-        if self._config_model is not None and self._config_entry is not None:
-            stem = f"{self._config_entry.carid}_{self._config_entry.stem}"
-        default_name = f"{stem}_uv_{w}x{h}.png"
+        default_name = f"{self._file_stem()}_uv_{w}x{h}.png"
         out_path, _ = QFileDialog.getSaveFileName(
             self, _t("uv_exporter.export_dialog_title", "Export UV Template"), default_name, "PNG image (*.png)"
         )
@@ -1712,6 +1778,7 @@ class UVExporterTab(QWidget):
             return
 
         self.export_button.setEnabled(False)
+        self.export_model_button.setEnabled(False)
         self.render_progress.show()
         self.status_label.setText(_t("uv_exporter.rendering", "Rendering {w}x{h} template…", w=w, h=h))
 

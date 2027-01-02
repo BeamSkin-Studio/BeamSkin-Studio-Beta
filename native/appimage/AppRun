@@ -1,0 +1,4 @@
+#!/bin/sh
+# The first thing that runs in the AppImage: the Python that comes with it, closed off from a Python of the system.
+HERE="${APPDIR:-$(dirname "$(readlink -f "$0")")}"
+exec "$HERE/python/bin/python3.11" -I "$HERE/start.py" "$@"

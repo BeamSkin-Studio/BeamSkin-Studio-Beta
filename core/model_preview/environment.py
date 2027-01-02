@@ -12,6 +12,7 @@ from typing import Optional
 import numpy as np
 
 from .jbeam_reader import decode_bytes, parse_loose_json
+from .vehicle_fs import chosen_install
 
 SETTING_KEY = "preview_environment"
 
@@ -223,7 +224,7 @@ def load_environment(env_id: str, content_dir: str = "") -> Optional[CubemapData
     label, level = ENVIRONMENTS.get(env_id, ENVIRONMENTS[DEFAULT])
     if not level:
         return None
-    key = (env_id, content_dir)
+    key = (env_id, content_dir or chosen_install())
     with _LOCK:
         if key in _CACHE:
             return _CACHE[key]
@@ -446,7 +447,7 @@ def load_lights(env_id: str, content_dir: str = "") -> Optional[LevelLights]:
     label, level = ENVIRONMENTS.get(env_id, ENVIRONMENTS[DEFAULT])
     if not level:
         return None
-    key = (env_id, content_dir)
+    key = (env_id, content_dir or chosen_install())
     with _LOCK:
         if key in _LIGHT_CACHE:
             return _LIGHT_CACHE[key]
@@ -597,7 +598,7 @@ def _full_scenery(env_id: str, content_dir: str = ""):
     label, level = ENVIRONMENTS.get(env_id, ENVIRONMENTS[DEFAULT])
     if not level or level_scene.setup_for(level) is None:
         return None
-    key = (env_id, content_dir)
+    key = (env_id, content_dir or chosen_install())
     with _LOCK:
         if key in _FULL_CACHE:
             return _FULL_CACHE[key]
@@ -653,7 +654,7 @@ def load_scenery(env_id: str, content_dir: str = "") -> list:
     full = _full_scenery(env_id, content_dir)
     if full is not None:
         return full.meshes
-    key = (env_id, content_dir)
+    key = (env_id, content_dir or chosen_install())
     with _LOCK:
         if key in _SCENE_CACHE:
             return _SCENE_CACHE[key]

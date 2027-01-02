@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import copy
+import hashlib
 import os
 import struct
 import tempfile
@@ -146,11 +147,11 @@ def _size(path: str) -> tuple:
         return image.size
 
 
-def shrink(path: str, most: int = MOST) -> str:
+def shrink(path: str, most: int = MOST, to: str = "") -> str:
     width, height = _size(path)
     if max(width, height) <= most:
         return ""
-    part = f"{path}.part"
+    part = to or f"{path}.part"
     how = "smaller mip levels"
     if path.lower().endswith(".dds"):
         with open(path, "rb") as f:
@@ -163,17 +164,51 @@ def shrink(path: str, most: int = MOST) -> str:
     else:
         how = "scaled down"
         _shrink_picture(path, part, most)
-    os.replace(part, path)
-    return "{}x{} -> {}x{}, {}".format(width, height, *_size(path), how)
+    if not to:
+        os.replace(part, path)
+    return "{}x{} -> {}x{}, {}".format(width, height, *_size(to or path), how)
 
 
-def make(project: dict, z: zipfile.ZipFile, folder: str) -> str:
+def _without_names(path: str) -> None:
+    from core.problem_report import clean
+    with open(path, encoding="utf-8", errors="surrogateescape", newline="") as f:
+        text = f.read()
+    new = clean(text, names_too=False)
+    if new != text:
+        with open(f"{path}.part", "w", encoding="utf-8", errors="surrogateescape", newline="") as f:
+            f.write(new)
+        os.replace(f"{path}.part", path)
+
+
+def number_of(path: str) -> str:
+    number = hashlib.sha256()
+    with open(path, "rb") as f:
+        while part := f.read(1 << 20):
+            number.update(part)
+    return number.hexdigest()
+
+
+def _check(project: dict) -> None:
+    from core.localization import t
+    cars = project.get("cars") or {}
+    empty = next((carid for carid, car in cars.items() if not car.get("skins")), None)
+    if cars and empty is None:
+        return
+    problem = ValueError(f"{empty!r} has no skins" if cars else "no vehicles in the project")
+    problem.user_message = t("project.notification.please_add_vehicle") if not cars else t(
+        "project.notification.please_add_skin", vehicle=cars[empty].get("display_name") or cars[empty].get("name") or empty)
+    raise problem
+
+
+def make(project: dict, z: zipfile.ZipFile, folder: str, most: int = MOST) -> tuple:
+    from core import bare_picture
     from core.file_ops import generate_multi_skin_mod
+    _check(project)
     project = copy.deepcopy(project)
     project["mod_name"] = (project.get("mod_name") or "").strip() or "report_mod"
     project["author"] = (project.get("author") or "").strip() or "Unknown"
     made = generate_multi_skin_mod(project, output_path=os.path.join(folder, "mod"), unpacked=True)
-    lines = []
+    lines, textures = [], {}
     packed = os.path.join(folder, "mod.zip")
     with zipfile.ZipFile(packed, "w", zipfile.ZIP_DEFLATED, compresslevel=6) as mod:
         for root, _folders, names in os.walk(made):
@@ -183,19 +218,32 @@ def make(project: dict, z: zipfile.ZipFile, folder: str) -> str:
                 done = ""
                 if name.lower().endswith((".dds", *_PICTURES)):
                     try:
-                        done = shrink(path)
+                        done = shrink(path, most or MOST)
                     except Exception as e:
                         print(f"[WARNING] report_mod: {name}: {type(e).__name__}: {e}")
                         size = os.path.getsize(path)
                         done = f"not readable ({type(e).__name__}: {e})"
-                        if size > 1 << 24:
+                        if size > (most or MOST) ** 2:
                             lines.append(f"LEFT OUT  {inside}  ({size / 2**20:.2f} MB, {done})")
                             continue
+                    try:
+                        bare_picture.write(path, f"{path}.part")
+                        os.replace(f"{path}.part", path)
+                    except Exception as e:
+                        lines.append(f"LEFT OUT  {inside}  ({os.path.getsize(path) / 2**20:.2f} MB, {e})")
+                        continue
+                    if most:
+                        textures.setdefault(number_of(path), inside)
+                else:
+                    _without_names(path)
                 lines.append(f"ok        {inside}  ({os.path.getsize(path) / 2**20:.2f} MB{', ' + done if done else ''})")
                 mod.write(path, inside)
                 os.remove(path)
-    z.write(packed, f"mod/{os.path.basename(made)}.zip", compress_type=zipfile.ZIP_STORED)
-    return "\n".join(lines) + "\n"
+    if most:
+        z.write(packed, f"mod/{os.path.basename(made)}.zip", compress_type=zipfile.ZIP_STORED)
+    else:
+        lines.insert(0, "(the mod was made, but left out of the report, which would be too large with it)")
+    return "\n".join(lines) + "\n", textures
 
 
 def working_folder() -> tempfile.TemporaryDirectory:

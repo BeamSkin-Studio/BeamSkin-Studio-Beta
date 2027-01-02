@@ -154,12 +154,13 @@ def resolve_texture(vfs, base_dir: str, value) -> Optional[str]:
                 out.append(stem + alt)
         if not ext:
             out.extend(c + e for e in (".dds", ".png", ".jpg"))
-    for c in out:
-        try:
-            if vfs.exists(c):
-                return c
-        except Exception:
-            continue
+    for there in (vfs.exists, getattr(vfs, "borrow", None)):
+        for c in out if there else ():
+            try:
+                if there(c):
+                    return c
+            except Exception:
+                continue
     return None
 
 
@@ -265,18 +266,25 @@ def _stage_used(stage) -> bool:
     return any(v not in (None, "", False, [], {}) for v in stage.values())
 
 
+def layer_count(definition: dict) -> int:
+    stages = definition.get("Stages")
+    stages = stages if isinstance(stages, list) else []
+    active = definition.get("activeLayers")
+    if active is not None:
+        return max(1, min(MAX_LAYERS, int(_f(active, 1))))
+    if _f(definition.get("version"), 1.0) >= 1.5:
+        return 1
+    used = [i for i, stage in enumerate(stages[:MAX_LAYERS]) if _stage_used(stage)]
+    return (used[-1] + 1) if used else 1
+
+
 def parse_material(definition: dict, base_dir: str, vfs, name: str = "") -> Optional[BngMaterial]:
     stages = definition.get("Stages")
     if not isinstance(stages, list) or not stages:
         return None
     version = _f(definition.get("version"), 1.0)
     resolve = lambda value: resolve_texture(vfs, base_dir, value)
-    active = definition.get("activeLayers")
-    if active is not None:
-        count = max(1, min(MAX_LAYERS, int(_f(active, 1))))
-    else:
-        used = [i for i, st in enumerate(stages[:MAX_LAYERS]) if _stage_used(st)]
-        count = (used[-1] + 1) if used else 1
+    count = layer_count(definition)
     build = _layer_from_v15 if version >= 1.5 else _layer_from_v10
     layers = []
     for i in range(count):

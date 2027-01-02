@@ -5,10 +5,10 @@ from typing import Dict, List, Optional, Any, Callable
 from PySide6.QtCore    import Qt, QThread, QTimer, Signal
 from PySide6.QtCore    import QPoint, QPointF, QSize, QObject, QEvent
 from PySide6.QtGui     import QCursor, QPixmap, QKeySequence, QShortcut, QFontMetrics, QIcon, QPainter, QPen, QColor, QImage, QImageReader
-from PySide6.QtWidgets import QWidget, QFrame, QLabel, QPushButton, QLineEdit, QComboBox, QProgressBar, QScrollArea, QStackedWidget, QVBoxLayout, QHBoxLayout, QGridLayout, QFileDialog, QDialog, QCheckBox, QGraphicsOpacityEffect, QSizePolicy
+from PySide6.QtWidgets import QWidget, QFrame, QLabel, QPushButton, QLineEdit, QComboBox, QScrollArea, QStackedWidget, QVBoxLayout, QHBoxLayout, QGridLayout, QFileDialog, QDialog, QCheckBox, QGraphicsOpacityEffect, QSizePolicy
 
 from gui.theme   import COLORS, font
-from gui.widgets import ToggleSwitch
+from gui.widgets import Toast, ToggleSwitch, notify_progress
 from gui.state   import state
 from gui.texture_previews import TexturePreviews
 from gui.components.glow_options import DEFAULTS as GLOW_DEFAULTS, GlowOptions
@@ -127,6 +127,7 @@ except ImportError:
     def t(key, **kw): return key
 
 from core import names
+from core.skin_maker.texture_places import found, mend
 from core.user_errors import describe as describe_error, describe_text as describe_error_text
 
 
@@ -665,10 +666,11 @@ class GeneratorTab(QWidget):
         self._setup_project_shortcuts()
 
         self._status_signal.connect(self._set_export_status)
-        self._progress_signal.connect(self._progress_bar.setValue)
+        self._progress_signal.connect(self._set_export_progress)
         self._done_signal.connect(self._on_generate_done)
         self._notify_signal.connect(self._show_export_result)
         self._pending_generate_button = None
+        self._export_card: Optional[Toast] = None
         print("[DEBUG] GeneratorTab.__init__: done, UI ready")
 
 
@@ -703,7 +705,10 @@ class GeneratorTab(QWidget):
         return result
 
 
+    generating = False
+
     def _set_project_locked(self, locked: bool) -> None:
+        self.generating = locked
         self.setEnabled(not locked)
         self._set_toggles_dimmed(locked)
         self._set_glyph_buttons_dimmed(locked)
@@ -793,11 +798,24 @@ class GeneratorTab(QWidget):
                 print("[DEBUG] _on_generate_done: no topbar button and no pending_generate_button to re-enable")
         self._pending_generate_button = None
 
-        self._export_overlay.setVisible(False)
+        card, self._export_card = self._export_card, None
+        if card is not None:
+            card.dismiss(force=True)
+
+    def _set_export_status(self, text: str):
+        if self._export_card is not None:
+            self._export_card.set_text(text)
+
+    def _set_export_progress(self, percent: int):
+        if self._export_card is not None:
+            self._export_card.set_progress(percent / 100)
 
     def _show_export_result(self, msg: str, kind: str, duration: int):
-        self._export_overlay.setVisible(False)
-        self.show_notification(msg, kind, duration)
+        card, self._export_card = self._export_card, None
+        if card is not None:
+            card.finish(msg, kind, duration)
+        else:
+            self.show_notification(msg, kind, duration)
 
     def _fallback_notification(self, msg: str, kind: str = "info", duration: int = 3000):
         print(f"[{kind.upper()}] {msg}")
@@ -1170,69 +1188,7 @@ class GeneratorTab(QWidget):
         right_wrap_layout.addWidget(self._btn_row_widget)
         root.addWidget(right_wrapper, 1)
 
-        self._build_export_overlay()
         self._refresh_empty_state()
-
-    def _build_export_overlay(self):
-        self._export_overlay = QFrame(self)
-        self._export_overlay.setStyleSheet(f"""
-            QFrame {{
-                background:{COLORS['frame_bg']};
-                border:1px solid {COLORS['accent']};
-                border-radius:10px;
-            }}
-        """)
-        self._export_overlay.setFixedWidth(320)
-        self._export_overlay.setVisible(False)
-
-        ov_col = QVBoxLayout(self._export_overlay)
-        ov_col.setContentsMargins(14, 12, 14, 12)
-        ov_col.setSpacing(8)
-
-        self._export_status = QLabel("")
-        self._export_status.setFont(font(12, "bold"))
-        self._export_status.setWordWrap(True)
-        self._export_status.setStyleSheet(
-            f"color:{COLORS['text']};background:transparent;border:none;"
-        )
-        ov_col.addWidget(self._export_status)
-
-        self._progress_bar = QProgressBar()
-        self._progress_bar.setFixedHeight(8)
-        self._progress_bar.setRange(0, 100)
-        self._progress_bar.setTextVisible(False)
-        self._progress_bar.setStyleSheet(f"""
-            QProgressBar {{
-                background:{COLORS['app_bg']};
-                border-radius:4px;
-                border:none;
-            }}
-            QProgressBar::chunk {{
-                background:{COLORS['accent']};
-                border-radius:4px;
-            }}
-        """)
-        ov_col.addWidget(self._progress_bar)
-
-        self._reposition_export_overlay()
-
-    def _set_export_status(self, text: str):
-        self._export_status.setText(text)
-        if self._export_overlay.isVisible():
-            self._reposition_export_overlay()
-
-    def _reposition_export_overlay(self):
-        if not hasattr(self, "_export_overlay"):
-            return
-        margin = 20
-        self._export_overlay.adjustSize()
-        x = self.width()  - self._export_overlay.width()  - margin
-        y = self.height() - self._export_overlay.height() - margin
-        self._export_overlay.move(max(margin, x), max(margin, y))
-
-    def resizeEvent(self, event):
-        super().resizeEvent(event)
-        self._reposition_export_overlay()
 
 
     def _remember_text(self, widget, key: str, default: str, method: str = "setText", **kw):
@@ -3050,6 +3006,69 @@ class GeneratorTab(QWidget):
         print(f"[DEBUG] update_skin: saved changes to skin {skin_name!r}")
         self.show_notification(t("project.notification.updated_skin", name=skin_name), "success")
         self.cancel_skin_editing()
+
+
+    def skins_of(self, carid: str, variant: str = "") -> List[Dict[str, Any]]:
+        return (self.project_data["cars"].get(_make_project_key(carid, variant)) or {}).get("skins") or []
+
+    def skin_in_form(self) -> Optional[Dict[str, Any]]:
+        skins = (self.project_data["cars"].get(self.selected_car_for_skin) or {}).get("skins") or []
+        index = self.selected_skin_index
+        return skins[index] if self.editing_mode and index is not None and index < len(skins) else None
+
+    def vehicle_name(self, carid: str, variant: str = "") -> str:
+        try:
+            from core.config import get_rebadges_for
+            rebadges = get_rebadges_for(carid)
+        except ImportError:
+            rebadges = {}
+        return rebadges.get(variant) or state.vehicle_ids.get(carid) or state.added_vehicles.get(carid, carid)
+
+    def take_textures(self, carid: str, variant: str, skin: Optional[Dict[str, Any]], name: str,
+                      colorable: bool, files: Dict[str, str]) -> bool:
+        key = _make_project_key(carid, variant)
+        cars = self.project_data["cars"]
+        new_car = skin is None and key not in cars
+        if new_car:
+            cars[key] = {"base_carid": carid, "variant_suffix": variant,
+                         "display_name": self.vehicle_name(carid, variant), "skins": []}
+        if skin is None:
+            skin = {"name": name}
+            cars[key]["skins"].append(skin)
+        elif not any(one is skin for one in self.skins_of(carid, variant)):
+            return False
+        for field in ("dds_path", "dds_path_2") if colorable else (
+                "data_map_path", "color_map_path", "data_map_path_2", "color_map_path_2"):
+            skin.pop(field, None)
+        skin.update(files, is_colorable=colorable)
+        self._mark_dirty()
+        print(f"[DEBUG] take_textures: {key!r}: {skin['name']!r} <- {sorted(files)}")
+
+        if self.skin_in_form() is skin:
+            self._set_texture_mode(colorable)
+            for kind, (attr, *_rest) in self._FILE_KINDS.items():
+                if attr[1:] in files:
+                    self._apply_file(kind, files[attr[1:]])
+        elif self.selected_car_for_skin is None:
+            self.select_car_for_skin(key)
+        self.expanded_car_id = key
+        self.refresh_project_display()
+        if new_car:
+            mw = self.window()
+            if hasattr(mw, "sidebar"):
+                mw.sidebar.populate_vehicles(mw._add_vehicle_from_sidebar)
+        return True
+
+    def _find_moved_textures(self) -> None:
+        mend(self.project_data["cars"])
+        for kind, (attr, *_rest) in self._FILE_KINDS.items():
+            path = getattr(self, attr)
+            if found(path) != path:
+                self._apply_file(kind, found(path))
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        self._find_moved_textures()
 
     def cancel_skin_editing(self):
         print("[DEBUG] cancel_skin_editing: exiting edit mode")
@@ -5890,6 +5909,7 @@ class GeneratorTab(QWidget):
             print(f"[DEBUG] load_project: cars={list(data['cars'].keys())}")
 
             self.project_data          = data
+            mend(data["cars"])
             self.selected_car_for_skin = None
             self.editing_mode          = False
             self.selected_skin_index   = None
@@ -6213,11 +6233,7 @@ class GeneratorTab(QWidget):
         self.project_data["mod_name"] = mod_name
         self.project_data["author"]   = author
 
-        self._export_status.setText(t("project.export_preparing"))
-        self._progress_bar.setValue(0)
-        self._reposition_export_overlay()
-        self._export_overlay.setVisible(True)
-        self._export_overlay.raise_()
+        self._export_card = notify_progress(self.window(), t("project.export_preparing"))
         generate_button.setEnabled(False)
         self._pending_generate_button = generate_button
 
@@ -6520,10 +6536,10 @@ class GeneratorTab(QWidget):
         except Exception:
             pass
         try:
-            from core.settings import get_beamng_install_path
-            ip = get_beamng_install_path()
-            if ip:
-                roots += [ip, os.path.join(ip, "content")]
+            from core.model_preview.vehicle_fs import find_beamng_content
+            content = find_beamng_content()
+            if content:
+                roots += [os.path.dirname(content), content]
         except Exception:
             pass
         out: List[str] = []
@@ -6537,9 +6553,11 @@ class GeneratorTab(QWidget):
             return None
         if os.path.isfile(value):
             return value
+        from core.model_preview.vehicle_fs import chosen_install
         cache = self.__dict__.setdefault("_preview3d_resolve_cache", {})
-        if value in cache and (cache[value] is None or os.path.isfile(cache[value])):
-            return cache[value]
+        known = value, chosen_install()
+        if known in cache and (cache[known] is None or os.path.isfile(cache[known])):
+            return cache[known]
         rel = value.replace("\\", "/").lstrip("/")
         found: Optional[str] = None
         roots = self._preview3d_roots()
@@ -6575,7 +6593,7 @@ class GeneratorTab(QWidget):
                             print(f"[DEBUG] _preview3d_resolve: {zp!r}: {exc}")
                     if found:
                         break
-        cache[value] = found
+        cache[known] = found
         return found
 
     def _preview3d_colorable_opacity(self) -> str:
@@ -6893,6 +6911,7 @@ class GeneratorTab(QWidget):
             self._preview3d_update()
 
     def _preview3d_update(self):
+        from core.model_preview.vehicle_fs import chosen_install
         win = self._preview3d_win
         key = self.selected_car_for_skin
         carid = ""
@@ -6910,7 +6929,7 @@ class GeneratorTab(QWidget):
         mat_props = self._preview3d_material_props()
         layers = self._preview3d_layers()
         skin = self._preview3d_skin()
-        sig = (carid, variant, tuple(skins), tuple(variant_skins),
+        sig = (carid, variant, chosen_install(), tuple(skins), tuple(variant_skins),
                repr(sorted(stage.items())) if stage else "", repr(windows), repr(mat_props),
                repr(layers), repr(skin))
         if sig == self._preview3d_sig:
@@ -6920,7 +6939,7 @@ class GeneratorTab(QWidget):
         panel = win.panel
         if previous is None:
             panel.set_car(carid or None, force=True, variant=variant)
-        elif previous[0] != carid or previous[1] != variant:
+        elif previous[:3] != sig[:3]:
             panel.set_car(carid or None, force=True, variant=variant)
         panel.set_material_stage(stage, self._preview3d_resolve)
         panel.set_textures(skins, variant_skins)
